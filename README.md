@@ -15,7 +15,7 @@
 </p>
 
 > [!NOTE]
-> **Upcoming source update.** HTTPS streaming inside the app, direct torrents, and debrid are supported in the next build. Seanime and Aniyomi are excluded from the Android package. Their source is archived for future work, and Manga remains paused.
+> **Beta 1.0.94.** Use HTTPS streams in the built-in player, or watch through torrents and debrid. The Android and Windows installers exclude the archived Seanime and Aniyomi runtimes. Manga remains paused.
 
 ## Download and install
 

@@ -37,6 +37,19 @@ void main() {
   ];
 
   for (final code in ['en', 'es', 'pt', 'fr', 'hi', 'de']) {
+    testWidgets('$code translates the host browsing notice', (tester) async {
+      const message =
+          'The host is browsing for a new show. Playback is paused.';
+      await _pump(tester, code, const [
+        WatchPartyNotice(sequence: 99, message: message),
+      ]);
+      final localized = TetoLocalizations(
+        AppLanguage.fromCode(code),
+      ).text(message);
+      expect(find.text(localized), findsOneWidget);
+      if (code != 'en') expect(localized, isNot(message));
+      expect(tester.takeException(), isNull);
+    });
     testWidgets(
       '$code translates participant actions and accessibility without changing names',
       (tester) async {

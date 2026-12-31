@@ -44,7 +44,13 @@ void main() {
       'lib/features/player/presentation/tv_player_screen.dart',
     ).readAsStringSync();
     expect(bridge, contains("'artworkUrl': artworkUrl"));
-    expect(mpv, contains('artworkUrl: widget.coverImageUrl'));
+    expect(mpv, contains('artworkUrl: _mediaSessionArtworkUrl'));
+    expect(
+      mpv,
+      contains('nonEmptyPlaybackArtwork(widget.launch.episode.coverImageUrl)'),
+    );
+    expect(mpv, contains('_listenForPresenceArtwork();'));
+    expect(mpv, contains('playbackPresencePresentationProvider(('));
   });
 
   test('Discord asset documentation preserves the portal contract', () {

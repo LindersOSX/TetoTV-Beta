@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/widgets/teto_dialog.dart';
 import 'package:anime_tv/features/player/presentation/player_control_overlay.dart';
 import 'package:anime_tv/features/player/presentation/teto_player_chrome.dart';
 import 'package:flutter/material.dart';
@@ -8,6 +9,105 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets(
+    'player blur only covers the HUD and disables while hidden or covered',
+    (tester) async {
+      final playFocus = FocusNode();
+      addTearDown(playFocus.dispose);
+      var visible = true;
+      late StateSetter update;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark,
+          home: StatefulBuilder(
+            builder: (context, setState) {
+              update = setState;
+              return Scaffold(
+                appBar: AppBar(
+                  actions: [
+                    TextButton(
+                      onPressed: () => showTetoDialog<void>(
+                        context: context,
+                        builder: (_) =>
+                            const AlertDialog(title: Text('Options')),
+                      ),
+                      child: const Text('Open popup'),
+                    ),
+                  ],
+                ),
+                body: Stack(
+                  children: [
+                    const Center(child: Text('Sharp captions')),
+                    TetoPlayerChrome(
+                      engineKey: 'frost',
+                      title: 'Episode',
+                      streamLabel: 'Stream',
+                      position: Duration.zero,
+                      duration: const Duration(minutes: 24),
+                      isPlaying: true,
+                      playFocusNode: playFocus,
+                      seekBackSeconds: 10,
+                      seekForwardSeconds: 10,
+                      backdropBlurEnabled: visible,
+                      onSeek: (_) {},
+                      onRewind: () {},
+                      onPlayPause: () {},
+                      onForward: () {},
+                      onAudio: () {},
+                      onSubtitles: () {},
+                      onPicture: () {},
+                      onOptions: () {},
+                      onDismiss: () {},
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final blur = find.byKey(const ValueKey('frost-player-backdrop-blur'));
+      final panel = find.byKey(const ValueKey('frost-bottom-player-chrome'));
+      final panelRect = tester.getRect(panel);
+      expect(tester.getRect(blur), panelRect);
+      expect(panelRect.height, lessThan(180));
+      expect(
+        find.descendant(of: blur, matching: find.text('Sharp captions')),
+        findsNothing,
+      );
+      expect(
+        find.ancestor(of: panel, matching: find.byType(ClipRRect)),
+        findsNothing,
+        reason:
+            'only the background is clipped; the focus glow remains free to paint',
+      );
+      update(() => visible = false);
+      await tester.pump();
+      expect(tester.widget<BackdropFilter>(blur).enabled, isFalse);
+      expect(tester.getRect(panel), panelRect);
+      update(() => visible = true);
+      await tester.pump();
+      expect(tester.widget<BackdropFilter>(blur).enabled, isTrue);
+      await tester.tap(find.text('Open popup'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<BackdropFilter>(blur).enabled, isFalse);
+      expect(
+        tester
+            .widget<BackdropFilter>(
+              find.byKey(const ValueKey('teto-modal-backdrop-blur')),
+            )
+            .enabled,
+        isTrue,
+      );
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(tester.widget<BackdropFilter>(blur).enabled, isTrue);
+      expect(tester.getRect(panel), panelRect);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('shared player chrome keeps every feature control available', (
     tester,
   ) async {
@@ -16,6 +116,8 @@ void main() {
     var previousEpisodePressed = false;
     var nextEpisodePressed = false;
     var playbackSpeedPressed = false;
+    var rewindPressed = false;
+    var forwardPressed = false;
     addTearDown(playFocus.dispose);
     await tester.pumpWidget(
       MaterialApp(
@@ -25,7 +127,6 @@ void main() {
             engineKey: 'test',
             title: 'A test anime • Episode 3',
             streamLabel: 'Web stream',
-            engineLabel: 'MPV',
             position: const Duration(minutes: 3),
             duration: const Duration(minutes: 24),
             isPlaying: true,
@@ -33,9 +134,9 @@ void main() {
             seekBackSeconds: 10,
             seekForwardSeconds: 30,
             onSeek: (_) {},
-            onRewind: () {},
+            onRewind: () => rewindPressed = true,
             onPlayPause: () {},
-            onForward: () {},
+            onForward: () => forwardPressed = true,
             onPreviousEpisode: () => previousEpisodePressed = true,
             onNextEpisode: () => nextEpisodePressed = true,
             onAudio: () {},
@@ -76,6 +177,27 @@ void main() {
       );
     }
     expect(find.text('Player'), findsNothing);
+    expect(find.byIcon(Icons.fast_rewind_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.fast_forward_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.forward_rounded), findsNothing);
+    expect(find.byKey(const ValueKey('test-engine-badge')), findsNothing);
+    await tester.tap(find.byIcon(Icons.fast_rewind_rounded));
+    await tester.tap(find.byIcon(Icons.fast_forward_rounded));
+    expect(rewindPressed, isTrue);
+    expect(forwardPressed, isTrue);
+    final blur = find.byKey(const ValueKey('test-player-backdrop-blur'));
+    expect(tester.widget<BackdropFilter>(blur).enabled, isTrue);
+    expect(
+      tester.getRect(blur),
+      tester.getRect(find.byKey(const ValueKey('test-bottom-player-chrome'))),
+    );
+    expect(
+      find.descendant(
+        of: blur,
+        matching: find.byKey(const ValueKey('player-control-Pause')),
+      ),
+      findsNothing,
+    );
     expect(find.text('03:00  /  24:00'), findsOneWidget);
     expect(find.byType(LinearProgressIndicator), findsNothing);
     expect(find.byType(Slider), findsOneWidget);
@@ -460,7 +582,6 @@ void main() {
               body: TetoPlayerChrome(
                 engineKey: 'geometry',
                 title: 'Lucky Star / Episode 18',
-                engineLabel: 'MPV - Automatic (adaptive)',
                 streamLabel: 'Synthetic web stream',
                 playbackSpeed: 1.25,
                 position: const Duration(seconds: 3),
@@ -524,8 +645,9 @@ void main() {
         expect(find.text('1.25x'), findsOneWidget);
 
         final titleRect = tester.getRect(find.text('Lucky Star / Episode 18'));
-        final engineRect = tester.getRect(
+        expect(
           find.byKey(const ValueKey('geometry-engine-badge')),
+          findsNothing,
         );
         final sourceRect = tester.getRect(
           find.byKey(const ValueKey('geometry-source-badge')),
@@ -547,9 +669,12 @@ void main() {
           find.byKey(const ValueKey('geometry-player-header-spaced')),
           findsOneWidget,
         );
-        expect(engineRect.left, greaterThan(titleRect.right));
-        expect(sourceRect.left, greaterThan(engineRect.right));
-        expect(sourceRect.right, closeTo(panelRect.right - 16, .01));
+        expect(sourceRect.left, greaterThan(titleRect.right));
+        final optionsRect = tester.getRect(
+          find.byKey(const ValueKey('player-control-Options')),
+        );
+        expect(sourceRect.right, closeTo(optionsRect.right, .01));
+        expect(sourceRect.right, closeTo(panelRect.right - 16 - 20, .01));
         expect(timeRect.left, greaterThan(nextRect.right));
         expect(timeRect.right, lessThan(speedRect.left));
         expect(progressRect.top, greaterThan(playRect.bottom));
@@ -1442,6 +1567,54 @@ void main() {
     expect(find.text('Skip Intro'), findsOneWidget);
   });
 
+  testWidgets(
+    'skip segment hides five seconds after fading and returns with HUD',
+    (tester) async {
+      var controlsVisible = true;
+      var interactionVersion = 0;
+      late StateSetter update;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setState) {
+                update = setState;
+                return TetoSkipSegmentOverlay(
+                  label: 'Skip Intro',
+                  controlsVisible: controlsVisible,
+                  hudInteractionVersion: interactionVersion,
+                  onPressed: () {},
+                );
+              },
+            ),
+          ),
+        ),
+      );
+
+      AnimatedOpacity opacity() => tester.widget<AnimatedOpacity>(
+        find.byKey(const ValueKey('player-skip-segment-opacity')),
+      );
+      await tester.pump(playerSkipIdleTimeout + playerSkipFadeDuration);
+      expect(opacity().opacity, playerSkipIdleOpacity);
+      await tester.pump(playerSkipHiddenTimeout);
+      await tester.pump(playerSkipFadeDuration);
+      expect(opacity().opacity, 0);
+
+      update(() => interactionVersion++);
+      await tester.pump();
+      expect(opacity().opacity, 1);
+      await tester.pump(playerSkipIdleTimeout + playerSkipFadeDuration);
+      await tester.pump(playerSkipHiddenTimeout + playerSkipFadeDuration);
+      expect(opacity().opacity, 0);
+
+      update(() => controlsVisible = false);
+      await tester.pump();
+      update(() => controlsVisible = true);
+      await tester.pump();
+      expect(opacity().opacity, 1);
+    },
+  );
+
   testWidgets('skip segment interaction restores it and restarts idle fade', (
     tester,
   ) async {
@@ -1975,10 +2148,37 @@ void main() {
         );
 
         expect(tester.takeException(), isNull);
+        expect(
+          tester
+              .widget<Text>(
+                find.text(
+                  'A very long anime episode title that must not overflow',
+                ),
+              )
+              .maxLines,
+          2,
+        );
         expect(find.text('Sources'), findsNothing);
         expect(find.bySemanticsLabel('Sources'), findsOneWidget);
         expect(find.byTooltip('Sources'), findsOneWidget);
         expect(find.byType(SingleChildScrollView), findsOneWidget);
+        if (size.width >= 800) {
+          expect(
+            tester
+                .getRect(
+                  find.byKey(const ValueKey('phone-bottom-player-chrome')),
+                )
+                .left,
+            closeTo((size.width * .025).clamp(24.0, 48.0), .5),
+          );
+          final panel = tester.widget<DecoratedBox>(
+            find.byKey(const ValueKey('phone-bottom-player-chrome')),
+          );
+          expect(
+            (panel.decoration as BoxDecoration).borderRadius,
+            BorderRadius.circular(16),
+          );
+        }
 
         playFocus.requestFocus();
         await tester.pump();
@@ -2156,11 +2356,8 @@ void main() {
         final rewindIconRect = tester.getRect(
           find.descendant(
             of: rewindControl,
-            matching: find.byIcon(Icons.forward_rounded),
+            matching: find.byIcon(Icons.fast_rewind_rounded),
           ),
-        );
-        final mirroredRewind = tester.widget<Transform>(
-          find.byKey(const ValueKey('player-control-Back 10s-mirrored-icon')),
         );
         expect(rewindRect.left - 14, greaterThanOrEqualTo(panelRect.left));
         expect(tester.getSize(rewindControl), const Size.square(40));
@@ -2170,7 +2367,6 @@ void main() {
         expect(find.bySemanticsLabel('Back 10s'), findsOneWidget);
         expect(rewindRect.contains(rewindIconRect.topLeft), isTrue);
         expect(rewindRect.contains(rewindIconRect.bottomRight), isTrue);
-        expect(mirroredRewind.transform.storage.first, lessThan(0));
         expect(rewindActivated, isTrue);
         expect(
           scrollable.position.pixels,

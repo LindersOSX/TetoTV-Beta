@@ -1,11 +1,13 @@
+import 'package:anime_tv/core/widgets/teto_dialog.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
-import 'package:anime_tv/features/aniyomi/application/aniyomi_controller.dart';
-import 'package:anime_tv/features/aniyomi/presentation/aniyomi_screen.dart';
 import 'dart:async';
 import 'dart:convert';
 
 import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
+import 'package:anime_tv/core/widgets/teto_back_button.dart';
+import 'package:anime_tv/core/widgets/teto_browse_status.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/core/tv/tv_navigation.dart';
 import 'package:anime_tv/core/widgets/teto_top_level_shell.dart';
@@ -15,22 +17,28 @@ import 'package:anime_tv/features/manga/application/manga_acquisition_controller
 import 'package:anime_tv/features/manga/application/manga_extension_controller.dart';
 import 'package:anime_tv/features/manga/application/manga_hub_controller.dart';
 import 'package:anime_tv/features/manga/application/manga_continue_policy.dart';
+import 'package:anime_tv/features/manga/application/manga_offline_summary.dart';
+import 'package:anime_tv/features/manga/application/manga_tracking_controller.dart';
+import 'package:anime_tv/features/manga/application/manga_reading_shelf_provider.dart';
+import 'package:anime_tv/features/manga/application/manga_tracker_resume_policy.dart';
 import 'package:anime_tv/features/manga/data/manga_acquisition_service.dart';
-import 'package:anime_tv/features/manga/data/manga_catalog_client.dart';
 import 'package:anime_tv/features/manga/data/manga_store.dart';
 import 'package:anime_tv/features/manga/data/manga_library_service.dart';
 import 'package:anime_tv/features/manga/domain/manga_reader_models.dart';
 import 'package:anime_tv/features/manga/domain/manga_extension_models.dart';
+import 'package:anime_tv/features/manga/domain/manga_search_group.dart';
 import 'package:anime_tv/features/manga/domain/manga_source_models.dart';
 import 'package:anime_tv/features/manga/presentation/manga_artwork.dart';
+import 'package:anime_tv/features/manga/presentation/manga_poster_grid.dart';
+import 'package:anime_tv/features/manga/presentation/manga_poster_caption.dart';
 import 'package:anime_tv/features/manga/presentation/manga_reader_screen.dart';
 import 'package:anime_tv/features/manga/presentation/manga_library_view.dart';
 import 'package:anime_tv/features/manga/presentation/manga_tracking_dialog.dart';
 import 'package:anime_tv/features/manga/presentation/manga_backup_dialog.dart';
 import 'package:anime_tv/features/manga/presentation/manga_chapter_sheet.dart';
-import 'package:anime_tv/features/marketplace/application/marketplace_controller.dart';
-import 'package:anime_tv/features/marketplace/domain/addon_models.dart';
-import 'package:anime_tv/features/marketplace/domain/repository_format.dart';
+import 'package:anime_tv/features/manga/presentation/manga_details_header.dart';
+import 'package:anime_tv/features/manga/presentation/manga_source_picker.dart';
+import 'package:anime_tv/features/manga/presentation/manga_cover_repair_dialog.dart';
 import 'package:anime_tv/features/settings/application/settings_preferences_controller.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
@@ -38,7 +46,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-enum MangaHubSection { library, browse, downloads, sources }
+enum MangaHubSection { library, browse, downloads }
 
 /// One user action keeps its original controllers and source across every
 /// asynchronous hop. Global local downloads remain shareable; adoption binds
@@ -77,14 +85,12 @@ extension on MangaHubSection {
     MangaHubSection.library => 'Library',
     MangaHubSection.browse => 'Browse',
     MangaHubSection.downloads => 'Downloads',
-    MangaHubSection.sources => 'Sources',
   };
 
   IconData get icon => switch (this) {
     MangaHubSection.library => Icons.local_library_rounded,
     MangaHubSection.browse => Icons.explore_rounded,
     MangaHubSection.downloads => Icons.download_done_rounded,
-    MangaHubSection.sources => Icons.hub_rounded,
   };
 }
 
@@ -108,9 +114,11 @@ class _MangaScreenState extends ConsumerState<MangaScreen> {
 
   final _queryController = TextEditingController();
   final _searchFocus = FocusNode(debugLabel: 'manga.search');
+  final _refreshFocus = FocusNode(debugLabel: 'manga.refresh');
   final _fallbackContentFocus = FocusNode(debugLabel: 'manga.content.first');
+  final _browseResultFocus = FocusNode(debugLabel: 'manga.browse.first-result');
+  final _browseResultsScroll = ScrollController();
   final _classicNavigationFocus = FocusNode(debugLabel: 'manga.navigation');
-  final _sourcesEntry = _MangaSourcesEntry();
   final _sectionFocus = <MangaHubSection, FocusNode>{
     for (final section in MangaHubSection.values)
       section: FocusNode(debugLabel: 'manga.section.${section.name}'),
@@ -150,11 +158,18 @@ class _MangaScreenState extends ConsumerState<MangaScreen> {
     MangaReaderRequest request,
   ) async {
     binding.check();
+    final returnFocus = FocusManager.instance.primaryFocus;
     final resumed = await binding.hub.applySavedProgress(request);
     binding.check();
     if (!mounted) return;
     await context.push<void>(MangaReaderScreen.routePath, extra: resumed);
-    if (binding.isCurrent()) await binding.hub.initialize();
+    if (binding.isCurrent()) {
+      await binding.hub.initialize();
+      if (binding.isCurrent()) ref.invalidate(mangaReadingShelfProvider);
+    }
+    if (binding.isCurrent() && returnFocus?.context != null) {
+      requestTvFocusAndReveal(returnFocus!);
+    }
   }
 
   @override
@@ -173,7 +188,10 @@ class _MangaScreenState extends ConsumerState<MangaScreen> {
   void dispose() {
     _queryController.dispose();
     _searchFocus.dispose();
+    _refreshFocus.dispose();
     _fallbackContentFocus.dispose();
+    _browseResultFocus.dispose();
+    _browseResultsScroll.dispose();
     _classicNavigationFocus.dispose();
     for (final node in _sectionFocus.values) {
       node.dispose();
@@ -207,8 +225,10 @@ class _MangaScreenState extends ConsumerState<MangaScreen> {
         ref.read(mangaAcquisitionControllerProvider.notifier).refresh(),
       );
     }
-    if (_section == MangaHubSection.sources) {
-      unawaited(ref.read(marketplaceControllerProvider.notifier).refresh());
+    final extensions = ref.read(mangaExtensionControllerProvider);
+    if (_section == MangaHubSection.browse && extensions.query.isNotEmpty) {
+      _searchMangaExtensions(extensions.query);
+      return;
     }
     if (_section == MangaHubSection.browse && state.selectedSource != null) {
       unawaited(_controller.refresh());
@@ -223,6 +243,15 @@ class _MangaScreenState extends ConsumerState<MangaScreen> {
     unawaited(
       ref.read(mangaExtensionControllerProvider.notifier).search(query),
     );
+  }
+
+  void _selectMangaSearchSource(String? id) {
+    final controller = ref.read(mangaExtensionControllerProvider.notifier);
+    final current = ref.read(mangaExtensionControllerProvider);
+    if (current.selectedProviderId == id) return;
+    final query = current.query;
+    controller.selectProvider(id);
+    if (query.isNotEmpty) _searchMangaExtensions(query);
   }
 
   KeyEventResult _handleHeaderKey(KeyEvent event, TetoTopLevelLayout layout) {
@@ -246,14 +275,70 @@ class _MangaScreenState extends ConsumerState<MangaScreen> {
     return KeyEventResult.ignored;
   }
 
+  Widget _buildHeader(
+    MangaHubState state,
+    MangaExtensionState extensions,
+    TetoTopLevelLayout layout,
+  ) => Column(
+    key: const ValueKey('manga-scrolling-header'),
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      _MangaHeader(
+        state: state,
+        queryController: _queryController,
+        searchFocus: _searchFocus,
+        refreshFocus: _refreshFocus,
+        searchVisible: _section == MangaHubSection.browse,
+        onSearchEditingChanged: (value) => _searchEditing = value,
+        onSearchChanged: _controller.setQuery,
+        onSearchSubmitted: _searchMangaExtensions,
+        onRefresh: state.isLoading ? null : _refresh,
+        onExitLeft: layout.usesPersistentNavigation
+            ? layout.focusRail
+            : _classicNavigationFocus.requestFocus,
+        onExitDown: () => requestTvFocusAndReveal(_sectionFocus[_section]!),
+      ),
+      const SizedBox(height: 12),
+      _MangaSectionBar(
+        selected: _section,
+        focusNodes: _sectionFocus,
+        onSelected: _setSection,
+        onExitDown: () {
+          if (_section == MangaHubSection.browse &&
+              extensions.enabledSources.isEmpty &&
+              state.sources.isEmpty &&
+              state.selectedFeed == null) {
+            requestTvFocusAndReveal(_searchFocus);
+            return;
+          }
+          requestTvFocusAndReveal(_fallbackContentFocus);
+        },
+        onExitUp: () => requestTvFocusAndReveal(
+          _section == MangaHubSection.browse ? _searchFocus : _refreshFocus,
+        ),
+        onExitLeft: layout.usesPersistentNavigation
+            ? layout.focusRail
+            : _classicNavigationFocus.requestFocus,
+      ),
+      const SizedBox(height: 14),
+      if (state.isLoading)
+        LinearProgressIndicator(
+          key: const ValueKey('manga-loading'),
+          minHeight: 2,
+          color: context.appPalette.accentBright,
+        )
+      else
+        const SizedBox(height: 2),
+      const SizedBox(height: 8),
+    ],
+  );
+
   @override
   Widget build(BuildContext context) {
     final preferences = ref.watch(settingsPreferencesProvider);
     final state = ref.watch(mangaHubControllerProvider);
     final extensions = ref.watch(mangaExtensionControllerProvider);
     final acquisitions = ref.watch(mangaAcquisitionControllerProvider);
-    final marketplace = ref.watch(marketplaceControllerProvider);
-    final aniyomiEnabled = ref.watch(aniyomiEnabledProvider);
     ref.listen<MangaHubState>(mangaHubControllerProvider, (previous, next) {
       final error = next.error;
       if (error != null && error != previous?.error) _showMessage(error);
@@ -304,160 +389,79 @@ class _MangaScreenState extends ConsumerState<MangaScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    _MangaHeader(
-                      state: state,
-                      queryController: _queryController,
-                      searchFocus: _searchFocus,
-                      searchVisible: _section == MangaHubSection.browse,
-                      onSearchEditingChanged: (value) => _searchEditing = value,
-                      onSearchChanged: _controller.setQuery,
-                      onSearchSubmitted: _searchMangaExtensions,
-                      onRefresh: state.isLoading ? null : _refresh,
-                    ),
-                    const SizedBox(height: 12),
-                    _MangaSectionBar(
-                      selected: _section,
-                      focusNodes: _sectionFocus,
-                      onSelected: _setSection,
-                      onExitDown: () {
-                        if (_section == MangaHubSection.sources &&
-                            _sourcesEntry.focusFirst != null) {
-                          _sourcesEntry.focusFirst!();
-                        } else {
-                          requestTvFocusAndReveal(_fallbackContentFocus);
-                        }
-                      },
-                      onExitLeft: layout.usesPersistentNavigation
-                          ? layout.focusRail
-                          : _classicNavigationFocus.requestFocus,
-                    ),
-                    const SizedBox(height: 14),
-                    if (state.isLoading)
-                      LinearProgressIndicator(
-                        key: const ValueKey('manga-loading'),
-                        minHeight: 2,
-                        color: context.appPalette.accentBright,
-                      )
-                    else
-                      const SizedBox(height: 2),
-                    const SizedBox(height: 8),
                     Expanded(
-                      child: AnimatedSwitcher(
-                        duration: const Duration(milliseconds: 180),
-                        child: switch (_section) {
-                          MangaHubSection.library => MangaLibraryView(
-                            key: const ValueKey('manga-library'),
-                            state: state,
-                            firstFocusNode: _fallbackContentFocus,
-                            onExitUp: () => requestTvFocusAndReveal(
-                              _sectionFocus[MangaHubSection.library]!,
-                            ),
-                            onBrowse: () => _setSection(MangaHubSection.browse),
-                            onOpen: _openLibraryEntry,
-                            onRemove: _removeLibraryEntry,
-                            onContinue: _continueLibraryEntry,
-                            onMigrate: _migrateLibraryEntry,
-                            onTracking: _trackLibraryEntry,
-                            onAcknowledge: _acknowledgeUpdates,
-                            onCheckUpdates: _checkLibraryUpdates,
-                            onBackup: () async {
-                              if (await showMangaBackupDialog(context, ref) &&
-                                  mounted) {
-                                await _controller.initialize();
-                              }
-                            },
+                      child: switch (_section) {
+                        MangaHubSection.library => MangaLibraryView(
+                          onOpenTracker: _openTrackerReading,
+                          key: const ValueKey('manga-library'),
+                          state: state,
+                          header: _buildHeader(state, extensions, layout),
+                          downloads: acquisitions.isInitializing
+                              ? state.downloads
+                              : acquisitions.jobs,
+                          onOpenDownload: _openDownload,
+                          onManageSources: () =>
+                              context.push('/settings/marketplace'),
+                          onExitLeft: layout.usesPersistentNavigation
+                              ? layout.focusRail
+                              : _classicNavigationFocus.requestFocus,
+                          firstFocusNode: _fallbackContentFocus,
+                          onExitUp: () => requestTvFocusAndReveal(
+                            _sectionFocus[MangaHubSection.library]!,
                           ),
-                          MangaHubSection.browse => _MangaBrowseView(
-                            key: const ValueKey('manga-browse'),
-                            state: state,
-                            extensions: extensions,
-                            firstFocusNode: _fallbackContentFocus,
-                            onAddSource: _addSource,
-                            onSelectSource: (source) =>
-                                unawaited(_controller.selectSource(source.id)),
-                            onBack: _controller.back,
-                            onNavigate: (link) =>
-                                unawaited(_controller.navigate(link)),
-                            onOpenPublication: _showPublication,
-                            onSelectExtensionProvider: (providerId) {
-                              ref
-                                  .read(
-                                    mangaExtensionControllerProvider.notifier,
-                                  )
-                                  .selectProvider(providerId);
-                            },
-                            onSearchExtensions: _searchMangaExtensions,
-                            onOpenExtensionTitle: _showExtensionTitle,
-                            onManageExtensions: () =>
-                                context.push('/settings/marketplace'),
+                          onBrowse: () => _setSection(MangaHubSection.browse),
+                          onOpen: _openLibraryEntry,
+                          onRemove: _removeLibraryEntry,
+                          onContinue: _continueLibraryEntry,
+                          onMigrate: _migrateLibraryEntry,
+                          onTracking: _trackLibraryEntry,
+                          onAcknowledge: _acknowledgeUpdates,
+                          onCheckUpdates: _checkLibraryUpdates,
+                          onBackup: () async {
+                            if (await showMangaBackupDialog(context, ref) &&
+                                mounted) {
+                              await _controller.initialize();
+                            }
+                          },
+                        ),
+                        MangaHubSection.browse => _MangaBrowseView(
+                          key: const ValueKey('manga-browse'),
+                          header: _buildHeader(state, extensions, layout),
+                          state: state,
+                          extensions: extensions,
+                          firstFocusNode: _fallbackContentFocus,
+                          resultFocusNode: _browseResultFocus,
+                          resultScrollController: _browseResultsScroll,
+                          onExitUp: () => requestTvFocusAndReveal(
+                            _sectionFocus[MangaHubSection.browse]!,
                           ),
-                          MangaHubSection.downloads => _MangaDownloadsView(
-                            key: const ValueKey('manga-downloads'),
-                            state: acquisitions,
-                            firstFocusNode: _fallbackContentFocus,
-                            onBrowse: () => _setSection(MangaHubSection.browse),
-                            onOpen: _openDownload,
-                            onCancel: _cancelDownload,
-                            onPause: _pauseDownload,
-                            onRetry: _retryDownload,
-                            onDelete: _deleteDownload,
-                          ),
-                          MangaHubSection.sources => _MangaSourcesView(
-                            key: const ValueKey('manga-sources'),
-                            showAniyomiExperiments: aniyomiEnabled,
-                            entry: _sourcesEntry,
-                            sources: state.sources,
-                            marketplace: marketplace,
-                            selectedSourceId: state.selectedSource?.id,
-                            firstFocusNode: _fallbackContentFocus,
-                            onExitUp: () => requestTvFocusAndReveal(
-                              _sectionFocus[MangaHubSection.sources]!,
-                            ),
-                            onExitLeft: layout.usesPersistentNavigation
-                                ? layout.focusRail
-                                : _classicNavigationFocus.requestFocus,
-                            onAddRepository: _addMangaRepository,
-                            onRefreshRepositories: () => unawaited(
-                              ref
-                                  .read(marketplaceControllerProvider.notifier)
-                                  .refresh(),
-                            ),
-                            onToggleRepository: (repository) => unawaited(
-                              _setMangaRepositoryEnabled(repository),
-                            ),
-                            onRemoveRepository: (repository) =>
-                                unawaited(_removeMangaRepository(repository)),
-                            onInstallExtension: (addon) =>
-                                unawaited(_installMangaExtension(addon)),
-                            onToggleExtension: (addon) =>
-                                unawaited(_setMangaExtensionEnabled(addon)),
-                            onUninstallExtension: (addon) =>
-                                unawaited(_uninstallMangaExtension(addon)),
-                            onBrowseExtensions: () =>
-                                _setSection(MangaHubSection.browse),
-                            onOpen: (source) async {
-                              if (source.kind ==
-                                  StoredMangaSourceKind.repository) {
-                                await _controller.selectSource(source.id);
-                                return;
-                              }
-                              if (await _controller.selectSource(source.id)) {
-                                _setSection(MangaHubSection.browse);
-                              }
-                            },
-                            onToggle: (source) => unawaited(
-                              _controller.setSourceEnabled(
-                                source.id,
-                                !source.enabled,
-                              ),
-                            ),
-                            onCredentials: _editCredentials,
-                            onRemove: _removeSource,
-                            onManageExtensions: () =>
-                                context.push('/settings/marketplace'),
-                          ),
-                        },
-                      ),
+                          onExitLeft: layout.usesPersistentNavigation
+                              ? layout.focusRail
+                              : _classicNavigationFocus.requestFocus,
+                          onSelectSource: (source) =>
+                              unawaited(_controller.selectSource(source.id)),
+                          onBack: _controller.back,
+                          onNavigate: (link) =>
+                              unawaited(_controller.navigate(link)),
+                          onOpenPublication: _showPublication,
+                          onManagePublication: _showPublicationMenu,
+                          onSelectExtensionProvider: _selectMangaSearchSource,
+                          onOpenExtensionTitle: _showExtensionTitle,
+                          onManageExtensionTitle: _showExtensionMenu,
+                        ),
+                        MangaHubSection.downloads => _MangaDownloadsView(
+                          key: const ValueKey('manga-downloads'),
+                          header: _buildHeader(state, extensions, layout),
+                          state: acquisitions,
+                          firstFocusNode: _fallbackContentFocus,
+                          onBrowse: () => _setSection(MangaHubSection.browse),
+                          onOpen: _openDownload,
+                          onCancel: _cancelDownload,
+                          onPause: _pauseDownload,
+                          onRetry: _retryDownload,
+                          onDelete: _deleteDownload,
+                        ),
+                      },
                     ),
                   ],
                 ),
@@ -467,178 +471,6 @@ class _MangaScreenState extends ConsumerState<MangaScreen> {
         ),
       ),
     );
-  }
-
-  Future<void> _addSource() async {
-    _setSection(MangaHubSection.sources);
-    await _addMangaRepository();
-  }
-
-  Future<void> _addMangaRepository() async {
-    final input = await showDialog<String>(
-      context: context,
-      builder: (context) => const _MangaRepositoryDialog(),
-    );
-    if (input == null) return;
-    final candidates = splitSourceUrlInput(input);
-    final rejection = _repositoryFormatRejection(candidates);
-    if (rejection != null) {
-      _showMessage(rejection);
-      return;
-    }
-    try {
-      final result = await ref
-          .read(marketplaceControllerProvider.notifier)
-          .addRepositories(input);
-      if (!mounted) return;
-      final detail = result.rejected.isEmpty
-          ? result.summary
-          : '${result.summary} ${result.rejected.first}';
-      _showMessage(detail);
-    } catch (_) {
-      _showMessage(_ui.text("TetoTV could not add that manga repository."));
-    }
-  }
-
-  Future<void> _setMangaRepositoryEnabled(AddonRepository repository) async {
-    try {
-      await ref
-          .read(marketplaceControllerProvider.notifier)
-          .setRepositoryEnabled(repository, !repository.enabled);
-    } catch (_) {
-      _showMessage(_ui.text("TetoTV could not update that repository."));
-    }
-  }
-
-  Future<void> _removeMangaRepository(AddonRepository repository) async {
-    final confirmed = await _confirm(
-      title: _ui.text("Remove repository?"),
-      message: _ui.text(
-        "Installed extensions stay installed. Add this repository URL again later if you want to browse its catalog or receive updates.",
-      ),
-      action: 'Remove',
-    );
-    if (!confirmed) return;
-    try {
-      await ref
-          .read(marketplaceControllerProvider.notifier)
-          .removeRepository(repository);
-      _showMessage(_ui.text("Manga repository removed."));
-    } catch (_) {
-      _showMessage(_ui.text("TetoTV could not remove that repository."));
-    }
-  }
-
-  Future<void> _installMangaExtension(MarketplaceAddon addon) async {
-    final marketplace = ref.read(marketplaceControllerProvider);
-    final installed = marketplace.installedById(addon.id);
-    final updating = installed != null;
-    final confirmed = await _confirm(
-      title: '${updating ? 'Update' : 'Install'} ${addon.name}?',
-      message: _ui.text(
-        "This third-party manga source can receive manga searches and selected title or chapter IDs and can make bounded public internet requests to validated HTTPS destinations. It runs in TetoTV’s restricted provider runtime and cannot access account tokens, device files, or native Android APIs. Only continue if you trust its repository.",
-      ),
-      action: updating ? 'Update' : 'Install',
-    );
-    if (!confirmed) return;
-    try {
-      await ref.read(marketplaceControllerProvider.notifier).install(addon);
-      _showMessage('${addon.name} ${updating ? 'updated' : 'installed'}.');
-    } on FormatException catch (error) {
-      _showMessage(error.message);
-    } catch (_) {
-      _showMessage(
-        _ui.text("TetoTV could not install {value1}.", {'value1': addon.name}),
-      );
-    }
-  }
-
-  Future<void> _setMangaExtensionEnabled(InstalledStreamingAddon addon) async {
-    try {
-      await ref
-          .read(marketplaceControllerProvider.notifier)
-          .setAddonEnabled(addon.manifest.id, !addon.enabled);
-    } catch (_) {
-      _showMessage(
-        _ui.text("TetoTV could not update {value1}.", {
-          'value1': addon.manifest.name,
-        }),
-      );
-    }
-  }
-
-  Future<void> _uninstallMangaExtension(InstalledStreamingAddon addon) async {
-    final confirmed = await _confirm(
-      title: _ui.text("Uninstall {value1}?", {'value1': addon.manifest.name}),
-      message: _ui.text(
-        "This source will stop appearing in Manga. Saved reading progress and downloaded chapters are kept.",
-      ),
-      action: 'Uninstall',
-    );
-    if (!confirmed) return;
-    try {
-      await ref
-          .read(marketplaceControllerProvider.notifier)
-          .uninstall(addon.manifest.id);
-      _showMessage(
-        _ui.text("{value1} uninstalled.", {'value1': addon.manifest.name}),
-      );
-    } catch (_) {
-      _showMessage(
-        _ui.text("TetoTV could not uninstall {value1}.", {
-          'value1': addon.manifest.name,
-        }),
-      );
-    }
-  }
-
-  Future<void> _editCredentials(StoredMangaSource source) async {
-    final draft = await showDialog<_MangaCredentialDraft>(
-      context: context,
-      builder: (context) => _MangaCredentialDialog(sourceName: source.name),
-    );
-    if (draft == null) return;
-    try {
-      final store = ref.read(mangaSourceCredentialStoreProvider);
-      if (draft.clear) {
-        await store.delete(source.id);
-        _showMessage(_ui.text("Credentials removed from protected storage."));
-        return;
-      }
-      final credential = draft.credential;
-      if (credential == null) return;
-      await store.write(source.id, credential);
-      _showMessage(_ui.text("Credentials saved in protected storage."));
-    } on FormatException catch (error) {
-      _showMessage(error.message);
-    } catch (_) {
-      _showMessage(
-        _ui.text("TetoTV could not update that protected credential."),
-      );
-    }
-  }
-
-  Future<void> _removeSource(StoredMangaSource source) async {
-    final confirmed = await _confirm(
-      title: _ui.text("Remove {value1}?", {'value1': source.name}),
-      message: _ui.text(
-        "This removes the source, its protected credential, saved library entries, reading progress, and its manga downloads from TetoTV.",
-      ),
-      action: 'Remove',
-    );
-    if (!confirmed) return;
-    try {
-      final removed = await _controller.removeSource(source.id);
-      if (removed) {
-        _showMessage(_ui.text("Manga source and its local data removed."));
-      }
-    } catch (_) {
-      _showMessage(
-        _ui.text(
-          "TetoTV could not safely remove all downloaded files. The source was kept.",
-        ),
-      );
-    }
   }
 
   Future<void> _removeLibraryEntry(MangaLibraryEntry entry) async {
@@ -785,7 +617,7 @@ class _MangaScreenState extends ConsumerState<MangaScreen> {
       );
       return;
     }
-    final target = await showDialog<MangaLibraryEntry>(
+    final target = await showTetoDialog<MangaLibraryEntry>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text(context.tr('Choose the new source edition')),
@@ -969,34 +801,182 @@ class _MangaScreenState extends ConsumerState<MangaScreen> {
     }
   }
 
-  Future<void> _showPublication(MangaPublication publication) async {
+  Future<void> _showExtensionMenu(MangaExtensionTitle title) async {
+    final binding = _bindAction();
+    final focus = FocusManager.instance.primaryFocus;
+    try {
+      final saved = await binding.extension.isInLibrary(title);
+      binding.check();
+      if (!mounted) return;
+      final action = await showTetoDialog<String>(
+        context: context,
+        builder: (_) => MangaChoiceDialog<String>(
+          title: title.title,
+          value: 'details',
+          markSelection: false,
+          choices: {
+            'details': _ui.text('Chapters'),
+            'library': _ui.text(
+              saved ? 'Remove from library' : 'Add to library',
+            ),
+            'cover': _ui.text('Choose cover'),
+          },
+        ),
+      );
+      binding.check();
+      if (action == 'details') {
+        await _showExtensionTitle(title, action: binding);
+      }
+      if (action == 'cover' && mounted) {
+        await showTetoDialog<void>(
+          context: context,
+          builder: (_) => MangaCoverRepairDialog(
+            title: title.title,
+            language: title.language,
+            year: title.year,
+          ),
+        );
+      }
+      if (action == 'library') {
+        await binding.extension.toggleLibrary(title);
+        binding.check();
+        await binding.hub.initialize();
+      }
+    } catch (_) {
+      if (binding.isCurrent()) {
+        _showMessage(_ui.text('That manga source could not open this title.'));
+      }
+    } finally {
+      if (binding.isCurrent() && focus?.context != null) {
+        requestTvFocusAndReveal(focus!);
+      }
+    }
+  }
+
+  Future<void> _openTrackerReading(MangaTrackerReadingItem item) async {
+    final binding = _bindAction();
+    try {
+      final key = await ref
+          .read(mangaTrackingControllerProvider)
+          .readingBinding(item);
+      binding.check();
+      if (key != null) {
+        final entry = await binding.store.libraryEntry(
+          ownerKey: key.ownerKey,
+          sourceId: key.sourceId,
+          entryId: key.publicationId,
+        );
+        binding.check();
+        if (entry != null) {
+          final title = binding.extension.isExtensionLibraryEntry(entry)
+              ? await binding.extension.openLibraryEntry(entry)
+              : null;
+          binding.check();
+          if (title != null) {
+            final chapters = orderedMangaChapters(
+              await binding.extension.chapters(title),
+            );
+            binding.check();
+            final next = selectMangaTrackerResumeChapter(
+              chapters,
+              item.completedChapters,
+            );
+            if (next == null) {
+              await _showExtensionTitle(title, action: binding);
+              return;
+            }
+            await _openBoundReader(
+              binding,
+              await _readerForExtensionChapter(
+                title,
+                next,
+                chapterList: chapters,
+                action: binding,
+              ),
+            );
+            return;
+          }
+        }
+      }
+      _queryController.text = item.record.title;
+      _setSection(MangaHubSection.browse);
+      binding.extension.selectProvider(null);
+      unawaited(binding.extension.search(item.record.title));
+      _showMessage(
+        _ui.text(
+          'Choose your source, then confirm this manga in Manga tracking to enable direct resume.',
+        ),
+      );
+    } catch (_) {
+      if (binding.isCurrent()) {
+        _showMessage(
+          _ui.text(
+            'The Reading entry could not be opened. Refresh the list or reconnect the tracker.',
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _showPublicationMenu(MangaPublication publication) async {
     final binding = _bindAction(catalog: true);
-    await showModalBottomSheet<void>(
+    final focus = FocusManager.instance.primaryFocus;
+    final action = await showTetoDialog<String>(
       context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      backgroundColor: Colors.transparent,
-      builder: (sheetContext) => _MangaPublicationSheet(
-        publication: publication,
-        source: binding.hub.snapshot.selectedSource,
-        inLibrary: _isInLibrary(publication),
-        onRead: () async {
-          if (!binding.isCurrent()) return;
-          Navigator.of(sheetContext).pop();
-          await _readPublication(publication, action: binding);
-        },
-        onLibrary: () async {
-          if (!binding.isCurrent()) return;
-          await binding.hub.toggleLibrary(publication);
-          if (sheetContext.mounted) Navigator.of(sheetContext).pop();
-        },
-        onDownload: () {
-          if (!binding.isCurrent()) return;
-          Navigator.of(sheetContext).pop();
-          unawaited(_downloadPublication(publication, action: binding));
+      builder: (_) => MangaChoiceDialog<String>(
+        title: publication.title,
+        value: 'details',
+        markSelection: false,
+        choices: {
+          'details': _ui.text('Chapters'),
+          'read': _ui.text('Read now'),
+          'download': _ui.text('Download'),
         },
       ),
     );
+    if (!binding.isCurrent()) return;
+    if (action == 'details') await _showPublication(publication);
+    if (action == 'read') await _readPublication(publication, action: binding);
+    if (action == 'download') {
+      await _downloadPublication(publication, action: binding);
+    }
+    if (binding.isCurrent() && focus?.context != null) {
+      requestTvFocusAndReveal(focus!);
+    }
+  }
+
+  Future<void> _showPublication(MangaPublication publication) async {
+    final binding = _bindAction(catalog: true);
+    final returnFocus = FocusManager.instance.primaryFocus;
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (sheetContext) => Scaffold(
+          backgroundColor: context.appPalette.background,
+          body: _MangaPublicationSheet(
+            publication: publication,
+            source: binding.hub.snapshot.selectedSource,
+            inLibrary: _isInLibrary(publication),
+            onRead: () async {
+              if (!binding.isCurrent()) return;
+              await _readPublication(publication, action: binding);
+            },
+            onLibrary: () async {
+              if (!binding.isCurrent()) return;
+              await binding.hub.toggleLibrary(publication);
+              if (sheetContext.mounted) Navigator.of(sheetContext).pop();
+            },
+            onDownload: () {
+              if (!binding.isCurrent()) return;
+              Navigator.of(sheetContext).pop();
+              unawaited(_downloadPublication(publication, action: binding));
+            },
+          ),
+        ),
+      ),
+    );
+    if (binding.isCurrent() && returnFocus?.context != null) {
+      requestTvFocusAndReveal(returnFocus!);
+    }
   }
 
   Future<void> _showExtensionTitle(
@@ -1004,113 +984,104 @@ class _MangaScreenState extends ConsumerState<MangaScreen> {
     _MangaActionBinding? action,
   }) async {
     final binding = action ?? _bindAction();
+    final returnFocus = FocusManager.instance.primaryFocus;
     try {
       binding.check();
       final inLibrary = await binding.extension.isInLibrary(title);
       binding.check();
       if (!mounted) return;
-      await showModalBottomSheet<void>(
-        context: context,
-        isScrollControlled: true,
-        useSafeArea: true,
-        backgroundColor: Colors.transparent,
-        builder: (sheetContext) => MangaChapterSheet(
-          title: title,
-          expectedController: binding.extension,
-          initiallyInLibrary: inLibrary,
-          loadChapters: () async {
-            binding.check();
-            final chapters = await binding.extension.chapters(title);
-            binding.check();
-            return chapters;
-          },
-          onRead: (chapter, ordered) async {
-            binding.check();
-            Navigator.of(sheetContext).pop();
-            await _readExtensionChapter(
-              title,
-              chapter,
-              chapterList: ordered,
-              action: binding,
-            );
-          },
-          onDownload: (chapter) async {
-            binding.check();
-            final request = await binding.extension.buildDownloadRequest(
-              title,
-              chapter,
-            );
-            binding.check();
-            if (!sheetContext.mounted) return;
-            await binding.downloads.start(
-              request,
-              validateAdmission: () {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (sheetContext) => Scaffold(
+            backgroundColor: context.appPalette.background,
+            body: MangaChapterSheet(
+              fullScreen: true,
+              metadata: () => binding.extension.metadataFor(title),
+              downloads: ref.read(mangaAcquisitionControllerProvider).jobs,
+              title: title,
+              expectedController: binding.extension,
+              initiallyInLibrary: inLibrary,
+              loadChapters: () async {
                 binding.check();
-                if (!sheetContext.mounted) {
-                  throw StateError('Manga chapter browser closed.');
-                }
+                final chapters = await binding.extension.chapters(title);
+                binding.check();
+                return chapters;
               },
-            );
-            if (sheetContext.mounted) Navigator.of(sheetContext).pop();
-            if (binding.isCurrent()) _setSection(MangaHubSection.downloads);
-          },
-          onDownloadMany: (chapters) async {
-            for (final chapter in chapters.take(10)) {
-              binding.check();
-              if (!sheetContext.mounted) return;
-              final request = await binding.extension.buildDownloadRequest(
-                title,
-                chapter,
-              );
-              binding.check();
-              if (!sheetContext.mounted) return;
-              await binding.downloads.start(
-                request,
-                validateAdmission: () {
+              onRead: (chapter, ordered) async {
+                binding.check();
+                final request = await _readerForExtensionChapter(
+                  title,
+                  chapter,
+                  chapterList: ordered,
+                  action: binding,
+                );
+                binding.check();
+                if (!sheetContext.mounted) return;
+                // Leave the chapter browser underneath the reader. Back returns
+                // to the same manga, with refreshed progress, instead of search.
+                await _openBoundReader(binding, request);
+              },
+              onDownload: (chapter) async {
+                binding.check();
+                final request = await binding.extension.buildDownloadRequest(
+                  title,
+                  chapter,
+                );
+                binding.check();
+                if (!sheetContext.mounted) return;
+                await binding.downloads.start(
+                  request,
+                  validateAdmission: () {
+                    binding.check();
+                    if (!sheetContext.mounted) {
+                      throw StateError('Manga chapter browser closed.');
+                    }
+                  },
+                );
+                if (sheetContext.mounted) Navigator.of(sheetContext).pop();
+                if (binding.isCurrent()) _setSection(MangaHubSection.downloads);
+              },
+              onDownloadMany: (chapters) async {
+                for (final chapter in chapters.take(10)) {
                   binding.check();
-                  if (!sheetContext.mounted) {
-                    throw StateError('Manga chapter browser closed.');
-                  }
-                },
-              );
-            }
-            if (sheetContext.mounted) Navigator.of(sheetContext).pop();
-            if (binding.isCurrent()) _setSection(MangaHubSection.downloads);
-          },
-          onLibrary: () async {
-            binding.check();
-            final saved = await binding.extension.toggleLibrary(title);
-            binding.check();
-            await binding.hub.initialize();
-            return saved;
-          },
+                  if (!sheetContext.mounted) return;
+                  final request = await binding.extension.buildDownloadRequest(
+                    title,
+                    chapter,
+                  );
+                  binding.check();
+                  if (!sheetContext.mounted) return;
+                  await binding.downloads.start(
+                    request,
+                    validateAdmission: () {
+                      binding.check();
+                      if (!sheetContext.mounted) {
+                        throw StateError('Manga chapter browser closed.');
+                      }
+                    },
+                  );
+                }
+                if (sheetContext.mounted) Navigator.of(sheetContext).pop();
+                if (binding.isCurrent()) _setSection(MangaHubSection.downloads);
+              },
+              onLibrary: () async {
+                binding.check();
+                final saved = await binding.extension.toggleLibrary(title);
+                binding.check();
+                await binding.hub.initialize();
+                return saved;
+              },
+            ),
+          ),
         ),
       );
     } catch (_) {
       if (binding.isCurrent()) {
         _showMessage(_ui.text('That manga source could not open this title.'));
       }
-    }
-  }
-
-  Future<void> _readExtensionChapter(
-    MangaExtensionTitle title,
-    MangaExtensionChapter chapter, {
-    List<MangaExtensionChapter>? chapterList,
-    _MangaActionBinding? action,
-  }) async {
-    final binding = action ?? _bindAction();
-    try {
-      final request = await _readerForExtensionChapter(
-        title,
-        chapter,
-        chapterList: chapterList,
-        action: binding,
-      );
-      await _openBoundReader(binding, request);
-    } catch (_) {
-      if (binding.isCurrent()) {
-        _showMessage(_ui.text('That manga chapter could not be opened.'));
+    } finally {
+      if (binding.isCurrent() && returnFocus?.context != null) {
+        requestTvFocusAndReveal(returnFocus!);
       }
     }
   }
@@ -1158,6 +1129,44 @@ class _MangaScreenState extends ConsumerState<MangaScreen> {
     return binding.hub.applySavedProgress(
       MangaReaderRequest(
         ownerKey: owner,
+        refreshChapter: local != null
+            ? null
+            : () => _readerForExtensionChapter(
+                title,
+                chapter,
+                chapterList: ordered,
+                action: binding,
+              ),
+        chapters: ordered == null
+            ? resolved.chapters
+            : [
+                for (final c in ordered)
+                  MangaReaderChapter(
+                    id: mangaExtensionChapterId(
+                      title.providerId,
+                      title.id,
+                      c.id,
+                    ),
+                    title: c.title,
+                  ),
+              ],
+        resolveChapter: ordered == null
+            ? resolved.resolveChapter
+            : (id) => _readerForExtensionChapter(
+                title,
+                ordered!.firstWhere(
+                  (c) =>
+                      mangaExtensionChapterId(
+                        title.providerId,
+                        title.id,
+                        c.id,
+                      ) ==
+                      id,
+                ),
+                chapterList: ordered,
+                action: binding,
+              ),
+        origin: resolved.origin,
         sourceId: resolved.sourceId,
         publicationId: resolved.publicationId,
         chapterId: resolved.chapterId,
@@ -1165,9 +1174,64 @@ class _MangaScreenState extends ConsumerState<MangaScreen> {
         coverUri:
             resolved.coverUri ??
             (title.imageHeaders.isEmpty ? title.image : null),
+        resolveDiscordArtwork:
+            resolved.resolveDiscordArtwork ?? title.resolveDiscordArtwork,
         chapterTitle: resolved.chapterTitle,
         chapterNumber: resolved.chapterNumber,
         pages: resolved.pages,
+        downloadNextChapters: next == null
+            ? null
+            : (count) async {
+                if (count < 1 || count > 5) throw ArgumentError.value(count);
+                binding.check();
+                final history = await extension.chapterHistory(title);
+                binding.check();
+                final completed = history
+                    .where((row) => row.completed)
+                    .map((row) => row.chapterId)
+                    .toSet();
+                final upcoming = ordered!
+                    .skip(index + 1)
+                    .where(
+                      (item) => !completed.contains(
+                        mangaExtensionChapterId(
+                          title.providerId,
+                          title.id,
+                          item.id,
+                        ),
+                      ),
+                    )
+                    .take(count);
+                for (final item in upcoming) {
+                  binding.check();
+                  final id = mangaExtensionDownloadJobId(
+                    source,
+                    entry,
+                    mangaExtensionChapterId(
+                      title.providerId,
+                      title.id,
+                      item.id,
+                    ),
+                  );
+                  final existing = ref
+                      .read(mangaAcquisitionControllerProvider)
+                      .job(id);
+                  if (existing != null &&
+                      (existing.status == MangaDownloadJobStatus.completed ||
+                          _isActiveDownload(existing.status))) {
+                    continue;
+                  }
+                  final download = await extension.buildDownloadRequest(
+                    title,
+                    item,
+                  );
+                  binding.check();
+                  await binding.downloads.start(
+                    download,
+                    validateAdmission: binding.check,
+                  );
+                }
+              },
         resolvePreviousChapter: previous == null
             ? null
             : () => _readerForExtensionChapter(
@@ -1229,7 +1293,7 @@ class _MangaScreenState extends ConsumerState<MangaScreen> {
           );
           binding.check();
           if (!mounted) return;
-          final local = await showDialog<MangaReaderRequest>(
+          final local = await showTetoDialog<MangaReaderRequest>(
             context: context,
             barrierDismissible: false,
             builder: (context) => _MangaAcquisitionDialog(
@@ -1421,7 +1485,7 @@ class _MangaScreenState extends ConsumerState<MangaScreen> {
     required String message,
     required String action,
   }) async =>
-      (await showDialog<bool>(
+      (await showTetoDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
           title: Text(title),
@@ -1549,21 +1613,27 @@ class _MangaHeader extends StatelessWidget {
     required this.state,
     required this.queryController,
     required this.searchFocus,
+    required this.refreshFocus,
     required this.searchVisible,
     required this.onSearchEditingChanged,
     required this.onSearchChanged,
     required this.onSearchSubmitted,
     required this.onRefresh,
+    required this.onExitLeft,
+    required this.onExitDown,
   });
 
   final MangaHubState state;
   final TextEditingController queryController;
   final FocusNode searchFocus;
+  final FocusNode refreshFocus;
   final bool searchVisible;
   final ValueChanged<bool> onSearchEditingChanged;
   final ValueChanged<String> onSearchChanged;
   final ValueChanged<String> onSearchSubmitted;
   final VoidCallback? onRefresh;
+  final VoidCallback onExitLeft;
+  final VoidCallback onExitDown;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -1591,6 +1661,18 @@ class _MangaHeader extends StatelessWidget {
         icon: Icons.refresh_rounded,
         tooltip: context.tr("Refresh manga"),
         onPressed: onRefresh,
+        focusNode: refreshFocus,
+        onKeyEvent: (_, event) => handleTvDirectionalFocusEvent(
+          event,
+          TvDirectionalFocusCallbacks(
+            left: searchVisible
+                ? () => requestTvFocusAndReveal(searchFocus)
+                : null,
+            right: () {},
+            down: onExitDown,
+            up: () {},
+          ),
+        ),
       );
       if (!searchVisible) {
         return Row(
@@ -1606,13 +1688,17 @@ class _MangaHeader extends StatelessWidget {
           controller: queryController,
           focusNode: searchFocus,
           labelText: context.tr("Search manga"),
-          hintText: context.tr("Title, author, or tag"),
+          hintText: context.tr("Search manga"),
           keyboardTitle: context.tr("Search manga"),
           compactHeader: true,
           variant: TvTextInputVariant.headerSearch,
           onEditingChanged: onSearchEditingChanged,
           onChanged: onSearchChanged,
           onSubmitted: onSearchSubmitted,
+          onExitRight: () => requestTvFocusAndReveal(refreshFocus),
+          onExitLeft: onExitLeft,
+          onExitDown: onExitDown,
+          onExitUp: () {},
         ),
       );
       return compact
@@ -1648,6 +1734,7 @@ class _MangaSectionBar extends StatelessWidget {
     required this.onSelected,
     required this.onExitLeft,
     required this.onExitDown,
+    this.onExitUp,
   });
 
   final MangaHubSection selected;
@@ -1655,6 +1742,7 @@ class _MangaSectionBar extends StatelessWidget {
   final ValueChanged<MangaHubSection> onSelected;
   final VoidCallback onExitLeft;
   final VoidCallback onExitDown;
+  final VoidCallback? onExitUp;
 
   @override
   Widget build(BuildContext context) => SingleChildScrollView(
@@ -1669,6 +1757,7 @@ class _MangaSectionBar extends StatelessWidget {
             focusNode: focusNodes[section]!,
             onPressed: () => onSelected(section),
             onExitDown: onExitDown,
+            onExitUp: onExitUp,
             onExitLeft: section == MangaHubSection.library
                 ? onExitLeft
                 : () => requestTvFocusAndReveal(
@@ -1697,6 +1786,7 @@ class _MangaSectionButton extends StatelessWidget {
     required this.onExitLeft,
     required this.onExitRight,
     required this.onExitDown,
+    this.onExitUp,
   });
 
   final MangaHubSection section;
@@ -1706,6 +1796,7 @@ class _MangaSectionButton extends StatelessWidget {
   final VoidCallback onExitLeft;
   final VoidCallback? onExitRight;
   final VoidCallback onExitDown;
+  final VoidCallback? onExitUp;
 
   @override
   Widget build(BuildContext context) => TvFocusable(
@@ -1718,6 +1809,7 @@ class _MangaSectionButton extends StatelessWidget {
         left: onExitLeft,
         right: onExitRight,
         down: onExitDown,
+        up: onExitUp,
       ),
     ),
     borderRadius: BorderRadius.circular(10),
@@ -1754,33 +1846,75 @@ class _MangaSectionButton extends StatelessWidget {
 
 class _MangaBrowseView extends StatelessWidget {
   const _MangaBrowseView({
+    required this.header,
     required this.state,
     required this.extensions,
     required this.firstFocusNode,
-    required this.onAddSource,
+    required this.resultFocusNode,
+    required this.resultScrollController,
+    required this.onExitUp,
+    required this.onExitLeft,
     required this.onSelectSource,
     required this.onBack,
     required this.onNavigate,
     required this.onOpenPublication,
+    required this.onManagePublication,
     required this.onSelectExtensionProvider,
-    required this.onSearchExtensions,
     required this.onOpenExtensionTitle,
-    required this.onManageExtensions,
+    required this.onManageExtensionTitle,
     super.key,
   });
 
   final MangaHubState state;
+  final Widget header;
   final MangaExtensionState extensions;
   final FocusNode firstFocusNode;
-  final VoidCallback onAddSource;
+  final FocusNode resultFocusNode;
+  final ScrollController resultScrollController;
+  final VoidCallback onExitUp;
+  final VoidCallback onExitLeft;
   final ValueChanged<StoredMangaSource> onSelectSource;
   final bool Function() onBack;
   final ValueChanged<MangaCatalogLink> onNavigate;
   final ValueChanged<MangaPublication> onOpenPublication;
+  final ValueChanged<MangaPublication> onManagePublication;
   final ValueChanged<String?> onSelectExtensionProvider;
-  final ValueChanged<String> onSearchExtensions;
   final ValueChanged<MangaExtensionTitle> onOpenExtensionTitle;
-  final VoidCallback onManageExtensions;
+  final ValueChanged<MangaExtensionTitle> onManageExtensionTitle;
+
+  Future<void> _chooseGroup(
+    BuildContext context,
+    MangaSearchGroup group, {
+    bool manage = false,
+  }) async {
+    final focus = FocusManager.instance.primaryFocus;
+    var title = group.representative;
+    if (group.titles.length > 1) {
+      final selected = await showTetoDialog<int>(
+        context: context,
+        builder: (_) => MangaChoiceDialog<int>(
+          title: context.tr('Choose a source'),
+          value: 0,
+          markSelection: false,
+          choices: {
+            for (var i = 0; i < group.titles.length; i++)
+              i: '${group.titles[i].providerName} · ${group.titles[i].language.toUpperCase()}\n${group.titles[i].title}',
+          },
+        ),
+      );
+      if (!context.mounted) return;
+      if (selected == null) {
+        if (focus?.context != null) requestTvFocusAndReveal(focus!);
+        return;
+      }
+      title = group.titles[selected];
+    }
+    if (manage) {
+      onManageExtensionTitle(title);
+    } else {
+      onOpenExtensionTitle(title);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1790,21 +1924,34 @@ class _MangaBrowseView extends StatelessWidget {
               source.enabled && source.kind != StoredMangaSourceKind.repository,
         )
         .toList(growable: false);
-    final enabledExtensions = extensions.enabledProviders;
+    final enabledExtensions = extensions.searchSources;
     final showingExtensionSearch =
         extensions.searching ||
         extensions.query.isNotEmpty ||
         extensions.results.isNotEmpty;
     if (showingExtensionSearch) {
+      final groups = groupMangaSearchResults(extensions.results);
       return CustomScrollView(
         key: const ValueKey('manga-extension-results'),
+        controller: resultScrollController,
         slivers: [
+          SliverToBoxAdapter(child: header),
           SliverToBoxAdapter(
             child: _MangaExtensionSearchHeader(
               state: extensions,
+              focusNode: firstFocusNode,
+              onExitUp: onExitUp,
+              onExitDown: extensions.results.isEmpty
+                  ? () {}
+                  : () {
+                      // A lazy grid may have disposed its first offscreen card.
+                      // Rebuild that row before asking it to receive TV focus.
+                      if (resultScrollController.hasClients) {
+                        resultScrollController.jumpTo(0);
+                      }
+                      requestTvFocusAndReveal(resultFocusNode);
+                    },
               onSelectProvider: onSelectExtensionProvider,
-              onSearchAgain: () => onSearchExtensions(extensions.query),
-              onManageExtensions: onManageExtensions,
             ),
           ),
           if (extensions.searching)
@@ -1816,11 +1963,13 @@ class _MangaBrowseView extends StatelessWidget {
             ),
           if (extensions.results.isEmpty && !extensions.searching)
             SliverFillRemaining(
-              hasScrollBody: false,
+              hasScrollBody: true,
               child: _MangaEmptyState(
                 icon: Icons.search_off_rounded,
                 title: context.tr("No extension results"),
-                message: extensions.failures.isEmpty
+                message: extensions.error != null
+                    ? context.tr(extensions.error!)
+                    : extensions.failures.isEmpty
                     ? context.tr(
                         "Try another title or choose Search all sources.",
                       )
@@ -1833,20 +1982,23 @@ class _MangaBrowseView extends StatelessWidget {
           else
             SliverPadding(
               padding: const EdgeInsets.fromLTRB(3, 8, 3, 30),
-              sliver: SliverGrid.builder(
-                itemCount: extensions.results.length,
-                gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                  maxCrossAxisExtent: 210,
-                  childAspectRatio: .60,
-                  crossAxisSpacing: 12,
-                  mainAxisSpacing: 14,
-                ),
-                itemBuilder: (context, index) => _MangaExtensionTitleCard(
-                  title: extensions.results[index],
-                  focusNode: index == 0 ? firstFocusNode : null,
-                  onPressed: () =>
-                      onOpenExtensionTitle(extensions.results[index]),
-                ),
+              sliver: MangaPosterGrid(
+                itemIds: [for (final group in groups) group.key],
+                firstFocusNode: resultFocusNode,
+                scrollController: resultScrollController,
+                onExitUp: () => requestTvFocusAndReveal(firstFocusNode),
+                onExitLeft: onExitLeft,
+                itemBuilder: (context, index, focusNode) =>
+                    _MangaExtensionTitleCard(
+                      title: groups[index].representative,
+                      sourceCount: groups[index].titles.length,
+                      focusNode: focusNode,
+                      onPressed: () =>
+                          unawaited(_chooseGroup(context, groups[index])),
+                      onLongPress: () => unawaited(
+                        _chooseGroup(context, groups[index], manage: true),
+                      ),
+                    ),
               ),
             ),
         ],
@@ -1857,83 +2009,60 @@ class _MangaBrowseView extends StatelessWidget {
         key: const ValueKey('manga-source-picker'),
         padding: const EdgeInsets.fromLTRB(3, 3, 3, 24),
         children: [
-          Text(
-            context.tr("Manga extensions"),
-            style: Theme.of(context).textTheme.titleLarge,
-          ),
-          const SizedBox(height: 6),
-          Text(
-            enabledExtensions.isEmpty
-                ? context.tr(
-                    "No manga extensions are enabled. TetoTV bundles and recommends no sources.",
-                  )
-                : context.tr(
-                    "Choose one source or Search all, then enter a title in the search bar above.",
+          header,
+          if (enabledExtensions.isNotEmpty) ...[
+            _MangaExtensionSearchHeader(
+              state: extensions,
+              focusNode: firstFocusNode,
+              onExitUp: onExitUp,
+              onExitDown: () {},
+              onSelectProvider: onSelectExtensionProvider,
+            ),
+            const SizedBox(height: 28),
+            _MangaSearchWelcome(),
+          ] else
+            _MangaEmptyState(
+              icon: Icons.menu_book_rounded,
+              title: context.tr(
+                extensions.enabledSources.isEmpty
+                    ? 'No manga sources'
+                    : 'No manga sources for your app language',
+              ),
+              message: context.tr(
+                extensions.enabledSources.isEmpty
+                    ? 'Add manga sources in Settings → Manage sources. No sources are bundled.'
+                    : 'No enabled manga sources match your app language. Add a matching source in Manage sources or change App language in Settings.',
+              ),
+            ),
+          if (catalogs.isNotEmpty) ...[
+            const SizedBox(height: 24),
+            Text(
+              context.tr("Choose a catalog"),
+              style: Theme.of(context).textTheme.titleLarge,
+            ),
+            const SizedBox(height: 6),
+            Text(
+              context.tr("Only sources you add are shown here."),
+              style: Theme.of(context).textTheme.bodyMedium,
+            ),
+            const SizedBox(height: 14),
+            Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              children: [
+                for (var index = 0; index < catalogs.length; index++)
+                  _MangaActionButton(
+                    key: ValueKey('manga-open-source-${catalogs[index].id}'),
+                    icon: Icons.menu_book_rounded,
+                    label: catalogs[index].name,
+                    focusNode: index == 0 && enabledExtensions.isEmpty
+                        ? firstFocusNode
+                        : null,
+                    onPressed: () => onSelectSource(catalogs[index]),
                   ),
-            style: Theme.of(context).textTheme.bodyMedium,
-          ),
-          const SizedBox(height: 14),
-          Wrap(
-            spacing: 10,
-            runSpacing: 10,
-            children: [
-              if (enabledExtensions.isNotEmpty)
-                _MangaActionButton(
-                  key: const ValueKey('manga-search-all-extensions'),
-                  icon: Icons.manage_search_rounded,
-                  label: context.tr("Search all sources"),
-                  focusNode: firstFocusNode,
-                  prominent: extensions.selectedProviderId == null,
-                  onPressed: () => onSelectExtensionProvider(null),
-                ),
-              for (final addon in enabledExtensions)
-                _MangaActionButton(
-                  key: ValueKey('manga-extension-source-${addon.manifest.id}'),
-                  icon: Icons.extension_rounded,
-                  label: addon.manifest.name,
-                  prominent: extensions.selectedProviderId == addon.manifest.id,
-                  onPressed: () => onSelectExtensionProvider(addon.manifest.id),
-                ),
-              _MangaActionButton(
-                key: const ValueKey('manga-manage-extensions'),
-                icon: Icons.extension_rounded,
-                label: context.tr("Manage extensions"),
-                focusNode: enabledExtensions.isEmpty && catalogs.isEmpty
-                    ? firstFocusNode
-                    : null,
-                onPressed: onManageExtensions,
-              ),
-            ],
-          ),
-          const SizedBox(height: 24),
-          Text(
-            context.tr("Choose a catalog"),
-            style: Theme.of(context).textTheme.titleLarge,
-          ),
-          const SizedBox(height: 6),
-          Text(
-            context.tr("Only sources you add are shown here."),
-            style: Theme.of(context).textTheme.bodyMedium,
-          ),
-          const SizedBox(height: 14),
-          Wrap(
-            spacing: 10,
-            runSpacing: 10,
-            children: [
-              for (var index = 0; index < catalogs.length; index++)
-                _MangaActionButton(
-                  key: ValueKey('manga-open-source-${catalogs[index].id}'),
-                  icon: Icons.menu_book_rounded,
-                  label: catalogs[index].name,
-                  onPressed: () => onSelectSource(catalogs[index]),
-                ),
-              _MangaActionButton(
-                icon: Icons.add_link_rounded,
-                label: context.tr("Add source"),
-                onPressed: onAddSource,
-              ),
-            ],
-          ),
+              ],
+            ),
+          ],
         ],
       );
     }
@@ -1946,7 +2075,9 @@ class _MangaBrowseView extends StatelessWidget {
     final publications = state.visiblePublications;
     return CustomScrollView(
       key: ValueKey('manga-feed-${feed.documentUri}'),
+      controller: resultScrollController,
       slivers: [
+        SliverToBoxAdapter(child: header),
         SliverToBoxAdapter(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(3, 3, 3, 14),
@@ -1956,8 +2087,7 @@ class _MangaBrowseView extends StatelessWidget {
                 Row(
                   children: [
                     if (state.breadcrumbs.isNotEmpty) ...[
-                      _MangaIconAction(
-                        icon: Icons.arrow_back_rounded,
+                      TetoBackButton(
                         tooltip: context.tr("Previous catalog"),
                         onPressed: onBack,
                       ),
@@ -2042,19 +2172,21 @@ class _MangaBrowseView extends StatelessWidget {
         else
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(3, 2, 3, 30),
-            sliver: SliverGrid.builder(
-              itemCount: publications.length,
-              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                maxCrossAxisExtent: 210,
-                childAspectRatio: .60,
-                crossAxisSpacing: 12,
-                mainAxisSpacing: 14,
-              ),
-              itemBuilder: (context, index) => _MangaPublicationCard(
+            sliver: MangaPosterGrid(
+              itemIds: [
+                for (final publication in publications)
+                  mangaPublicationStableId(publication),
+              ],
+              firstFocusNode: resultFocusNode,
+              scrollController: resultScrollController,
+              onExitUp: () => requestTvFocusAndReveal(firstFocusNode),
+              onExitLeft: onExitLeft,
+              itemBuilder: (context, index, focusNode) => _MangaPublicationCard(
                 publication: publications[index],
                 source: state.selectedSource,
-                focusNode: index == 0 ? firstFocusNode : null,
+                focusNode: focusNode,
                 onPressed: () => onOpenPublication(publications[index]),
+                onLongPress: () => onManagePublication(publications[index]),
               ),
             ),
           ),
@@ -2066,76 +2198,187 @@ class _MangaBrowseView extends StatelessWidget {
 class _MangaExtensionSearchHeader extends StatelessWidget {
   const _MangaExtensionSearchHeader({
     required this.state,
+    required this.focusNode,
+    required this.onExitUp,
+    required this.onExitDown,
     required this.onSelectProvider,
-    required this.onSearchAgain,
-    required this.onManageExtensions,
   });
 
   final MangaExtensionState state;
+  final FocusNode focusNode;
+  final VoidCallback onExitUp;
+  final VoidCallback onExitDown;
   final ValueChanged<String?> onSelectProvider;
-  final VoidCallback onSearchAgain;
-  final VoidCallback onManageExtensions;
 
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.fromLTRB(3, 3, 3, 8),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
+  Widget build(BuildContext context) {
+    final sources = state.searchSources;
+    final selected = sources
+        .where((s) => s.id == state.selectedProviderId)
+        .firstOrNull;
+    final heading = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          context.tr("Results for “{value1}”", {'value1': state.query}),
+          state.query.isEmpty
+              ? context.tr('Browse manga')
+              : context.tr('Results for “{value1}”', {'value1': state.query}),
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: Theme.of(context).textTheme.titleLarge,
+          style: Theme.of(
+            context,
+          ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
         ),
-        const SizedBox(height: 5),
+        if (state.sourceStatuses.isNotEmpty) ...[
+          const SizedBox(height: 5),
+          Text(
+            [
+              for (final status in MangaSearchSourceStatus.values)
+                if (state.sourceStatuses.values.contains(status))
+                  '${state.sourceStatuses.values.where((value) => value == status).length} ${context.tr(status.label)}',
+            ].join(' · '),
+            key: const ValueKey('manga-search-source-summary'),
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: context.appPalette.mutedText,
+            ),
+          ),
+        ],
+        const SizedBox(height: 4),
         Text(
-          state.searching
+          context.tr('Searching sources in {language}', {
+            'language': state.searchLanguage.nativeName,
+          }),
+          key: const ValueKey('manga-search-language'),
+          style: Theme.of(
+            context,
+          ).textTheme.bodySmall?.copyWith(color: context.appPalette.mutedText),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          state.query.isEmpty
+              ? context.tr('{value1} sources ready', {'value1': sources.length})
+              : state.searching
               ? context.tr(
-                  "{value1} result(s) so far • searching enabled sources…",
-                  {'value1': state.results.length},
+                  '{value1} result(s) so far • searching enabled sources…',
+                  {'value1': groupMangaSearchResults(state.results).length},
                 )
               : context.tr(
-                  "{value1} result(s) from installed manga extensions",
-                  {'value1': state.results.length},
+                  '{value1} result(s) from installed manga extensions',
+                  {'value1': groupMangaSearchResults(state.results).length},
                 ),
-          style: Theme.of(context).textTheme.bodyMedium,
+          style: Theme.of(
+            context,
+          ).textTheme.bodySmall?.copyWith(color: context.appPalette.mutedText),
         ),
-        const SizedBox(height: 11),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          clipBehavior: Clip.none,
+      ],
+    );
+    final picker = SizedBox(
+      width: 230,
+      child: TvFocusable(
+        key: const ValueKey('manga-source-filter'),
+        focusNode: focusNode,
+        onKeyEvent: (_, event) => handleTvDirectionalFocusEvent(
+          event,
+          TvDirectionalFocusCallbacks(up: onExitUp, down: onExitDown),
+        ),
+        borderRadius: BorderRadius.circular(10),
+        focusScale: 1,
+        onPressed: () async {
+          final selection = await showMangaSourcePicker(
+            context,
+            sources: sources,
+            selectedId: state.selectedProviderId,
+            statuses: state.sourceStatuses,
+            liveStatus: true,
+          );
+          if (!context.mounted) return;
+          if (selection != null) onSelectProvider(selection.id);
+          requestTvFocusAndReveal(focusNode);
+        },
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 44),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: TetoBoxStyle.decoration(
+            context.appPalette,
+            cornerRadius: 10,
+          ),
           child: Row(
             children: [
-              _MangaActionButton(
-                icon: Icons.manage_search_rounded,
-                label: context.tr("Search all"),
-                prominent: state.selectedProviderId == null,
-                onPressed: () {
-                  onSelectProvider(null);
-                  onSearchAgain();
-                },
+              Icon(
+                Icons.filter_list_rounded,
+                size: 19,
+                color: context.appPalette.accentBright,
               ),
-              for (final addon in state.enabledProviders) ...[
-                const SizedBox(width: 8),
-                _MangaActionButton(
-                  icon: Icons.extension_rounded,
-                  label: addon.manifest.name,
-                  prominent: state.selectedProviderId == addon.manifest.id,
-                  onPressed: () {
-                    onSelectProvider(addon.manifest.id);
-                    onSearchAgain();
-                  },
-                ),
-              ],
               const SizedBox(width: 8),
-              _MangaActionButton(
-                icon: Icons.settings_rounded,
-                label: context.tr("Manage extensions"),
-                onPressed: onManageExtensions,
+              Expanded(
+                child: Text(
+                  selected?.name ?? context.tr('All sources'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
               ),
+              const SizedBox(width: 6),
+              const Icon(Icons.expand_more_rounded, size: 19),
             ],
           ),
+        ),
+      ),
+    );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(3, 3, 3, 10),
+      child: LayoutBuilder(
+        builder: (context, constraints) => constraints.maxWidth < 600
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [heading, const SizedBox(height: 12), picker],
+              )
+            : Row(
+                children: [
+                  Expanded(child: heading),
+                  const SizedBox(width: 16),
+                  picker,
+                ],
+              ),
+      ),
+    );
+  }
+}
+
+class _MangaSearchWelcome extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 36),
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          padding: const EdgeInsets.all(18),
+          decoration: BoxDecoration(
+            color: context.appPalette.accent.withValues(alpha: .10),
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: Icon(
+            Icons.auto_stories_rounded,
+            size: 36,
+            color: context.appPalette.accentBright,
+          ),
+        ),
+        const SizedBox(height: 18),
+        Text(
+          context.tr('Find your next read'),
+          textAlign: TextAlign.center,
+          style: Theme.of(
+            context,
+          ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          context.tr(
+            'Search a title above to explore your installed manga sources.',
+          ),
+          textAlign: TextAlign.center,
+          style: TextStyle(color: context.appPalette.mutedText),
         ),
       ],
     ),
@@ -2146,11 +2389,15 @@ class _MangaExtensionTitleCard extends StatelessWidget {
   const _MangaExtensionTitleCard({
     required this.title,
     required this.onPressed,
+    required this.onLongPress,
     this.focusNode,
+    this.sourceCount = 1,
   });
 
   final MangaExtensionTitle title;
+  final int sourceCount;
   final VoidCallback onPressed;
+  final VoidCallback onLongPress;
   final FocusNode? focusNode;
 
   @override
@@ -2160,6 +2407,7 @@ class _MangaExtensionTitleCard extends StatelessWidget {
     ),
     focusNode: focusNode,
     onPressed: onPressed,
+    onLongPress: onLongPress,
     borderRadius: BorderRadius.circular(11),
     focusScale: 1.025,
     child: DecoratedBox(
@@ -2174,31 +2422,25 @@ class _MangaExtensionTitleCard extends StatelessWidget {
               ),
               child: MangaArtwork(
                 uri: title.image,
+                resource: title.imageResource,
                 headers: title.imageHeaders,
+                fallbackTitle: title.title,
+                fallbackLanguage: title.language,
+                fallbackSynonyms: title.synonyms,
+                fallbackYear: title.year,
                 icon: Icons.menu_book_rounded,
                 cacheWidth: 420,
               ),
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(10, 9, 10, 3),
-            child: Text(
-              title.title,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontWeight: FontWeight.w900, height: 1.1),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
-            child: Text(
-              '${title.providerName} • ${title.language.toUpperCase()}',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: context.appPalette.mutedText,
-              ),
-            ),
+          MangaPosterCaption(
+            title: title.title,
+            subtitle: sourceCount > 1
+                ? context.tr('{value1} sources · {value2}', {
+                    'value1': sourceCount,
+                    'value2': title.language.toUpperCase(),
+                  })
+                : '${title.providerName} • ${title.language.toUpperCase()}${title.year == null ? '' : ' • ${title.year}'}',
           ),
         ],
       ),
@@ -2206,8 +2448,9 @@ class _MangaExtensionTitleCard extends StatelessWidget {
   );
 }
 
-class _MangaDownloadsView extends StatelessWidget {
+class _MangaDownloadsView extends ConsumerWidget {
   const _MangaDownloadsView({
+    required this.header,
     required this.state,
     required this.firstFocusNode,
     required this.onBrowse,
@@ -2220,6 +2463,7 @@ class _MangaDownloadsView extends StatelessWidget {
   });
 
   final MangaAcquisitionState state;
+  final Widget header;
   final FocusNode firstFocusNode;
   final VoidCallback onBrowse;
   final ValueChanged<MangaDownloadJob> onOpen;
@@ -2229,1050 +2473,66 @@ class _MangaDownloadsView extends StatelessWidget {
   final ValueChanged<MangaDownloadJob> onDelete;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final jobs = state.jobs;
-    if (state.isInitializing && jobs.isEmpty) {
-      return const Center(child: CircularProgressIndicator());
-    }
-    if (jobs.isEmpty) {
-      return _MangaEmptyState(
-        icon: Icons.download_for_offline_outlined,
-        title: context.tr("No downloaded manga"),
-        message: context.tr(
-          "Download a title from one of your sources to read it without a connection.",
-        ),
-        actionLabel: context.tr("Browse manga"),
-        onAction: onBrowse,
-        focusNode: firstFocusNode,
-      );
-    }
-    return ListView.separated(
+    final storage = ref.watch(mangaOfflineStorageProvider);
+    return CustomScrollView(
       key: const ValueKey('manga-download-list'),
-      padding: const EdgeInsets.fromLTRB(3, 3, 3, 30),
-      itemCount: jobs.length,
-      separatorBuilder: (_, _) => const SizedBox(height: 10),
-      itemBuilder: (context, index) => _MangaDownloadCard(
-        job: jobs[index],
-        progress: state.progress[jobs[index].id],
-        focusNode: index == 0 ? firstFocusNode : null,
-        onOpen: () => onOpen(jobs[index]),
-        onCancel: () => onCancel(jobs[index]),
-        onPause: () => onPause(jobs[index]),
-        onRetry: () => onRetry(jobs[index]),
-        onDelete: () => onDelete(jobs[index]),
-      ),
-    );
-  }
-}
-
-class _MangaSourcesEntry {
-  VoidCallback? focusFirst;
-}
-
-class _MangaSourcesView extends StatefulWidget {
-  const _MangaSourcesView({
-    required this.showAniyomiExperiments,
-    required this.sources,
-    required this.marketplace,
-    required this.selectedSourceId,
-    required this.firstFocusNode,
-    required this.entry,
-    required this.onExitUp,
-    required this.onExitLeft,
-    required this.onAddRepository,
-    required this.onRefreshRepositories,
-    required this.onToggleRepository,
-    required this.onRemoveRepository,
-    required this.onInstallExtension,
-    required this.onToggleExtension,
-    required this.onUninstallExtension,
-    required this.onBrowseExtensions,
-    required this.onOpen,
-    required this.onToggle,
-    required this.onCredentials,
-    required this.onRemove,
-    required this.onManageExtensions,
-    super.key,
-  });
-
-  final bool showAniyomiExperiments;
-  final List<StoredMangaSource> sources;
-  final MarketplaceState marketplace;
-  final String? selectedSourceId;
-  final FocusNode firstFocusNode;
-  final _MangaSourcesEntry entry;
-  final VoidCallback onExitUp;
-  final VoidCallback onExitLeft;
-  final VoidCallback onAddRepository;
-  final VoidCallback onRefreshRepositories;
-  final ValueChanged<AddonRepository> onToggleRepository;
-  final ValueChanged<AddonRepository> onRemoveRepository;
-  final ValueChanged<MarketplaceAddon> onInstallExtension;
-  final ValueChanged<InstalledStreamingAddon> onToggleExtension;
-  final ValueChanged<InstalledStreamingAddon> onUninstallExtension;
-  final VoidCallback onBrowseExtensions;
-  final ValueChanged<StoredMangaSource> onOpen;
-  final ValueChanged<StoredMangaSource> onToggle;
-  final ValueChanged<StoredMangaSource> onCredentials;
-  final ValueChanged<StoredMangaSource> onRemove;
-  final VoidCallback onManageExtensions;
-
-  @override
-  State<_MangaSourcesView> createState() => _MangaSourcesViewState();
-}
-
-class _MangaSourcesViewState extends State<_MangaSourcesView> {
-  final _filter = TextEditingController();
-  final _scroll = ScrollController();
-  final _focusNodes = <String, FocusNode>{};
-  List<List<FocusNode>> _navigationRows = const [];
-  bool _filterEditing = false;
-  bool _revealingTarget = false;
-  int _focusGeneration = 0;
-  String? _language;
-  late final VoidCallback _entryCallback;
-
-  @override
-  void initState() {
-    super.initState();
-    _entryCallback = () {
-      _focusGeneration++;
-      _revealingTarget = false;
-      // Returning from the rail can happen while the first sliver is unmounted.
-      // Restore that viewport before asking its entry control for focus.
-      if (_scroll.hasClients) {
-        _scroll.jumpTo(_scroll.position.minScrollExtent);
-      }
-      requestTvFocusAndReveal(widget.firstFocusNode);
-    };
-    widget.entry.focusFirst = _entryCallback;
-  }
-
-  // Identity stays internal. Diagnostics see only a static control category,
-  // never repository URLs, provider IDs, titles or text entered into the filter.
-  FocusNode _node(String identity, [String? category]) =>
-      _focusNodes.putIfAbsent(
-        identity,
-        () => FocusNode(debugLabel: 'manga.sources.${category ?? identity}'),
-      );
-
-  KeyEventResult _handleNavigation(FocusNode _, KeyEvent event) {
-    final key = event.logicalKey;
-    final left = key == LogicalKeyboardKey.arrowLeft;
-    final right = key == LogicalKeyboardKey.arrowRight;
-    final up = key == LogicalKeyboardKey.arrowUp;
-    final down = key == LogicalKeyboardKey.arrowDown;
-    if (!left && !right && !up && !down) return KeyEventResult.ignored;
-    if (_filterEditing) return KeyEventResult.ignored;
-    final current = FocusManager.instance.primaryFocus;
-    for (var rowIndex = 0; rowIndex < _navigationRows.length; rowIndex++) {
-      final row = _navigationRows[rowIndex];
-      final column = row.indexWhere((node) => node == current || node.hasFocus);
-      if (column < 0) continue;
-      if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
-        return KeyEventResult.handled;
-      }
-      if (_revealingTarget) return KeyEventResult.handled;
-      if (left || right) {
-        final next = column + (left ? -1 : 1);
-        if (next >= 0 && next < row.length) {
-          unawaited(_focusAndReveal(row[next], towardEnd: right));
-        } else if (left) {
-          widget.onExitLeft();
-        }
-      } else {
-        final next = rowIndex + (up ? -1 : 1);
-        if (next < 0) {
-          widget.onExitUp();
-        } else if (next < _navigationRows.length) {
-          // Every semantic row is entered at its primary action. Left/right
-          // traverses the rest of that row; geometry never skips a short card.
-          unawaited(
-            _focusAndReveal(_navigationRows[next].first, towardEnd: down),
-          );
-        }
-      }
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
-  }
-
-  Future<void> _focusAndReveal(
-    FocusNode target, {
-    required bool towardEnd,
-  }) async {
-    final generation = ++_focusGeneration;
-    final origin = FocusManager.instance.primaryFocus;
-    _revealingTarget = true;
-    try {
-      // A next lazy sliver may not be mounted yet. Reveal it in bounded steps
-      // instead of silently jumping over it to another mounted control.
-      for (var attempt = 0; attempt < 12; attempt++) {
-        if (!mounted || generation != _focusGeneration) return;
-        if (FocusManager.instance.primaryFocus != origin &&
-            FocusManager.instance.primaryFocus != target) {
-          return;
-        }
-        if (target.context?.mounted == true && target.canRequestFocus) {
-          requestTvFocusAndReveal(target, towardEnd: towardEnd);
-          return;
-        }
-        if (!_scroll.hasClients || !_scroll.position.hasContentDimensions) {
-          return;
-        }
-        final position = _scroll.position;
-        final offset =
-            (position.pixels +
-                    (towardEnd ? 1 : -1) * position.viewportDimension * .65)
-                .clamp(position.minScrollExtent, position.maxScrollExtent);
-        if ((offset - position.pixels).abs() < .5) return;
-        await position.animateTo(
-          offset,
-          duration: const Duration(milliseconds: 110),
-          curve: Curves.easeOutCubic,
-        );
-        await WidgetsBinding.instance.endOfFrame;
-      }
-    } finally {
-      if (generation == _focusGeneration) _revealingTarget = false;
-    }
-  }
-
-  @override
-  void dispose() {
-    _focusGeneration++;
-    if (identical(widget.entry.focusFirst, _entryCallback)) {
-      widget.entry.focusFirst = null;
-    }
-    _filter.dispose();
-    _scroll.dispose();
-    for (final node in _focusNodes.values) {
-      node.dispose();
-    }
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final byId = <String, MarketplaceAddon>{};
-    for (final addon in widget.marketplace.catalog) {
-      if (addon.isMangaProvider) {
-        byId[marketplaceAddonIdentityKey(addon.id)] = addon;
-      }
-    }
-    for (final installed in widget.marketplace.installed) {
-      if (installed.manifest.isMangaProvider) {
-        byId.putIfAbsent(
-          marketplaceAddonIdentityKey(installed.manifest.id),
-          () => installed.manifest,
-        );
-      }
-    }
-    final allMangaAddons = byId.values.toList(growable: false);
-    final languages = marketplaceCatalogLanguages(allMangaAddons);
-    if (_language != null && !languages.contains(_language)) {
-      _language = null;
-    }
-    final query = _filter.text.trim().toLowerCase();
-    final visibleAddons = filterAndSortMarketplaceCatalog(
-      allMangaAddons.where(
-        (addon) =>
-            query.isEmpty ||
-            addon.name.toLowerCase().contains(query) ||
-            addon.author.toLowerCase().contains(query) ||
-            addon.description.toLowerCase().contains(query),
-      ),
-      languageCode: _language,
-      sort: MarketplaceCatalogSort.language,
-    );
-
-    _navigationRows = [
-      [widget.firstFocusNode, _node('policy.browse')],
-      [
-        _node('repository.add'),
-        if (widget.showAniyomiExperiments) _node('repository.aniyomi'),
-        if (!widget.marketplace.loading) _node('repository.refresh'),
-      ],
-      for (final repository in widget.marketplace.repositories)
-        [
-          _node('repository:${repository.url}:toggle', 'repository.toggle'),
-          _node('repository:${repository.url}:remove', 'repository.remove'),
-        ],
-      [_node('extensions.manage')],
-      [_node('extensions.filter'), _node('extensions.language')],
-      for (final addon in visibleAddons)
-        [
-          if (widget.marketplace.installedById(addon.id) == null ||
-              widget.marketplace.updateAvailable(addon))
-            if (addon.isCompatible &&
-                !marketplaceAddonIdsMatch(
-                  widget.marketplace.busyAddonId ?? '',
-                  addon.id,
-                ))
-              _node('extension:${addon.id}:install', 'extension.install'),
-          if (widget.marketplace.installedById(addon.id) != null &&
-              !marketplaceAddonIdsMatch(
-                widget.marketplace.busyAddonId ?? '',
-                addon.id,
-              )) ...[
-            _node('extension:${addon.id}:toggle', 'extension.toggle'),
-            _node('extension:${addon.id}:remove', 'extension.remove'),
-          ],
-        ],
-      [_node('extensions.browse')],
-      for (final source in widget.sources)
-        [
-          if (source.enabled)
-            _node('catalog:${source.id}:open', 'catalog.open'),
-          _node('catalog:${source.id}:toggle', 'catalog.toggle'),
-          _node('catalog:${source.id}:credentials', 'catalog.credentials'),
-          _node('catalog:${source.id}:remove', 'catalog.remove'),
-        ],
-    ].where((row) => row.isNotEmpty).toList(growable: false);
-
-    return Focus(
-      canRequestFocus: false,
-      onKeyEvent: _handleNavigation,
-      child: CustomScrollView(
-        key: const ValueKey('manga-sources-list'),
-        controller: _scroll,
-        slivers: [
-          SliverPadding(
-            padding: const EdgeInsets.fromLTRB(3, 3, 3, 0),
-            sliver: SliverList(
-              delegate: SliverChildListDelegate([
-                _MangaPolicyBanner(
-                  onAddRepository: widget.onAddRepository,
-                  onBrowse: widget.onBrowseExtensions,
-                  focusNode: widget.firstFocusNode,
-                  browseFocusNode: _node('policy.browse'),
-                ),
-                const SizedBox(height: 18),
-                _MangaSourceSectionHeader(
-                  step: '1',
-                  title: context.tr("Manga repositories"),
-                  subtitle: context.tr(
-                    "Add only repositories you choose. No source URL is bundled or prefilled.",
-                  ),
-                  actions: [
-                    _MangaActionButton(
-                      key: const ValueKey('manga-add-extension-repository'),
-                      focusNode: _node('repository.add'),
-                      icon: Icons.add_link_rounded,
-                      label: context.tr("Add repository"),
-                      prominent: true,
-                      onPressed: widget.onAddRepository,
-                    ),
-                    if (widget.showAniyomiExperiments)
-                      _MangaActionButton(
-                        key: const ValueKey('manga-aniyomi-experiments'),
-                        focusNode: _node('repository.aniyomi'),
-                        icon: Icons.science_outlined,
-                        label: context.tr('Aniyomi • Experimental'),
-                        onPressed: () => context.push(AniyomiScreen.routePath),
-                      ),
-                    _MangaIconAction(
-                      focusNode: _node('repository.refresh'),
-                      icon: Icons.refresh_rounded,
-                      tooltip: context.tr("Refresh repositories"),
-                      onPressed: widget.marketplace.loading
-                          ? null
-                          : widget.onRefreshRepositories,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                if (widget.marketplace.loading)
-                  const Padding(
-                    padding: EdgeInsets.only(bottom: 10),
-                    child: LinearProgressIndicator(minHeight: 2),
-                  ),
-                if (widget.marketplace.repositories.isEmpty)
-                  _MangaEmptyState(
-                    icon: Icons.inventory_2_outlined,
-                    title: context.tr("No manga repositories added"),
-                    message: context.tr(
-                      "Add a compatible Seanime/Teto manga-provider repository to see installable sources. Native Mihon/Tachiyomi .pb and APK repositories use a different runtime and are not installed.",
-                    ),
-                  )
-                else
-                  for (
-                    var index = 0;
-                    index < widget.marketplace.repositories.length;
-                    index++
-                  ) ...[
-                    _MangaRepositoryCard(
-                      repository: widget.marketplace.repositories[index],
-                      toggleFocusNode: _node(
-                        'repository:${widget.marketplace.repositories[index].url}:toggle',
-                        'repository.toggle',
-                      ),
-                      removeFocusNode: _node(
-                        'repository:${widget.marketplace.repositories[index].url}:remove',
-                        'repository.remove',
-                      ),
-                      mangaExtensionCount: widget.marketplace.catalog
-                          .where(
-                            (addon) =>
-                                addon.isMangaProvider &&
-                                addon.repositoryUrl ==
-                                    widget.marketplace.repositories[index].url,
-                          )
-                          .length,
-                      error:
-                          widget.marketplace.repositoryErrors[widget
-                              .marketplace
-                              .repositories[index]
-                              .url],
-                      onToggle: () => widget.onToggleRepository(
-                        widget.marketplace.repositories[index],
-                      ),
-                      onRemove: () => widget.onRemoveRepository(
-                        widget.marketplace.repositories[index],
-                      ),
-                    ),
-                    if (index != widget.marketplace.repositories.length - 1)
-                      const SizedBox(height: 9),
-                  ],
-                const SizedBox(height: 22),
-                _MangaSourceSectionHeader(
-                  step: '2',
-                  title: context.tr("Manga extensions"),
-                  subtitle: context.tr(
-                    "Install a source explicitly, then enable or disable it whenever you want.",
-                  ),
-                  actions: [
-                    _MangaActionButton(
-                      icon: Icons.tune_rounded,
-                      focusNode: _node('extensions.manage'),
-                      label: context.tr("All add-ons"),
-                      onPressed: widget.onManageExtensions,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                LayoutBuilder(
-                  builder: (context, constraints) {
-                    final search = SizedBox(
-                      width: constraints.maxWidth < 640
-                          ? double.infinity
-                          : constraints.maxWidth * .52,
-                      child: TvTextInput(
-                        key: const ValueKey('manga-extension-catalog-filter'),
-                        controller: _filter,
-                        focusNode: _node('extensions.filter'),
-                        onEditingChanged: (editing) => _filterEditing = editing,
-                        labelText: context.tr("Filter extensions"),
-                        hintText: context.tr("Name or author"),
-                        keyboardTitle: context.tr("Filter manga extensions"),
-                        onChanged: (_) => setState(() {}),
-                      ),
-                    );
-                    final language = DropdownButton<String?>(
-                      key: const ValueKey('manga-extension-language-filter'),
-                      value: _language,
-                      focusNode: _node('extensions.language'),
-                      borderRadius: BorderRadius.circular(12),
-                      hint: Text(context.tr("All languages")),
-                      items: [
-                        DropdownMenuItem<String?>(
-                          value: null,
-                          child: Text(context.tr("All languages")),
-                        ),
-                        for (final code in languages)
-                          DropdownMenuItem<String?>(
-                            value: code,
-                            child: Text(
-                              context.tr(marketplaceCatalogLanguageLabel(code)),
-                            ),
-                          ),
-                      ],
-                      onChanged: (value) => setState(() => _language = value),
-                    );
-                    if (constraints.maxWidth < 640) {
-                      return Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          search,
-                          const SizedBox(height: 8),
-                          Align(
-                            alignment: Alignment.centerLeft,
-                            child: language,
-                          ),
-                        ],
-                      );
-                    }
-                    return Row(
-                      children: [
-                        search,
-                        const SizedBox(width: 12),
-                        language,
-                        const Spacer(),
-                        Text(
-                          context.tr('Sources: {count}', {
-                            'count': visibleAddons.length,
-                          }),
-                          style: Theme.of(context).textTheme.bodyMedium,
-                        ),
-                      ],
-                    );
-                  },
-                ),
-                const SizedBox(height: 10),
-                if (visibleAddons.isEmpty)
-                  _MangaEmptyState(
-                    icon: Icons.extension_off_rounded,
-                    title: allMangaAddons.isEmpty
-                        ? context.tr("No compatible manga extensions found")
-                        : context.tr("No extensions match this filter"),
-                    message: allMangaAddons.isEmpty
-                        ? context.tr(
-                            "Add or refresh a compatible manga repository first.",
-                          )
-                        : context.tr(
-                            "Clear the name or language filter and try again.",
-                          ),
-                  ),
-              ]),
-            ),
-          ),
-          if (visibleAddons.isNotEmpty)
-            SliverPadding(
-              padding: const EdgeInsets.symmetric(horizontal: 3),
-              sliver: SliverList.builder(
-                itemCount: visibleAddons.length,
-                itemBuilder: (context, index) => Padding(
-                  padding: EdgeInsets.only(
-                    bottom: index == visibleAddons.length - 1 ? 0 : 9,
-                  ),
-                  child: _MangaExtensionCatalogCard(
-                    addon: visibleAddons[index],
-                    installFocusNode: _node(
-                      'extension:${visibleAddons[index].id}:install',
-                      'extension.install',
-                    ),
-                    toggleFocusNode: _node(
-                      'extension:${visibleAddons[index].id}:toggle',
-                      'extension.toggle',
-                    ),
-                    removeFocusNode: _node(
-                      'extension:${visibleAddons[index].id}:remove',
-                      'extension.remove',
-                    ),
-                    installed: widget.marketplace.installedById(
-                      visibleAddons[index].id,
-                    ),
-                    updateAvailable: widget.marketplace.updateAvailable(
-                      visibleAddons[index],
-                    ),
-                    busy: marketplaceAddonIdsMatch(
-                      widget.marketplace.busyAddonId ?? '',
-                      visibleAddons[index].id,
-                    ),
-                    onInstall: () =>
-                        widget.onInstallExtension(visibleAddons[index]),
-                    onToggle: widget.onToggleExtension,
-                    onUninstall: widget.onUninstallExtension,
-                  ),
-                ),
-              ),
-            ),
-          SliverPadding(
-            padding: const EdgeInsets.fromLTRB(3, 12, 3, 30),
-            sliver: SliverList(
-              delegate: SliverChildListDelegate([
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: _MangaActionButton(
-                    key: const ValueKey('manga-browse-installed-extensions'),
-                    focusNode: _node('extensions.browse'),
-                    icon: Icons.explore_rounded,
-                    label: context.tr("Browse installed sources"),
-                    prominent: true,
-                    onPressed: widget.onBrowseExtensions,
-                  ),
-                ),
-                if (widget.sources.isNotEmpty) ...[
-                  const SizedBox(height: 24),
-                  _MangaSourceSectionHeader(
-                    step: '3',
-                    title: context.tr("Previously saved catalogs"),
-                    subtitle: context.tr(
-                      "Your existing catalogs remain available. Add new sources through Seanime extension repositories.",
-                    ),
-                    actions: const [],
-                  ),
-                  const SizedBox(height: 10),
-                  if (widget.sources.isEmpty)
-                    _MangaEmptyState(
-                      icon: Icons.link_off_rounded,
-                      title: context.tr("No data catalogs added"),
-                      message: context.tr(
-                        "This section is optional. Nothing is bundled or recommended by TetoTV.",
-                      ),
-                    )
-                  else
-                    for (
-                      var index = 0;
-                      index < widget.sources.length;
-                      index++
-                    ) ...[
-                      _MangaSourceCard(
-                        source: widget.sources[index],
-                        openFocusNode: _node(
-                          'catalog:${widget.sources[index].id}:open',
-                          'catalog.open',
-                        ),
-                        toggleFocusNode: _node(
-                          'catalog:${widget.sources[index].id}:toggle',
-                          'catalog.toggle',
-                        ),
-                        credentialsFocusNode: _node(
-                          'catalog:${widget.sources[index].id}:credentials',
-                          'catalog.credentials',
-                        ),
-                        removeFocusNode: _node(
-                          'catalog:${widget.sources[index].id}:remove',
-                          'catalog.remove',
-                        ),
-                        selected:
-                            widget.sources[index].id == widget.selectedSourceId,
-                        onOpen: () => widget.onOpen(widget.sources[index]),
-                        onToggle: () => widget.onToggle(widget.sources[index]),
-                        onCredentials: () =>
-                            widget.onCredentials(widget.sources[index]),
-                        onRemove: () => widget.onRemove(widget.sources[index]),
-                      ),
-                      if (index != widget.sources.length - 1)
-                        const SizedBox(height: 10),
-                    ],
-                ],
-              ]),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _MangaPolicyBanner extends StatelessWidget {
-  const _MangaPolicyBanner({
-    required this.onAddRepository,
-    required this.onBrowse,
-    required this.focusNode,
-    required this.browseFocusNode,
-  });
-
-  final VoidCallback onAddRepository;
-  final VoidCallback onBrowse;
-  final FocusNode focusNode;
-  final FocusNode browseFocusNode;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.all(16),
-    decoration: _panelDecoration(context),
-    child: LayoutBuilder(
-      builder: (context, constraints) {
-        final actions = Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            _MangaActionButton(
-              icon: Icons.add_link_rounded,
-              label: context.tr("Add repository"),
-              focusNode: focusNode,
-              prominent: true,
-              onPressed: onAddRepository,
-            ),
-            _MangaActionButton(
-              icon: Icons.explore_rounded,
-              focusNode: browseFocusNode,
-              label: context.tr("Browse manga"),
-              onPressed: onBrowse,
-            ),
-          ],
-        );
-        final copy = Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              context.tr("Add a repository. Install a source. Start reading."),
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const SizedBox(height: 4),
-            Text(
-              context.tr(
-                "Manga repositories are always user-added, and installing an extension is a separate confirmation. TetoTV bundles, prefills, and recommends no source. Only use sources you trust and are authorized to access.",
-              ),
-              style: Theme.of(context).textTheme.bodyMedium,
-            ),
-          ],
-        );
-        if (constraints.maxWidth < 600) {
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [copy, const SizedBox(height: 12), actions],
-          );
-        }
-        return Row(
-          children: [
-            Expanded(child: copy),
-            const SizedBox(width: 18),
-            actions,
-          ],
-        );
-      },
-    ),
-  );
-}
-
-class _MangaSourceSectionHeader extends StatelessWidget {
-  const _MangaSourceSectionHeader({
-    required this.step,
-    required this.title,
-    required this.subtitle,
-    required this.actions,
-  });
-
-  final String step;
-  final String title;
-  final String subtitle;
-  final List<Widget> actions;
-
-  @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, constraints) {
-      final copy = Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
-            width: 30,
-            height: 30,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: context.appPalette.accent.withValues(alpha: .20),
-              borderRadius: BorderRadius.circular(9),
-              border: Border.all(
-                color: context.appPalette.accentBright.withValues(alpha: .45),
-              ),
-            ),
+      slivers: [
+        SliverToBoxAdapter(child: header),
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12),
             child: Text(
-              step,
-              style: const TextStyle(fontWeight: FontWeight.w900),
+              storage.when(
+                data: (usage) => context
+                    .tr('{value1} used · {value2} chapters available offline', {
+                      'value1': mangaStorageSizeLabel(usage.bytes),
+                      'value2': usage.chapters,
+                    }),
+                loading: () => context.tr('Checking manga storage…'),
+                error: (_, _) => context.tr('Storage usage unavailable'),
+              ),
+              key: const ValueKey('manga-offline-storage'),
             ),
           ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: Theme.of(context).textTheme.titleLarge),
-                const SizedBox(height: 3),
-                Text(subtitle, style: Theme.of(context).textTheme.bodyMedium),
-              ],
+        ),
+        if (state.isInitializing && jobs.isEmpty)
+          const SliverToBoxAdapter(child: TetoBrowseLoading())
+        else if (jobs.isEmpty)
+          SliverToBoxAdapter(
+            child: _MangaEmptyState(
+              icon: Icons.download_for_offline_outlined,
+              title: context.tr("No downloaded manga"),
+              message: context.tr(
+                "Download a title from one of your sources to read it without a connection.",
+              ),
+              actionLabel: context.tr("Browse manga"),
+              onAction: onBrowse,
+              focusNode: firstFocusNode,
+            ),
+          )
+        else
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(3, 3, 3, 30),
+            sliver: SliverList.separated(
+              itemCount: jobs.length,
+              separatorBuilder: (_, _) => const SizedBox(height: 10),
+              itemBuilder: (context, index) => _MangaDownloadCard(
+                job: jobs[index],
+                progress: state.progress[jobs[index].id],
+                focusNode: index == 0 ? firstFocusNode : null,
+                onOpen: () => onOpen(jobs[index]),
+                onCancel: () => onCancel(jobs[index]),
+                onPause: () => onPause(jobs[index]),
+                onRetry: () => onRetry(jobs[index]),
+                onDelete: () => onDelete(jobs[index]),
+              ),
             ),
           ),
-        ],
-      );
-      final actionRow = Wrap(spacing: 8, runSpacing: 8, children: actions);
-      if (constraints.maxWidth < 760) {
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [copy, const SizedBox(height: 10), actionRow],
-        );
-      }
-      return Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          Expanded(child: copy),
-          const SizedBox(width: 16),
-          actionRow,
-        ],
-      );
-    },
-  );
-}
-
-class _MangaRepositoryCard extends StatelessWidget {
-  const _MangaRepositoryCard({
-    required this.repository,
-    required this.mangaExtensionCount,
-    required this.error,
-    required this.onToggle,
-    required this.onRemove,
-    required this.toggleFocusNode,
-    required this.removeFocusNode,
-  });
-
-  final AddonRepository repository;
-  final int mangaExtensionCount;
-  final String? error;
-  final VoidCallback onToggle;
-  final VoidCallback onRemove;
-  final FocusNode toggleFocusNode;
-  final FocusNode removeFocusNode;
-
-  @override
-  Widget build(BuildContext context) {
-    final uri = Uri.tryParse(repository.url);
-    final label = uri == null
-        ? repository.url
-        : '${uri.host}${uri.path == '/' ? '' : uri.path}';
-    return Container(
-      key: ValueKey('manga-extension-repository-${repository.url}'),
-      padding: const EdgeInsets.all(13),
-      decoration: _panelDecoration(context),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final info = Row(
-            children: [
-              Container(
-                width: 42,
-                height: 42,
-                decoration: BoxDecoration(
-                  color: repository.enabled
-                      ? context.appPalette.accent.withValues(alpha: .18)
-                      : context.appPalette.surfaceRaised,
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Icon(
-                  repository.enabled
-                      ? Icons.inventory_2_rounded
-                      : Icons.inventory_2_outlined,
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      error != null
-                          ? error!
-                          : context.tr('Compatible manga extensions: {count}', {
-                              'count': mangaExtensionCount,
-                            }),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        color: error == null
-                            ? context.appPalette.mutedText
-                            : Theme.of(context).colorScheme.error,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          );
-          final actions = Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              _MangaActionButton(
-                focusNode: toggleFocusNode,
-                icon: repository.enabled
-                    ? Icons.pause_circle_outline_rounded
-                    : Icons.play_circle_outline_rounded,
-                label: repository.enabled
-                    ? context.tr("Disable")
-                    : context.tr("Enable"),
-                onPressed: onToggle,
-              ),
-              _MangaIconAction(
-                focusNode: removeFocusNode,
-                icon: Icons.delete_outline_rounded,
-                tooltip: context.tr("Remove manga repository"),
-                onPressed: onRemove,
-              ),
-            ],
-          );
-          if (constraints.maxWidth < 680) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [info, const SizedBox(height: 10), actions],
-            );
-          }
-          return Row(
-            children: [
-              Expanded(child: info),
-              const SizedBox(width: 16),
-              actions,
-            ],
-          );
-        },
-      ),
+      ],
     );
   }
-}
-
-class _MangaExtensionCatalogCard extends StatelessWidget {
-  const _MangaExtensionCatalogCard({
-    required this.addon,
-    required this.installed,
-    required this.updateAvailable,
-    required this.busy,
-    required this.onInstall,
-    required this.onToggle,
-    required this.onUninstall,
-    required this.installFocusNode,
-    required this.toggleFocusNode,
-    required this.removeFocusNode,
-  });
-
-  final MarketplaceAddon addon;
-  final InstalledStreamingAddon? installed;
-  final bool updateAvailable;
-  final bool busy;
-  final VoidCallback onInstall;
-  final ValueChanged<InstalledStreamingAddon> onToggle;
-  final ValueChanged<InstalledStreamingAddon> onUninstall;
-  final FocusNode installFocusNode;
-  final FocusNode toggleFocusNode;
-  final FocusNode removeFocusNode;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    key: ValueKey('manga-extension-catalog-${addon.id}'),
-    padding: const EdgeInsets.all(13),
-    decoration: _panelDecoration(context),
-    child: LayoutBuilder(
-      builder: (context, constraints) {
-        final current = installed;
-        final compatible = addon.isCompatible;
-        final info = Row(
-          children: [
-            Container(
-              width: 44,
-              height: 44,
-              decoration: BoxDecoration(
-                color: current?.enabled == true
-                    ? context.appPalette.accent.withValues(alpha: .18)
-                    : context.appPalette.surfaceRaised,
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: const Icon(Icons.extension_rounded),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Flexible(
-                        child: Text(
-                          addon.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      _MangaStatusBadge(
-                        label: !compatible
-                            ? context.tr("UNSUPPORTED")
-                            : current == null
-                            ? context.tr("AVAILABLE")
-                            : current.enabled
-                            ? context.tr("ENABLED")
-                            : context.tr("DISABLED"),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    '${marketplaceCatalogLanguageLabel(marketplaceCatalogLanguageCode(addon))} · ${addon.author}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.bodyMedium,
-                  ),
-                  if (addon.description.trim().isNotEmpty) ...[
-                    const SizedBox(height: 3),
-                    Text(
-                      addon.description,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: context.appPalette.mutedText,
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ],
-        );
-        final actions = Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            if (current == null || updateAvailable)
-              _MangaActionButton(
-                key: ValueKey('manga-extension-install-${addon.id}'),
-                focusNode: installFocusNode,
-                icon: updateAvailable
-                    ? Icons.system_update_alt_rounded
-                    : Icons.download_rounded,
-                label: updateAvailable
-                    ? context.tr("Update")
-                    : context.tr("Install"),
-                prominent: true,
-                onPressed: compatible && !busy ? onInstall : null,
-              ),
-            if (current != null) ...[
-              _MangaActionButton(
-                key: ValueKey('manga-extension-toggle-${addon.id}'),
-                focusNode: toggleFocusNode,
-                icon: current.enabled
-                    ? Icons.pause_circle_outline_rounded
-                    : Icons.play_circle_outline_rounded,
-                label: current.enabled
-                    ? context.tr("Disable")
-                    : context.tr("Enable"),
-                onPressed: busy ? null : () => onToggle(current),
-              ),
-              _MangaIconAction(
-                focusNode: removeFocusNode,
-                icon: Icons.delete_outline_rounded,
-                tooltip: context.tr("Uninstall {value1}", {
-                  'value1': addon.name,
-                }),
-                onPressed: busy ? null : () => onUninstall(current),
-              ),
-            ],
-            if (busy)
-              const SizedBox.square(
-                dimension: 26,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              ),
-          ],
-        );
-        if (constraints.maxWidth < 760) {
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [info, const SizedBox(height: 11), actions],
-          );
-        }
-        return Row(
-          children: [
-            Expanded(child: info),
-            const SizedBox(width: 16),
-            actions,
-          ],
-        );
-      },
-    ),
-  );
 }
 
 class _MangaPublicationCard extends StatelessWidget {
@@ -3280,12 +2540,14 @@ class _MangaPublicationCard extends StatelessWidget {
     required this.publication,
     required this.source,
     required this.onPressed,
+    required this.onLongPress,
     this.focusNode,
   });
 
   final MangaPublication publication;
   final StoredMangaSource? source;
   final VoidCallback onPressed;
+  final VoidCallback onLongPress;
   final FocusNode? focusNode;
 
   @override
@@ -3293,6 +2555,7 @@ class _MangaPublicationCard extends StatelessWidget {
     key: ValueKey('manga-publication-${mangaPublicationStableId(publication)}'),
     focusNode: focusNode,
     onPressed: onPressed,
+    onLongPress: onLongPress,
     borderRadius: BorderRadius.circular(11),
     focusScale: 1.025,
     child: DecoratedBox(
@@ -3307,6 +2570,7 @@ class _MangaPublicationCard extends StatelessWidget {
               ),
               child: MangaArtwork(
                 uri: _cover(publication),
+                fallbackTitle: publication.title,
                 sourceId: source?.id,
                 sourceUri: source?.uri,
                 icon: Icons.menu_book_rounded,
@@ -3314,29 +2578,13 @@ class _MangaPublicationCard extends StatelessWidget {
               ),
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(10, 9, 10, 3),
-            child: Text(
-              publication.title,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontWeight: FontWeight.w900, height: 1.1),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
-            child: Text(
-              publication.authors.isEmpty
-                  ? (publication.languages.isEmpty
-                        ? 'Manga'
-                        : publication.languages.join(' · '))
-                  : publication.authors.map((author) => author.name).join(', '),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: context.appPalette.mutedText,
-              ),
-            ),
+          MangaPosterCaption(
+            title: publication.title,
+            subtitle: publication.authors.isEmpty
+                ? (publication.languages.isEmpty
+                      ? 'Manga'
+                      : publication.languages.join(' · '))
+                : publication.authors.map((author) => author.name).join(', '),
           ),
         ],
       ),
@@ -3507,148 +2755,6 @@ class _MangaDownloadCard extends StatelessWidget {
   }
 }
 
-class _MangaSourceCard extends StatelessWidget {
-  const _MangaSourceCard({
-    required this.source,
-    required this.selected,
-    required this.onOpen,
-    required this.onToggle,
-    required this.onCredentials,
-    required this.onRemove,
-    required this.openFocusNode,
-    required this.toggleFocusNode,
-    required this.credentialsFocusNode,
-    required this.removeFocusNode,
-  });
-
-  final StoredMangaSource source;
-  final bool selected;
-  final VoidCallback onOpen;
-  final VoidCallback onToggle;
-  final VoidCallback onCredentials;
-  final VoidCallback onRemove;
-  final FocusNode openFocusNode;
-  final FocusNode toggleFocusNode;
-  final FocusNode credentialsFocusNode;
-  final FocusNode removeFocusNode;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.all(14),
-    decoration: _panelDecoration(
-      context,
-      borderColor: selected
-          ? context.appPalette.accentBright.withValues(alpha: .68)
-          : null,
-    ),
-    child: LayoutBuilder(
-      builder: (context, constraints) {
-        final info = Row(
-          children: [
-            Container(
-              width: 44,
-              height: 44,
-              decoration: BoxDecoration(
-                color: source.enabled
-                    ? context.appPalette.accent.withValues(alpha: .18)
-                    : context.appPalette.surfaceRaised,
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Icon(
-                source.kind == StoredMangaSourceKind.repository
-                    ? Icons.hub_rounded
-                    : Icons.menu_book_rounded,
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Flexible(
-                        child: Text(
-                          source.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                      ),
-                      if (selected) ...[
-                        const SizedBox(width: 8),
-                        _MangaStatusBadge(label: context.tr("OPEN")),
-                      ],
-                    ],
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    '${context.tr(_sourceKindLabel(source.kind))} · ${source.uri.host}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.bodyMedium,
-                  ),
-                ],
-              ),
-            ),
-          ],
-        );
-        final actions = Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            _MangaActionButton(
-              focusNode: openFocusNode,
-              icon: source.kind == StoredMangaSourceKind.repository
-                  ? Icons.sync_rounded
-                  : Icons.open_in_new_rounded,
-              label: source.kind == StoredMangaSourceKind.repository
-                  ? context.tr("Sync")
-                  : context.tr("Open"),
-              onPressed: source.enabled ? onOpen : null,
-            ),
-            _MangaActionButton(
-              focusNode: toggleFocusNode,
-              icon: source.enabled
-                  ? Icons.pause_circle_outline_rounded
-                  : Icons.play_circle_outline_rounded,
-              label: source.enabled
-                  ? context.tr("Disable")
-                  : context.tr("Enable"),
-              onPressed: onToggle,
-            ),
-            _MangaIconAction(
-              focusNode: credentialsFocusNode,
-              icon: Icons.key_rounded,
-              tooltip: context.tr("Protected credentials"),
-              onPressed: onCredentials,
-            ),
-            _MangaIconAction(
-              focusNode: removeFocusNode,
-              icon: Icons.delete_outline_rounded,
-              tooltip: context.tr("Remove source"),
-              onPressed: onRemove,
-            ),
-          ],
-        );
-        if (constraints.maxWidth < 720) {
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [info, const SizedBox(height: 12), actions],
-          );
-        }
-        return Row(
-          children: [
-            Expanded(child: info),
-            const SizedBox(width: 18),
-            actions,
-          ],
-        );
-      },
-    ),
-  );
-}
-
 class _MangaPublicationSheet extends StatelessWidget {
   const _MangaPublicationSheet({
     required this.publication,
@@ -3667,131 +2773,83 @@ class _MangaPublicationSheet extends StatelessWidget {
   final VoidCallback onDownload;
 
   @override
-  Widget build(BuildContext context) => Align(
-    alignment: Alignment.bottomCenter,
-    child: ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 880, maxHeight: 680),
-      child: Material(
-        color: context.appPalette.surface,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
-        clipBehavior: Clip.antiAlias,
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(22, 18, 22, 28),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+  Widget build(BuildContext context) => SafeArea(
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 14, 20, 10),
+          child: Row(
             children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(10),
-                    child: SizedBox(
-                      width: 116,
-                      height: 164,
-                      child: MangaArtwork(
-                        uri: _cover(publication),
-                        sourceId: source?.id,
-                        sourceUri: source?.uri,
-                        icon: Icons.menu_book_rounded,
-                        cacheWidth: 300,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 17),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          publication.title,
-                          style: Theme.of(context).textTheme.headlineSmall,
-                        ),
-                        if (publication.subtitle case final subtitle?) ...[
-                          const SizedBox(height: 4),
-                          Text(subtitle),
-                        ],
-                        if (publication.authors.isNotEmpty) ...[
-                          const SizedBox(height: 8),
-                          Text(
-                            publication.authors
-                                .map((author) => author.name)
-                                .join(', '),
-                            style: TextStyle(
-                              color: context.appPalette.accentBright,
-                              fontWeight: FontWeight.w800,
-                            ),
-                          ),
-                        ],
-                        if (publication.languages.isNotEmpty) ...[
-                          const SizedBox(height: 9),
-                          Wrap(
-                            spacing: 6,
-                            runSpacing: 6,
-                            children: [
-                              for (final language in publication.languages)
-                                _MangaStatusBadge(
-                                  label: language.toUpperCase(),
-                                ),
-                            ],
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: context.tr("Close"),
-                    onPressed: () => Navigator.of(context).pop(),
-                    icon: const Icon(Icons.close_rounded),
-                  ),
-                ],
-              ),
-              if (publication.description case final description?) ...[
-                const SizedBox(height: 16),
-                Text(description, style: Theme.of(context).textTheme.bodyLarge),
-              ],
-              if (publication.subjects.isNotEmpty) ...[
-                const SizedBox(height: 14),
-                Wrap(
-                  spacing: 7,
-                  runSpacing: 7,
-                  children: [
-                    for (final subject in publication.subjects.take(12))
-                      Chip(label: Text(subject)),
-                  ],
-                ),
-              ],
-              const SizedBox(height: 20),
-              Wrap(
-                spacing: 10,
-                runSpacing: 10,
-                children: [
-                  _MangaActionButton(
-                    icon: Icons.auto_stories_rounded,
-                    label: context.tr("Read now"),
-                    autofocus: true,
-                    prominent: true,
-                    onPressed: onRead,
-                  ),
-                  _MangaActionButton(
-                    icon: inLibrary
-                        ? Icons.bookmark_remove_rounded
-                        : Icons.bookmark_add_rounded,
-                    label: inLibrary
-                        ? context.tr("Remove from library")
-                        : context.tr("Add to library"),
-                    onPressed: onLibrary,
-                  ),
-                  _MangaActionButton(
-                    icon: Icons.download_rounded,
-                    label: context.tr("Download"),
-                    onPressed: onDownload,
-                  ),
-                ],
+              TetoBackButton(onPressed: () => Navigator.of(context).pop()),
+              const SizedBox(width: 14),
+              Text(
+                context.tr('Manga'),
+                style: Theme.of(context).textTheme.titleLarge,
               ),
             ],
           ),
         ),
-      ),
+        Expanded(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 8, 20, 30),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                MangaDetailsHeader(
+                  title: publication.title,
+                  subtitle: [
+                    if (publication.subtitle != null) publication.subtitle!,
+                    ...publication.languages.map(
+                      (language) => language.toUpperCase(),
+                    ),
+                  ].join(' • '),
+                  author: publication.authors
+                      .map((author) => author.name)
+                      .join(', '),
+                  description: publication.description,
+                  genre: publication.subjects.join(' · '),
+                  cover: MangaArtwork(
+                    uri: _cover(publication),
+                    fallbackTitle: publication.title,
+                    sourceId: source?.id,
+                    sourceUri: source?.uri,
+                    cacheWidth: 450,
+                  ),
+                ),
+                const SizedBox(height: 20),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    _MangaActionButton(
+                      icon: Icons.auto_stories_rounded,
+                      label: context.tr('Read now'),
+                      autofocus: true,
+                      prominent: true,
+                      onPressed: onRead,
+                    ),
+                    _MangaActionButton(
+                      icon: inLibrary
+                          ? Icons.bookmark_remove_rounded
+                          : Icons.bookmark_add_rounded,
+                      label: context.tr(
+                        inLibrary ? 'Remove from library' : 'Add to library',
+                      ),
+                      onPressed: onLibrary,
+                    ),
+                    _MangaActionButton(
+                      icon: Icons.download_rounded,
+                      label: context.tr('Download'),
+                      onPressed: onDownload,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
     ),
   );
 }
@@ -3814,56 +2872,19 @@ class _MangaEmptyState extends StatelessWidget {
   final FocusNode? focusNode;
 
   @override
-  Widget build(BuildContext context) => Center(
-    child: ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 520),
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 70,
-              height: 70,
-              decoration: BoxDecoration(
-                color: context.appPalette.accent.withValues(alpha: .16),
-                borderRadius: BorderRadius.circular(18),
-                border: Border.all(
-                  color: context.appPalette.accent.withValues(alpha: .44),
-                ),
-              ),
-              child: Icon(
-                icon,
-                size: 34,
-                color: context.appPalette.accentBright,
-              ),
-            ),
-            const SizedBox(height: 16),
-            Text(
-              title,
-              textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.titleLarge,
-            ),
-            const SizedBox(height: 7),
-            Text(
-              message,
-              textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.bodyLarge,
-            ),
-            if (actionLabel != null && onAction != null) ...[
-              const SizedBox(height: 18),
-              _MangaActionButton(
-                icon: Icons.arrow_forward_rounded,
-                label: actionLabel!,
-                focusNode: focusNode,
-                onPressed: onAction,
-                prominent: true,
-              ),
-            ],
-          ],
-        ),
-      ),
-    ),
+  Widget build(BuildContext context) => TetoBrowseStatus(
+    icon: icon,
+    title: title,
+    message: message,
+    actions: actionLabel != null && onAction != null
+        ? _MangaActionButton(
+            icon: Icons.arrow_forward_rounded,
+            label: actionLabel!,
+            focusNode: focusNode,
+            onPressed: onAction,
+            prominent: true,
+          )
+        : null,
   );
 }
 
@@ -3875,6 +2896,7 @@ class _MangaActionButton extends StatelessWidget {
     this.focusNode,
     this.autofocus = false,
     this.prominent = false,
+    this.onKeyEvent,
     super.key,
   });
 
@@ -3884,6 +2906,7 @@ class _MangaActionButton extends StatelessWidget {
   final FocusNode? focusNode;
   final bool autofocus;
   final bool prominent;
+  final FocusOnKeyEventCallback? onKeyEvent;
 
   @override
   Widget build(BuildContext context) {
@@ -3894,35 +2917,44 @@ class _MangaActionButton extends StatelessWidget {
         opacity: enabled ? 1 : .42,
         child: TvFocusable(
           focusNode: focusNode,
+          onKeyEvent: onKeyEvent,
           autofocus: autofocus,
           enabled: enabled,
           onPressed: onPressed ?? () {},
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: BorderRadius.circular(TetoBoxStyle.radius),
           focusScale: 1.025,
           child: Container(
-            constraints: const BoxConstraints(minHeight: 42),
+            constraints: const BoxConstraints(minHeight: 48),
             padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
-            decoration: BoxDecoration(
-              color: prominent
-                  ? context.appPalette.accent
-                  : context.appPalette.selectableSurface,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(
-                color: prominent
-                    ? context.appPalette.accentBright.withValues(alpha: .76)
-                    : context.appPalette.primaryText.withValues(alpha: .12),
-              ),
-            ),
+            decoration: prominent
+                ? TetoBoxStyle.decoration(
+                    context.appPalette,
+                    color: context.appPalette.accent,
+                  )
+                : TetoBoxStyle.translucentControlDecoration(context.appPalette),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(icon, size: 19),
+                Icon(
+                  icon,
+                  size: 19,
+                  color: prominent
+                      ? contrastForeground(context.appPalette.accent)
+                      : context.appPalette.primaryText,
+                ),
                 if (label.isNotEmpty) ...[
                   const SizedBox(width: 7),
-                  Text(
-                    label,
-                    style: const TextStyle(fontWeight: FontWeight.w800),
+                  Flexible(
+                    child: Text(
+                      label,
+                      style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        color: prominent
+                            ? contrastForeground(context.appPalette.accent)
+                            : context.appPalette.primaryText,
+                      ),
+                    ),
                   ),
                 ],
               ],
@@ -3940,12 +2972,14 @@ class _MangaIconAction extends StatelessWidget {
     required this.tooltip,
     required this.onPressed,
     this.focusNode,
+    this.onKeyEvent,
   });
 
   final IconData icon;
   final String tooltip;
   final VoidCallback? onPressed;
   final FocusNode? focusNode;
+  final FocusOnKeyEventCallback? onKeyEvent;
 
   @override
   Widget build(BuildContext context) => Tooltip(
@@ -3955,6 +2989,7 @@ class _MangaIconAction extends StatelessWidget {
       label: '',
       onPressed: onPressed,
       focusNode: focusNode,
+      onKeyEvent: onKeyEvent,
     ),
   );
 }
@@ -3994,298 +3029,6 @@ class _MangaSourceBadge extends StatelessWidget {
   Widget build(BuildContext context) => _MangaStatusBadge(label: source.name);
 }
 
-class _MangaRepositoryDialog extends StatefulWidget {
-  const _MangaRepositoryDialog();
-
-  @override
-  State<_MangaRepositoryDialog> createState() => _MangaRepositoryDialogState();
-}
-
-class _MangaRepositoryDialogState extends State<_MangaRepositoryDialog> {
-  final _urls = TextEditingController();
-  String? _error;
-
-  @override
-  void dispose() {
-    _urls.dispose();
-    super.dispose();
-  }
-
-  Future<void> _paste() async {
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
-    if (!mounted) return;
-    final value = data?.text?.trim();
-    if (value == null || value.isEmpty) return;
-    setState(() {
-      _urls.value = TextEditingValue(
-        text: value,
-        selection: TextSelection.collapsed(offset: value.length),
-      );
-      _error = null;
-    });
-  }
-
-  void _submit() {
-    final values = splitSourceUrlInput(_urls.text);
-    if (values.isEmpty) {
-      setState(() => _error = 'Enter a public HTTPS repository URL.');
-      return;
-    }
-    final rejection = _repositoryFormatRejection(values);
-    if (rejection != null) {
-      setState(() => _error = rejection);
-      return;
-    }
-    Navigator.of(context).pop(_urls.text);
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: Text(context.tr('Add manga extension repository')),
-    content: ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 660),
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              context.tr(
-                'Paste a public HTTPS Seanime/Teto repository containing manga-provider extensions. You can separate multiple URLs with spaces.',
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              context.tr(
-                'The field starts empty. TetoTV does not bundle, prefill, or recommend repositories.',
-              ),
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: context.appPalette.mutedText,
-              ),
-            ),
-            const SizedBox(height: 14),
-            TvTextInput(
-              key: const ValueKey('manga-extension-repository-input'),
-              controller: _urls,
-              labelText: context.tr('Repository URL'),
-              hintText: 'https://example.org/manga-marketplace.json',
-              keyboardTitle: context.tr('Manga repository URL'),
-              keyboardType: TextInputType.url,
-              autofocus: true,
-              onChanged: (_) {
-                if (_error != null) setState(() => _error = null);
-              },
-            ),
-            if (_error case final error?) ...[
-              const SizedBox(height: 10),
-              Text(
-                error,
-                style: TextStyle(color: Theme.of(context).colorScheme.error),
-              ),
-            ],
-          ],
-        ),
-      ),
-    ),
-    actions: [
-      TextButton.icon(
-        onPressed: _paste,
-        icon: const Icon(Icons.content_paste_rounded),
-        label: Text(context.tr('Paste')),
-      ),
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: Text(context.tr('Cancel')),
-      ),
-      FilledButton(
-        onPressed: _submit,
-        child: Text(context.tr('Add repository')),
-      ),
-    ],
-  );
-}
-
-String? _repositoryFormatRejection(Iterable<String> values) {
-  for (final value in values) {
-    final uri = Uri.tryParse(value.trim());
-    if (uri == null) continue;
-    final inspection = inspectExtensionRepositoryUri(uri);
-    if (inspection.rejectionMessage case final message?) return message;
-  }
-  return null;
-}
-
-class _MangaCredentialDraft {
-  const _MangaCredentialDraft.save(this.credential) : clear = false;
-  const _MangaCredentialDraft.clear() : credential = null, clear = true;
-
-  final MangaSourceCredential? credential;
-  final bool clear;
-}
-
-enum _MangaCredentialKind { none, basic, bearer, apiKey }
-
-class _MangaCredentialDialog extends StatefulWidget {
-  const _MangaCredentialDialog({required this.sourceName});
-
-  final String sourceName;
-
-  @override
-  State<_MangaCredentialDialog> createState() => _MangaCredentialDialogState();
-}
-
-class _MangaCredentialDialogState extends State<_MangaCredentialDialog> {
-  final _username = TextEditingController();
-  final _secret = TextEditingController();
-  final _header = TextEditingController(text: 'X-API-Key');
-  _MangaCredentialKind _kind = _MangaCredentialKind.basic;
-  String? _error;
-
-  @override
-  void dispose() {
-    _username.dispose();
-    _secret.dispose();
-    _header.dispose();
-    super.dispose();
-  }
-
-  void _save() {
-    try {
-      final credential = _credentialFromFields(
-        kind: _kind,
-        username: _username.text,
-        secret: _secret.text,
-        header: _header.text,
-      );
-      if (credential == null) {
-        throw const FormatException('Choose a credential.');
-      }
-      Navigator.of(context).pop(_MangaCredentialDraft.save(credential));
-    } on FormatException catch (error) {
-      setState(() => _error = error.message);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: Text(
-      context.tr("{value1} credentials", {'value1': widget.sourceName}),
-    ),
-    content: ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 560),
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              context.tr(
-                "Credentials are kept in protected device storage and are sent only to this source’s origin.",
-              ),
-            ),
-            const SizedBox(height: 14),
-            DropdownButtonFormField<_MangaCredentialKind>(
-              initialValue: _kind,
-              decoration: InputDecoration(
-                labelText: context.tr("Authentication"),
-              ),
-              items: [
-                DropdownMenuItem(
-                  value: _MangaCredentialKind.basic,
-                  child: Text(context.tr("Username and password")),
-                ),
-                DropdownMenuItem(
-                  value: _MangaCredentialKind.bearer,
-                  child: Text(context.tr("Bearer token")),
-                ),
-                DropdownMenuItem(
-                  value: _MangaCredentialKind.apiKey,
-                  child: Text(context.tr("API key header")),
-                ),
-              ],
-              onChanged: (value) =>
-                  setState(() => _kind = value ?? _MangaCredentialKind.basic),
-            ),
-            if (_kind == _MangaCredentialKind.basic) ...[
-              const SizedBox(height: 12),
-              TvTextInput(
-                controller: _username,
-                labelText: context.tr("Username"),
-              ),
-            ],
-            if (_kind == _MangaCredentialKind.apiKey) ...[
-              const SizedBox(height: 12),
-              TvTextInput(
-                controller: _header,
-                labelText: context.tr("Header name"),
-              ),
-            ],
-            const SizedBox(height: 12),
-            TvTextInput(
-              controller: _secret,
-              labelText: _kind == _MangaCredentialKind.basic
-                  ? context.tr("Password")
-                  : _kind == _MangaCredentialKind.bearer
-                  ? context.tr("Token")
-                  : context.tr("API key"),
-              obscureText: true,
-              autofocus: true,
-            ),
-            if (_error case final error?) ...[
-              const SizedBox(height: 10),
-              Text(
-                error,
-                style: TextStyle(color: Theme.of(context).colorScheme.error),
-              ),
-            ],
-          ],
-        ),
-      ),
-    ),
-    actions: [
-      TextButton(
-        onPressed: () =>
-            Navigator.pop(context, const _MangaCredentialDraft.clear()),
-        child: Text(context.tr("Remove saved credential")),
-      ),
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: Text(context.tr("Cancel")),
-      ),
-      FilledButton(onPressed: _save, child: Text(context.tr("Save securely"))),
-    ],
-  );
-}
-
-MangaSourceCredential? _credentialFromFields({
-  required _MangaCredentialKind kind,
-  required String username,
-  required String secret,
-  required String header,
-}) {
-  final safeSecret = secret.trim();
-  if (kind == _MangaCredentialKind.none) return null;
-  if (safeSecret.isEmpty) throw const FormatException('Enter the credential.');
-  return switch (kind) {
-    _MangaCredentialKind.none => null,
-    _MangaCredentialKind.basic =>
-      username.trim().isEmpty
-          ? throw const FormatException('Enter the username.')
-          : MangaSourceCredential.basic(
-              username: username.trim(),
-              password: secret,
-            ),
-    _MangaCredentialKind.bearer => MangaSourceCredential.bearer(safeSecret),
-    _MangaCredentialKind.apiKey =>
-      header.trim().isEmpty
-          ? throw const FormatException('Enter the API key header name.')
-          : MangaSourceCredential.apiKey(
-              headerName: header.trim(),
-              value: safeSecret,
-            ),
-  };
-}
-
 BoxDecoration _panelDecoration(
   BuildContext context, {
   double radius = 12,
@@ -4312,18 +3055,12 @@ Uri? _cover(MangaPublication publication) {
   return publication.images.isEmpty ? null : publication.images.first.uri;
 }
 
-String _sourceKindLabel(StoredMangaSourceKind kind) => switch (kind) {
-  StoredMangaSourceKind.repository => 'Teto repository',
-  StoredMangaSourceKind.opds1 => 'OPDS 1',
-  StoredMangaSourceKind.opds2 => 'OPDS 2',
-};
-
 String _downloadLabel(MangaDownloadJobStatus status) => switch (status) {
   MangaDownloadJobStatus.queued => 'QUEUED',
   MangaDownloadJobStatus.resolving => 'PREPARING',
   MangaDownloadJobStatus.downloading => 'DOWNLOADING',
   MangaDownloadJobStatus.paused => 'PAUSED',
-  MangaDownloadJobStatus.completed => 'READY',
+  MangaDownloadJobStatus.completed => 'AVAILABLE OFFLINE',
   MangaDownloadJobStatus.failed => 'FAILED',
   MangaDownloadJobStatus.cancelled => 'CANCELLED',
   MangaDownloadJobStatus.needsReauthorization => 'RECONNECT',

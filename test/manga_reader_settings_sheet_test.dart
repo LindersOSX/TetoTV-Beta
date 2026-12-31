@@ -394,6 +394,34 @@ void main() {
     );
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('reader setting focus ring follows the active control only', (
+    tester,
+  ) async {
+    await _showSettings(tester);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    List<AnimatedContainer> highlighted() => tester
+        .widgetList<AnimatedContainer>(
+          find.byWidgetPredicate(
+            (widget) =>
+                widget is AnimatedContainer &&
+                widget.key.toString().contains('manga-settings-focus-'),
+          ),
+        )
+        .where((widget) {
+          final border = (widget.decoration as BoxDecoration).border as Border;
+          return border.top.color != Colors.transparent;
+        })
+        .toList();
+    expect(highlighted(), hasLength(1));
+    final oldKey = highlighted().single.key;
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    expect(highlighted(), hasLength(1));
+    expect(highlighted().single.key, isNot(oldKey));
+    expect(tester.takeException(), isNull);
+  });
 }
 
 Future<ProviderContainer> _showSettings(WidgetTester tester) async {

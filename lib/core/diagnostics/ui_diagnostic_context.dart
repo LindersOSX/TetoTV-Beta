@@ -301,6 +301,7 @@ class UiDiagnosticContext {
     required double physicalHeight,
     required double pixelRatio,
     required double textScale,
+    double? layoutPixelRatio,
   }) {
     _current['viewport'] = <String, Object?>{
       'width': _number(width, maximum: 32768),
@@ -308,6 +309,14 @@ class UiDiagnosticContext {
       'physical_width': _number(physicalWidth, maximum: 65536),
       'physical_height': _number(physicalHeight, maximum: 65536),
       'pixel_ratio': _number(pixelRatio, maximum: 16),
+      if (layoutPixelRatio != null) ...{
+        'layout_pixel_ratio': _number(layoutPixelRatio, maximum: 16),
+        if (pixelRatio.isFinite && pixelRatio > 0) ...{
+          'window_width': _number(physicalWidth / pixelRatio, maximum: 65536),
+          'window_height': _number(physicalHeight / pixelRatio, maximum: 65536),
+        },
+        'focus_coordinate_space': 'window_logical',
+      },
       'text_scale': _number(textScale, maximum: 10),
       'orientation': width > height ? 'landscape' : 'portrait',
     };

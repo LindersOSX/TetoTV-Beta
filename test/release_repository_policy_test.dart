@@ -3,6 +3,77 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'temporary bridge Latest mode preserves authority and artifact gates',
+    () {
+      final publisher = File(
+        'tool/release/publish_release.ps1',
+      ).readAsStringSync();
+      final wrapper = File(
+        'tool/release/publish_beta_release.ps1',
+      ).readAsStringSync();
+      final policy = File(
+        'tool/release/release_version_policy.ps1',
+      ).readAsStringSync();
+      expect(
+        wrapper,
+        contains(r'KeepBetaBridgeLatest = $KeepBetaBridgeLatest'),
+      );
+      expect(publisher, contains('Test-TetoRetainedBetaBridgeLatest'));
+      expect(publisher, contains(r'-ExpectedLatestTag $expectedLatestTag'));
+      expect(
+        publisher,
+        contains('Retained Beta bridge Latest metadata changed'),
+      );
+      expect(publisher, contains('must exceed every completed Beta release'));
+      expect(publisher, contains('Assert-GitHubReleaseAuthorityBoundary'));
+      expect(publisher, contains('verify_release_payloads.ps1'));
+      expect(publisher, contains(r'-ExpectedDraft $true'));
+      expect(publisher, contains(r'-ExpectedDraft $false'));
+      expect(policy, contains("\$LatestTag -cne 'v2.0.80'"));
+      expect(policy, contains(r'$LatestBuildCode -ne 410060'));
+      final workflow = File(
+        '.github/workflows/verify-release-assets.yml',
+      ).readAsStringSync();
+      expect(workflow, contains('tetotv-retained-beta-bridge-latest: v2.0.80'));
+      expect(workflow, contains('build_code <= 410060'));
+      expect(
+        workflow,
+        contains(
+          'Retained bridge Latest must be the completed v2.0.80/410060 release.',
+        ),
+      );
+      expect(
+        publisher,
+        contains('ordinary Latest releases must omit the marker'),
+      );
+    },
+  );
+  test(
+    'Beta numbering transition keeps build and publishing authority gates',
+    () {
+      final publisher = File(
+        'tool/release/publish_release.ps1',
+      ).readAsStringSync();
+      final policy = File(
+        'tool/release/release_version_policy.ps1',
+      ).readAsStringSync();
+      expect(publisher, contains('Test-TetoBetaVersionNumberingTransition'));
+      expect(publisher, contains(r'$latestBuildMatch.Success -and'));
+      expect(
+        publisher,
+        contains(
+          r'$candidateVersion -le $latestVersion -and -not $numberingTransition',
+        ),
+      );
+      expect(publisher, contains('Assert-GitHubReleaseAuthorityBoundary'));
+      expect(publisher, contains('"--latest"'));
+      expect(policy, contains(r'$LatestBuildCode -lt 410056'));
+      expect(policy, contains(r'$CandidateBuildCode -lt 410057'));
+      expect(policy, contains(r'$CandidateBuildCode -gt $LatestBuildCode'));
+    },
+  );
+
   test('Beta publication targets only the Beta repository', () {
     final publisher = File(
       'tool/release/publish_release.ps1',
@@ -296,11 +367,13 @@ void main() {
     expect(payloadVerifier, contains(r'if ($Channel -cne "Beta")'));
     expect(
       declarationCreator,
-      contains(r"'(?m)^version:\s*(2\.\d+\.\d+)\+\d+\s*$'"),
+      contains(r"'(?m)^version:\s*([12]\.\d+\.\d+)\+\d+\s*$'"),
     );
     expect(
       declarationVerifier,
-      contains("ReleaseTag must be a canonical Beta v2.x.y tag."),
+      contains(
+        "ReleaseTag must be a canonical Beta v1.x.y or transitional v2.x.y tag.",
+      ),
     );
     expect(
       declarationVerifier,
@@ -422,56 +495,74 @@ void main() {
     );
   });
 
-  test('both release-evidence paths preserve the three-asset contract', () {
-    final publisher = File(
-      'tool/release/publish_release.ps1',
-    ).readAsStringSync();
-    final hostedReleaseVerifier = File(
-      '.github/workflows/verify-release-assets.yml',
-    ).readAsStringSync();
+  test(
+    'release evidence retains Android subjects and checks exact combined assets',
+    () {
+      final publisher = File(
+        'tool/release/publish_release.ps1',
+      ).readAsStringSync();
+      final hostedReleaseVerifier = File(
+        '.github/workflows/verify-release-assets.yml',
+      ).readAsStringSync();
 
-    expect(
-      RegExp(
-        r'\$assetPaths\s*=\s*@\(\$resolvedApk,\s*\$resolvedNativeSource,\s*\$resolvedChecksums\)',
-      ).hasMatch(publisher),
-      isTrue,
-    );
-    expect(
-      RegExp(
-        r'"release",\s*"create",\s*\$releaseTag,\s*\$resolvedApk,\s*\$resolvedNativeSource,\s*\$resolvedChecksums,\s*"--repo"',
+      expect(
+        RegExp(
+          r'\$assetPaths\s*=\s*@\(\$resolvedApk,\s*\$resolvedNativeSource,\s*\$resolvedChecksums\)',
+        ).hasMatch(publisher),
+        isTrue,
+      );
+      expect(
+        publisher,
+        contains(
+          r'$assetPaths += @($resolvedWindowsInstaller, $resolvedAppSource)',
+        ),
+      );
+      expect(
+        publisher,
+        contains(
+          r'$createArguments = @("release", "create", $releaseTag) + $assetPaths',
+        ),
+      );
+      expect(publisher, contains('verify_windows_release_payload.ps1'));
+      expect(
+        publisher,
+        contains(
+          r'Release must contain exactly $($ExpectedAssets.Count) assets.',
+        ),
+      );
+      expect(
+        hostedReleaseVerifier,
+        contains(r'"${#actual_assets[@]}" -ne "${#expected_assets[@]}"'),
+      );
+      expect(
+        hostedReleaseVerifier,
+        contains('verify_windows_release_payload.ps1'),
+      );
+      expect(hostedReleaseVerifier, contains('combined_release=false'));
+      expect(hostedReleaseVerifier, contains('combined_release=true'));
+      final subjectBlock = RegExp(
+        r'subject-path:\s*\|([\s\S]*?)predicate-type:',
+      ).firstMatch(hostedReleaseVerifier);
+      expect(subjectBlock, isNotNull);
+      final subjects = RegExp(
+        r'^\s+\$\{\{ runner\.temp \}\}/tetotv-release/',
         multiLine: true,
-      ).hasMatch(publisher),
-      isTrue,
-    );
-    expect(
-      publisher,
-      contains(
-        r'Release must contain exactly $($ExpectedAssets.Count) assets.',
-      ),
-    );
-    expect(hostedReleaseVerifier, contains(r'"${#actual_assets[@]}" -ne 3'));
-    final subjectBlock = RegExp(
-      r'subject-path:\s*\|([\s\S]*?)predicate-type:',
-    ).firstMatch(hostedReleaseVerifier);
-    expect(subjectBlock, isNotNull);
-    final subjects = RegExp(
-      r'^\s+\$\{\{ runner\.temp \}\}/tetotv-release/',
-      multiLine: true,
-    ).allMatches(subjectBlock!.group(1)!).length;
-    expect(subjects, 3);
-    expect(
-      RegExp(
-        r'\$\{\{ env\.RELEASE_TAG \}\}',
-      ).allMatches(subjectBlock.group(1)!).length,
-      2,
-    );
-    expect(
-      subjectBlock.group(1),
-      isNot(contains('github.event.release.tag_name')),
-    );
-    expect(
-      subjectBlock.group(1),
-      isNot(contains('unreviewed-beta-release-declaration')),
-    );
-  });
+      ).allMatches(subjectBlock!.group(1)!).length;
+      expect(subjects, 3);
+      expect(
+        RegExp(
+          r'\$\{\{ env\.RELEASE_TAG \}\}',
+        ).allMatches(subjectBlock.group(1)!).length,
+        2,
+      );
+      expect(
+        subjectBlock.group(1),
+        isNot(contains('github.event.release.tag_name')),
+      );
+      expect(
+        subjectBlock.group(1),
+        isNot(contains('unreviewed-beta-release-declaration')),
+      );
+    },
+  );
 }

@@ -72,6 +72,15 @@ void main() {
       audioIntent: ReleaseAudioIntent.sub,
     );
 
+    expect(releaseAudioPickerLabel(release), 'SUB');
+    expect(
+      releaseSupportsAudioPreference(release, PlaybackAudioPreference.dub),
+      isFalse,
+    );
+    expect(
+      releaseSupportsAudioPreference(release, PlaybackAudioPreference.sub),
+      isTrue,
+    );
     expect(
       preferredAudioPreferenceForRelease(
         release: release,

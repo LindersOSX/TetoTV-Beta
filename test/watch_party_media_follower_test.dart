@@ -17,6 +17,227 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 
 void main() {
+  testWidgets(
+    'host browsing returns a guest to the party only after decoder release',
+    (tester) async {
+      final playing = _media(anilistId: 100, episode: 1);
+      final guest = _guestState(
+        revision: 10,
+        media: playing,
+        attachedMedia: playing,
+      );
+      final controller = _FollowerWatchPartyController(guest);
+      final router = _followerRouter();
+      addTearDown(router.dispose);
+      final handoff = WatchPartyPlayerRouteHandoffController();
+      final gate = Completer<bool>();
+      var releaseCalls = 0;
+      handoff.bind(Object(), () {
+        releaseCalls++;
+        return gate.future;
+      });
+      final navigations = <String>[];
+      await _pumpFollower(
+        tester,
+        controller: controller,
+        router: router,
+        handoff: handoff,
+        preparedTargetReader: _noPreparedTarget,
+        routeReplacement: (location, {extra}) async =>
+            navigations.add(location),
+      );
+      controller.update(
+        guest.copyWith(
+          snapshot: _guestState(revision: 11, media: null).snapshot,
+        ),
+      );
+      await tester.pump();
+      expect(releaseCalls, 1);
+      expect(navigations, isEmpty);
+      gate.complete(true);
+      await tester.pump();
+      expect(navigations, ['/watch-together']);
+      controller.update(
+        guest.copyWith(
+          snapshot: _guestState(revision: 12, media: null).snapshot,
+        ),
+      );
+      await tester.pump();
+      expect(navigations, hasLength(1));
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+  testWidgets(
+    'a reconnect during release preserves the lobby return until connection recovers',
+    (tester) async {
+      final playing = _media(anilistId: 100, episode: 1);
+      final guest = _guestState(
+        revision: 10,
+        media: playing,
+        attachedMedia: playing,
+      );
+      final controller = _FollowerWatchPartyController(guest);
+      final router = _followerRouter();
+      addTearDown(router.dispose);
+      final handoff = WatchPartyPlayerRouteHandoffController();
+      final gate = Completer<bool>();
+      handoff.bind(Object(), () => gate.future);
+      final navigations = <String>[];
+      await _pumpFollower(
+        tester,
+        controller: controller,
+        router: router,
+        handoff: handoff,
+        preparedTargetReader: _noPreparedTarget,
+        routeReplacement: (location, {extra}) async =>
+            navigations.add(location),
+      );
+      final browsing = guest.copyWith(
+        snapshot: _guestState(revision: 11, media: null).snapshot,
+      );
+      controller.update(browsing);
+      await tester.pump();
+      controller.update(
+        browsing.copyWith(connection: WatchPartyConnection.reconnecting),
+      );
+      gate.complete(true);
+      await tester.pump();
+      expect(navigations, isEmpty);
+      controller.update(browsing);
+      await tester.pump();
+      expect(navigations, ['/watch-together']);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+  for (final change in ['leave', 'promotion', 'new-room', 'next-episode']) {
+    testWidgets(
+      'a $change during lobby release cancels the stale lobby return',
+      (tester) async {
+        final playing = _media(anilistId: 100, episode: 1);
+        final guest = _guestState(
+          revision: 10,
+          media: playing,
+          attachedMedia: playing,
+        );
+        final controller = _FollowerWatchPartyController(guest);
+        final router = _followerRouter();
+        addTearDown(router.dispose);
+        final handoff = WatchPartyPlayerRouteHandoffController();
+        final gate = Completer<bool>();
+        handoff.bind(Object(), () => gate.future);
+        final navigations = <String>[];
+        await _pumpFollower(
+          tester,
+          controller: controller,
+          router: router,
+          handoff: handoff,
+          preparedTargetReader: _noPreparedTarget,
+          routeReplacement: (location, {extra}) async =>
+              navigations.add(location),
+        );
+        final browsing = guest.copyWith(
+          snapshot: _guestState(revision: 11, media: null).snapshot,
+        );
+        controller.update(browsing);
+        await tester.pump();
+        controller.update(switch (change) {
+          'leave' => const WatchPartyState(),
+          'promotion' => browsing.copyWith(
+            session: guest.session!.withRole(WatchPartyRole.host),
+          ),
+          'new-room' => browsing.copyWith(session: _guestSession()),
+          _ => guest.copyWith(
+            snapshot: _guestState(
+              revision: 12,
+              media: _media(anilistId: 100, episode: 2),
+            ).snapshot,
+          ),
+        });
+        gate.complete(true);
+        await tester.pump();
+        await tester.pump();
+        expect(navigations, isNot(contains('/watch-together')));
+        if (change == 'next-episode') {
+          expect(navigations.single, startsWith('/resolve?'));
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+  testWidgets(
+    'lobby return retries decoder failure without forcing navigation',
+    (tester) async {
+      final playing = _media(anilistId: 100, episode: 1);
+      final guest = _guestState(
+        revision: 10,
+        media: playing,
+        attachedMedia: playing,
+      );
+      final controller = _FollowerWatchPartyController(guest);
+      final router = _followerRouter();
+      addTearDown(router.dispose);
+      final handoff = WatchPartyPlayerRouteHandoffController();
+      var attempts = 0;
+      handoff.bind(Object(), () async => ++attempts >= 2);
+      final navigations = <String>[];
+      await _pumpFollower(
+        tester,
+        controller: controller,
+        router: router,
+        handoff: handoff,
+        preparedTargetReader: _noPreparedTarget,
+        routeReplacement: (location, {extra}) async =>
+            navigations.add(location),
+      );
+      controller.update(
+        guest.copyWith(
+          snapshot: _guestState(revision: 11, media: null).snapshot,
+        ),
+      );
+      await tester.pump();
+      expect(navigations, isEmpty);
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+      expect(attempts, 2);
+      expect(navigations, ['/watch-together']);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+  testWidgets(
+    'host browsing leaves a pending source lookup immediately and ignores its late result',
+    (tester) async {
+      final guest = _guestState(
+        revision: 10,
+        media: _media(anilistId: 100, episode: 2),
+      );
+      final controller = _FollowerWatchPartyController(guest);
+      final router = _followerRouter();
+      addTearDown(router.dispose);
+      final lookup = Completer<PreparedNextEpisode?>();
+      final navigations = <String>[];
+      await _pumpFollower(
+        tester,
+        controller: controller,
+        router: router,
+        handoff: WatchPartyPlayerRouteHandoffController(),
+        preparedTargetReader: ({required mediaId, required episode}) =>
+            lookup.future,
+        routeReplacement: (location, {extra}) async =>
+            navigations.add(location),
+      );
+      controller.update(
+        guest.copyWith(
+          snapshot: _guestState(revision: 11, media: null).snapshot,
+        ),
+      );
+      await tester.pump();
+      expect(navigations, ['/watch-together']);
+      lookup.complete(null);
+      await tester.pump();
+      expect(navigations, ['/watch-together']);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
   test('route handoff joins concurrent release requests', () async {
     final controller = WatchPartyPlayerRouteHandoffController();
     final owner = Object();
@@ -197,6 +418,387 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets('promotion cancels a delayed prepared guest follow', (
+    tester,
+  ) async {
+    final guest = _guestState(
+      revision: 20,
+      media: _media(anilistId: 100, episode: 2),
+      attachedMedia: _media(anilistId: 100, episode: 1),
+    );
+    final controller = _FollowerWatchPartyController(guest);
+    final router = _followerRouter();
+    addTearDown(router.dispose);
+    final preparedGate = Completer<PreparedNextEpisode?>();
+    final lease = _CountingPlaybackLease();
+    final handoff = WatchPartyPlayerRouteHandoffController();
+    var releaseCalls = 0;
+    var replacementCalls = 0;
+    handoff.bind(Object(), () async {
+      releaseCalls += 1;
+      return true;
+    });
+
+    await _pumpFollower(
+      tester,
+      controller: controller,
+      router: router,
+      handoff: handoff,
+      preparedTargetReader: ({required mediaId, required episode}) =>
+          preparedGate.future,
+      routeReplacement: (_, {extra}) async => replacementCalls += 1,
+    );
+    controller.update(
+      guest.copyWith(session: guest.session!.withRole(WatchPartyRole.host)),
+    );
+    preparedGate.complete(
+      _prepared(
+        const ReleaseCandidate(
+          infoHash: '1111111111111111111111111111111111111111',
+          magnetUri:
+              'magnet:?xt=urn:btih:1111111111111111111111111111111111111111',
+          releaseName: 'Prepared source',
+          seeders: 1,
+          sourceId: 'prepared',
+        ),
+        lease: lease,
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 6));
+
+    expect(releaseCalls, 0);
+    expect(replacementCalls, 0);
+    expect(lease.closeCalls, 1);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('target reached during preparation is not released', (
+    tester,
+  ) async {
+    final controller = _FollowerWatchPartyController(
+      _guestState(
+        revision: 20,
+        media: _media(anilistId: 100, episode: 2),
+        attachedMedia: _media(anilistId: 100, episode: 1),
+      ),
+    );
+    final router = _followerRouter();
+    addTearDown(router.dispose);
+    final preparedGate = Completer<PreparedNextEpisode?>();
+    final handoff = WatchPartyPlayerRouteHandoffController();
+    var releaseCalls = 0;
+    var replacementCalls = 0;
+    handoff.bind(Object(), () async {
+      releaseCalls += 1;
+      return true;
+    });
+
+    await _pumpFollower(
+      tester,
+      controller: controller,
+      router: router,
+      handoff: handoff,
+      preparedTargetReader: ({required mediaId, required episode}) =>
+          preparedGate.future,
+      routeReplacement: (_, {extra}) async => replacementCalls += 1,
+    );
+    router.go('/player?anilistId=100&episode=2');
+    preparedGate.complete(null);
+    await tester.pump();
+
+    expect(releaseCalls, 0);
+    expect(replacementCalls, 0);
+    expect(handoff.activePlayerReleased, isFalse);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('disconnect cancels guest retries until connected again', (
+    tester,
+  ) async {
+    final guest = _guestState(
+      revision: 20,
+      media: _media(anilistId: 100, episode: 2),
+      attachedMedia: _media(anilistId: 100, episode: 1),
+    );
+    final controller = _FollowerWatchPartyController(guest);
+    final router = _followerRouter();
+    addTearDown(router.dispose);
+    var attempts = 0;
+
+    await _pumpFollower(
+      tester,
+      controller: controller,
+      router: router,
+      handoff: WatchPartyPlayerRouteHandoffController(),
+      preparedTargetReader: _noPreparedTarget,
+      routeReplacement: (_, {extra}) {
+        attempts += 1;
+        return Future<void>.error(StateError('simulated route rejection'));
+      },
+    );
+    expect(attempts, 1);
+    controller.update(
+      guest.copyWith(connection: WatchPartyConnection.reconnecting),
+    );
+    await tester.pump(const Duration(seconds: 6));
+    expect(attempts, 1);
+
+    controller.update(guest);
+    await tester.pump();
+    expect(attempts, 2);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('matching URI after release cannot reuse the released player', (
+    tester,
+  ) async {
+    final controller = _FollowerWatchPartyController(
+      _guestState(
+        revision: 20,
+        media: _media(anilistId: 100, episode: 2),
+        attachedMedia: _media(anilistId: 100, episode: 1),
+      ),
+    );
+    final router = _followerRouter();
+    addTearDown(router.dispose);
+    final releaseGate = Completer<bool>();
+    final handoff = WatchPartyPlayerRouteHandoffController();
+    var releaseCalls = 0;
+    var replacementCalls = 0;
+    handoff.bind(Object(), () {
+      releaseCalls += 1;
+      return releaseGate.future;
+    });
+
+    await _pumpFollower(
+      tester,
+      controller: controller,
+      router: router,
+      handoff: handoff,
+      preparedTargetReader: _noPreparedTarget,
+      routeReplacement: (location, {extra}) async {
+        replacementCalls += 1;
+        expect(Uri.parse(location).queryParameters['episode'], '2');
+      },
+    );
+    expect(releaseCalls, 1);
+    router.go('/player?anilistId=100&episode=2');
+    releaseGate.complete(true);
+    await tester.pump();
+
+    expect(replacementCalls, 1);
+    expect(handoff.activePlayerReleased, isTrue);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('promotion during release exits only that released owner', (
+    tester,
+  ) async {
+    final guest = _guestState(
+      revision: 20,
+      media: _media(anilistId: 100, episode: 2),
+      attachedMedia: _media(anilistId: 100, episode: 1),
+    );
+    final controller = _FollowerWatchPartyController(guest);
+    final router = _followerRouter();
+    addTearDown(router.dispose);
+    final releaseGate = Completer<bool>();
+    final handoff = WatchPartyPlayerRouteHandoffController();
+    var abandonedCalls = 0;
+    var replacementCalls = 0;
+    handoff.bind(
+      Object(),
+      () => releaseGate.future,
+      onReleasedPlayerAbandoned: () async => abandonedCalls += 1,
+    );
+
+    await _pumpFollower(
+      tester,
+      controller: controller,
+      router: router,
+      handoff: handoff,
+      preparedTargetReader: _noPreparedTarget,
+      routeReplacement: (_, {extra}) async => replacementCalls += 1,
+    );
+    controller.update(
+      guest.copyWith(session: guest.session!.withRole(WatchPartyRole.host)),
+    );
+    releaseGate.complete(true);
+    await tester.pump();
+
+    expect(replacementCalls, 0);
+    expect(abandonedCalls, 1);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final disconnect in [false, true]) {
+    testWidgets('rejected follow recovers released owner on '
+        '${disconnect ? 'disconnect' : 'promotion'} before retry', (
+      tester,
+    ) async {
+      final guest = _guestState(
+        revision: 20,
+        media: _media(anilistId: 100, episode: 2),
+        attachedMedia: _media(anilistId: 100, episode: 1),
+      );
+      final controller = _FollowerWatchPartyController(guest);
+      final router = _followerRouter();
+      addTearDown(router.dispose);
+      final handoff = WatchPartyPlayerRouteHandoffController();
+      final owner = Object();
+      var releaseCalls = 0;
+      var replacementCalls = 0;
+      var abandonedCalls = 0;
+      handoff.bind(
+        owner,
+        () async {
+          releaseCalls += 1;
+          return true;
+        },
+        onReleasedPlayerAbandoned: () async {
+          abandonedCalls += 1;
+          handoff.unbind(owner);
+        },
+      );
+
+      await _pumpFollower(
+        tester,
+        controller: controller,
+        router: router,
+        handoff: handoff,
+        preparedTargetReader: _noPreparedTarget,
+        routeReplacement: (_, {extra}) {
+          replacementCalls += 1;
+          return Future<void>.error(StateError('simulated route rejection'));
+        },
+      );
+      expect(releaseCalls, 1);
+      expect(replacementCalls, 1);
+      expect(handoff.activePlayerReleased, isTrue);
+      expect(abandonedCalls, 0);
+
+      controller.update(
+        disconnect
+            ? guest.copyWith(connection: WatchPartyConnection.reconnecting)
+            : guest.copyWith(
+                session: guest.session!.withRole(WatchPartyRole.host),
+              ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 6));
+
+      expect(abandonedCalls, 1);
+      expect(handoff.hasActivePlayer, isFalse);
+      expect(releaseCalls, 1);
+      expect(replacementCalls, 1);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('promotion preserves an accepted replacement player', (
+    tester,
+  ) async {
+    final guest = _guestState(
+      revision: 20,
+      media: _media(anilistId: 100, episode: 2),
+      attachedMedia: _media(anilistId: 100, episode: 1),
+    );
+    final controller = _FollowerWatchPartyController(guest);
+    final router = _followerRouter();
+    addTearDown(router.dispose);
+    final handoff = WatchPartyPlayerRouteHandoffController();
+    var abandonedCalls = 0;
+    var newReleaseCalls = 0;
+    handoff.bind(
+      Object(),
+      () async => true,
+      onReleasedPlayerAbandoned: () async => abandonedCalls += 1,
+    );
+
+    await _pumpFollower(
+      tester,
+      controller: controller,
+      router: router,
+      handoff: handoff,
+      preparedTargetReader: _noPreparedTarget,
+      routeReplacement: (location, {extra}) async {
+        handoff.bind(Object(), () async {
+          newReleaseCalls += 1;
+          return true;
+        }, onReleasedPlayerAbandoned: () async => abandonedCalls += 1);
+        router.go(location);
+      },
+    );
+    expect(handoff.activePlayerReleased, isFalse);
+    controller.update(
+      guest.copyWith(session: guest.session!.withRole(WatchPartyRole.host)),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 6));
+
+    expect(abandonedCalls, 0);
+    expect(newReleaseCalls, 0);
+    expect(handoff.hasActivePlayer, isTrue);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('new player owner is untouched by an old release completion', (
+    tester,
+  ) async {
+    final controller = _FollowerWatchPartyController(
+      _guestState(
+        revision: 20,
+        media: _media(anilistId: 100, episode: 2),
+        attachedMedia: _media(anilistId: 100, episode: 1),
+      ),
+    );
+    final router = _followerRouter();
+    addTearDown(router.dispose);
+    final releaseGate = Completer<bool>();
+    final handoff = WatchPartyPlayerRouteHandoffController();
+    var abandonedCalls = 0;
+    var newReleaseCalls = 0;
+    var replacementCalls = 0;
+    handoff.bind(
+      Object(),
+      () => releaseGate.future,
+      onReleasedPlayerAbandoned: () async => abandonedCalls += 1,
+    );
+
+    await _pumpFollower(
+      tester,
+      controller: controller,
+      router: router,
+      handoff: handoff,
+      preparedTargetReader: _noPreparedTarget,
+      routeReplacement: (_, {extra}) async => replacementCalls += 1,
+    );
+    handoff.bind(Object(), () async {
+      newReleaseCalls += 1;
+      return true;
+    });
+    router.go('/player?anilistId=100&episode=2');
+    releaseGate.complete(true);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pump();
+
+    expect(newReleaseCalls, 0);
+    expect(replacementCalls, 0);
+    expect(abandonedCalls, 0);
+    expect(handoff.activePlayerReleased, isFalse);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   test('late affinity cleanup is harmless after registration disposal', () {
     final owner = Object();
@@ -595,6 +1197,20 @@ void main() {
     },
   );
 
+  test('movie follow retains the catalog movie discriminator', () {
+    const media = WatchPartyMedia(
+      kind: 'anilist',
+      title: 'A film',
+      anilistId: 1234,
+      episode: 1,
+      format: 'MOVIE',
+    );
+    final location = watchPartyCatalogFollowLocation(media);
+    expect(Uri.parse(location).queryParameters['format'], 'MOVIE');
+    expect(WatchPartyMedia.fromJson(media.toJson()).format, 'MOVIE');
+    expect(media.withoutFormat().toJson().containsKey('format'), isFalse);
+  });
+
   test('stale media revision cannot replace a newer target', () {
     final planner = WatchPartyGuestMediaFollowPlanner();
     final session = _guestSession();
@@ -625,7 +1241,7 @@ void main() {
 
 WatchPartyState _guestState({
   required int revision,
-  required WatchPartyMedia media,
+  required WatchPartyMedia? media,
   WatchPartyMedia? attachedMedia,
   bool playing = false,
   WatchPartySession? session,
@@ -698,6 +1314,7 @@ WatchPartyMedia _media({required int anilistId, required int episode}) =>
 
 PreparedNextEpisode _prepared(
   ReleaseCandidate release, {
+  PlaybackResourceLease? lease,
   EpisodeReference episode = const EpisodeReference(
     anilistMediaId: 100,
     title: 'Show',
@@ -709,6 +1326,7 @@ PreparedNextEpisode _prepared(
       uri: Uri.parse('https://stream.example/video.mkv'),
       displayName: release.releaseName,
       debridService: DebridService.realDebrid,
+      playbackLease: lease,
     ),
     episode: episode,
     selectedRelease: release,
@@ -723,9 +1341,53 @@ Future<PreparedNextEpisode?> _noPreparedTarget({
   required int episode,
 }) async => null;
 
+GoRouter _followerRouter() => GoRouter(
+  initialLocation: '/player?anilistId=100&episode=1',
+  routes: [
+    GoRoute(path: '/player', builder: (_, _) => const SizedBox.shrink()),
+    GoRoute(path: '/resolve', builder: (_, _) => const SizedBox.shrink()),
+  ],
+);
+
+Future<void> _pumpFollower(
+  WidgetTester tester, {
+  required _FollowerWatchPartyController controller,
+  required GoRouter router,
+  required WatchPartyPlayerRouteHandoffController handoff,
+  required WatchPartyPreparedTargetReader preparedTargetReader,
+  required WatchPartyRouteReplacement routeReplacement,
+}) async {
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [
+        watchPartyControllerProvider.overrideWith((_) => controller),
+        watchPartyPlayerRouteHandoffProvider.overrideWithValue(handoff),
+      ],
+      child: MaterialApp(
+        home: WatchPartyMediaFollowScope(
+          router: router,
+          preparedTargetReader: preparedTargetReader,
+          routeReplacement: routeReplacement,
+          child: const SizedBox.shrink(),
+        ),
+      ),
+    ),
+  );
+  await tester.pump();
+}
+
 class _FollowerWatchPartyController extends WatchPartyController {
   _FollowerWatchPartyController(WatchPartyState initial)
     : super(WatchPartyClient(baseUrl: 'https://watch.example')) {
     state = initial;
   }
+
+  void update(WatchPartyState next) => state = next;
+}
+
+class _CountingPlaybackLease implements PlaybackResourceLease {
+  var closeCalls = 0;
+
+  @override
+  Future<void> close() async => closeCalls += 1;
 }

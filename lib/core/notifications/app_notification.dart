@@ -1,6 +1,8 @@
-enum AppNotificationKind { appUpdate, announcement }
+enum AppNotificationKind { appUpdate, announcement, serviceStatus }
 
 enum AppNotificationAction { openAppUpdates, none }
+
+const appAnnouncementInboxLifetime = Duration(days: 7);
 
 /// A durable notification shown by TetoTV's in-app inbox.
 ///
@@ -33,6 +35,18 @@ class AppNotification {
   final String? targetChannel;
 
   bool get isRead => readAtUtc != null;
+
+  /// Announcements age out from their original publication timestamp. Update
+  /// notices remain until dismissed or reconciled by the updater.
+  DateTime? get autoDismissAtUtc => switch (kind) {
+    AppNotificationKind.appUpdate => null,
+    AppNotificationKind.announcement => createdAtUtc.toUtc().add(
+      appAnnouncementInboxLifetime,
+    ),
+    AppNotificationKind.serviceStatus => createdAtUtc.toUtc().add(
+      const Duration(days: 1),
+    ),
+  };
 
   AppNotification copyWith({DateTime? readAtUtc}) => AppNotification(
     id: id,

@@ -4,7 +4,10 @@ param(
     [string]$ApkPath,
 
     [ValidateSet("Auto", "Beta", "Public")]
-    [string]$Channel = "Auto"
+    [string]$Channel = "Auto",
+
+    [ValidatePattern('^(?:0\.[1-9][0-9]{0,4}|1\.(?:0|[1-9][0-9]{0,4}))$')][string]$PublicVersion = '',
+    [ValidateRange(0,999999999)][int]$PublicBuildNumber = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,16 +17,27 @@ $resolvedApk = (Resolve-Path -LiteralPath $ApkPath).Path
 $pubspecText = Get-Content -LiteralPath (Join-Path $repositoryRoot "pubspec.yaml") -Raw
 $versionMatch = [regex]::Match(
     $pubspecText,
-    '(?m)^version:\s*((?<major>[12])\.\d+\.\d+)\+(?<code>\d+)\s*$'
+    '(?m)^version:\s*((?<major>[12])\.\d+(?:\.\d+)?)\+(?<code>\d+)\s*$'
 )
 if (-not $versionMatch.Success) {
-    throw "pubspec.yaml does not contain a supported Public 1.x or Beta 2.x version and Android build code."
+    throw "pubspec.yaml does not contain a supported Public 1.x or Beta 1.x.x/legacy 2.x.x version and Android build code."
 }
 
 $expectedVersionName = $versionMatch.Groups[1].Value
 $expectedMajor = [int]$versionMatch.Groups['major'].Value
 $expectedVersionCode = $versionMatch.Groups['code'].Value
-$expectedChannel = if ($expectedMajor -eq 1) { "Public" } else { "Beta" }
+if ($PublicVersion) {
+    if ($PublicBuildNumber -ne [long]$expectedVersionCode) {
+        throw 'Public APK must match the shared build code.'
+    }
+    $expectedVersionName = $PublicVersion
+    $expectedMajor = [int]$PublicVersion.Split('.')[0]
+} elseif ($PublicBuildNumber -ne 0) {
+    throw 'PublicBuildNumber requires PublicVersion.'
+}
+$expectedChannel = if ($expectedMajor -eq 2 -or (
+    $expectedVersionName -match '^1\.\d+\.\d+$' -and [int]$expectedVersionCode -ge 410057
+)) { "Beta" } else { "Public" }
 if ($Channel -ne "Auto" -and $Channel -ne $expectedChannel) {
     throw "The $Channel channel cannot publish version $expectedVersionName; expected $expectedChannel."
 }
@@ -166,11 +180,10 @@ $expectedNativeLibraryNames = @(
     "libapp.so",
     "libdartjni.so",
     "libdiscord_partner_sdk.so",
-    "libfastdev_quickjs_runtime.so",
     "libflutter.so",
     "libmediakitandroidhelper.so",
     "libmpv.so",
-    "libquickjs.so",
+    "libsqlite3.so",
     "libtetotv_discord.so",
     "libtorrent4j.so"
 )
@@ -203,6 +216,14 @@ if (
 }
 $archive = [IO.Compression.ZipFile]::OpenRead($resolvedApk)
 try {
+    $removedPluginEntries = @(
+        $archive.Entries | Where-Object {
+            $_.FullName -match '(?i)(?:quickjs|aniyomi|seanime|libjavascriptcore|addon_runtime/|assets/typescript/|packages/flutter_js/)'
+        }
+    )
+    if ($removedPluginEntries.Count -gt 0) {
+        throw "Archived source runtime found in APK: $($removedPluginEntries.FullName -join ', ')"
+    }
     $actualNativeEntries = @(
         $archive.Entries |
             Where-Object { $_.FullName -match '^lib/[^/]+/[^/]+\.so$' }

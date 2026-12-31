@@ -33,6 +33,8 @@ extension MangaSpreadModeLabel on MangaSpreadMode {
   };
 }
 
+enum MangaReaderRotation { automatic, portrait, landscape }
+
 enum MangaPageFit { contain, width, height }
 
 extension MangaPageFitLabel on MangaPageFit {
@@ -76,6 +78,8 @@ class MangaReaderPreferences {
     this.direction = MangaReadingDirection.rightToLeft,
     this.spreadMode = MangaSpreadMode.automatic,
     this.pageFit = MangaPageFit.contain,
+    this.rotation = MangaReaderRotation.automatic,
+    this.trimBorders = false,
     this.background = MangaReaderBackground.black,
     this.pageGap = 12,
     this.sidePadding = 0,
@@ -102,6 +106,8 @@ class MangaReaderPreferences {
   final MangaReadingDirection direction;
   final MangaSpreadMode spreadMode;
   final MangaPageFit pageFit;
+  final MangaReaderRotation rotation;
+  final bool trimBorders;
   final MangaReaderBackground background;
   final double pageGap;
   final double sidePadding;
@@ -130,6 +136,8 @@ class MangaReaderPreferences {
     MangaReadingDirection? direction,
     MangaSpreadMode? spreadMode,
     MangaPageFit? pageFit,
+    MangaReaderRotation? rotation,
+    bool? trimBorders,
     MangaReaderBackground? background,
     double? pageGap,
     double? sidePadding,
@@ -155,6 +163,8 @@ class MangaReaderPreferences {
     direction: direction ?? this.direction,
     spreadMode: spreadMode ?? this.spreadMode,
     pageFit: pageFit ?? this.pageFit,
+    rotation: rotation ?? this.rotation,
+    trimBorders: trimBorders ?? this.trimBorders,
     background: background ?? this.background,
     pageGap: pageGap ?? this.pageGap,
     sidePadding: sidePadding ?? this.sidePadding,
@@ -221,6 +231,8 @@ class MangaReaderPreferencesController
     'double_tap_zoom',
     'tap_zone_layout',
     'invert_tap_zones',
+    'rotation',
+    'trim_borders',
   ];
   final FlutterSecureStorage _storage;
   MangaReaderPreferences _durableState;
@@ -273,11 +285,26 @@ class MangaReaderPreferencesController
           _enumValue(MangaTapZoneLayout.values, values[21]) ??
           _durableState.tapZoneLayout,
       invertTapZones: _bool(values[22], _durableState.invertTapZones),
+      rotation:
+          _enumValue(MangaReaderRotation.values, values[23]) ??
+          _durableState.rotation,
+      trimBorders: _bool(values[24], _durableState.trimBorders),
       loaded: true,
     );
     _durableState = loaded;
     state = loaded;
   }
+
+  Future<void> setRotation(MangaReaderRotation value) => _save(
+    (current) => current.copyWith(rotation: value),
+    'rotation',
+    value.name,
+  );
+  Future<void> setTrimBorders(bool value) => _save(
+    (current) => current.copyWith(trimBorders: value),
+    'trim_borders',
+    '$value',
+  );
 
   Future<void> setMode(MangaReadingMode value) =>
       _save((current) => current.copyWith(mode: value), 'mode', value.name);
@@ -486,6 +513,8 @@ MangaReaderPreferences _restorePreferenceKey(
   MangaReaderPreferences durable,
   String key,
 ) => switch (key) {
+  'rotation' => current.copyWith(rotation: durable.rotation),
+  'trim_borders' => current.copyWith(trimBorders: durable.trimBorders),
   'mode' => current.copyWith(mode: durable.mode),
   'direction' => current.copyWith(direction: durable.direction),
   'spread' => current.copyWith(spreadMode: durable.spreadMode),

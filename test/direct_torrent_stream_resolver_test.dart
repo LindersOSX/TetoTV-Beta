@@ -9,6 +9,124 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/services.dart';
 
 void main() {
+  test(
+    'safe numeric storage details survive the bridge without private fields',
+    () {
+      final error = DirectTorrentStorageException.fromPlatformDetails({
+        'availableBytes': 100,
+        'requiredBytes': 192,
+        'boundedBuffer': true,
+        'path': 'private path',
+      });
+      expect(error.availableBytes, 100);
+      expect(error.requiredBytes, 192);
+      expect(error.boundedBuffer, isTrue);
+      expect(error.toString(), isNot(contains('private path')));
+      expect(error.toString(), isNot(contains('smaller')));
+      final malformed = DirectTorrentStorageException.fromPlatformDetails({
+        'availableBytes': 100,
+        'requiredBytes': 50,
+      });
+      expect(malformed.availableBytes, isNull);
+      expect(malformed.requiredBytes, isNull);
+    },
+  );
+  for (final fileLimit in [false, true]) {
+    test(
+      'native torrent storage limit is recoverable with safe next steps: $fileLimit',
+      () async {
+        final platform = _FakePlatform(
+          startCallback: (_) => Future.error(
+            PlatformException(
+              code: fileLimit
+                  ? 'DIRECT_TORRENT_FILE_LIMIT'
+                  : 'DIRECT_TORRENT_STORAGE_LOW',
+              message: 'private file path and torrent URL',
+              details: {'token': 'secret'},
+            ),
+          ),
+        );
+        await expectLater(
+          DirectTorrentStreamResolver(
+            const _ReleaseSource(),
+            platform: platform,
+          ).resolve(
+            const EpisodeReference(
+              anilistMediaId: 1,
+              title: 'Example',
+              episode: 7,
+            ),
+          ),
+          emitsInOrder([
+            emitsError(
+              isA<DirectTorrentStorageException>()
+                  .having(
+                    (error) => error.reasonCode,
+                    'reason',
+                    fileLimit ? 'file_limit' : 'storage_low',
+                  )
+                  .having(
+                    (error) => error.toString(),
+                    'recovery',
+                    contains('smaller release'),
+                  )
+                  .having(
+                    (error) => error.toString(),
+                    'privacy',
+                    isNot(contains('private')),
+                  ),
+            ),
+            emitsDone,
+          ]),
+        );
+        expect(platform.cancelledRequestIds, hasLength(1));
+      },
+    );
+  }
+  test(
+    'metadata timeout is a safe recoverable source error, not a player failure',
+    () async {
+      final platform = _FakePlatform(
+        startCallback: (_) => Future.error(
+          PlatformException(
+            code: 'DIRECT_TORRENT_METADATA_TIMEOUT',
+            message: 'private tracker URL and file name',
+            details: {'token': 'secret'},
+          ),
+        ),
+      );
+      await expectLater(
+        DirectTorrentStreamResolver(
+          const _ReleaseSource(),
+          platform: platform,
+        ).resolve(
+          const EpisodeReference(
+            anilistMediaId: 1,
+            title: 'Example',
+            episode: 7,
+          ),
+        ),
+        emitsInOrder([
+          emitsError(
+            isA<DirectTorrentMetadataTimeoutException>()
+                .having(
+                  (error) => error.reasonCode,
+                  'reason',
+                  'metadata_timeout',
+                )
+                .having(
+                  (error) => error.toString(),
+                  'safe message',
+                  isNot(contains('private')),
+                ),
+          ),
+          emitsDone,
+        ]),
+      );
+      expect(platform.stoppedSessionIds, isEmpty);
+      expect(platform.cancelledRequestIds, hasLength(1));
+    },
+  );
   const episode = EpisodeReference(
     anilistMediaId: 1,
     title: 'Example',

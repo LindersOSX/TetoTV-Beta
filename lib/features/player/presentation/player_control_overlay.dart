@@ -1,11 +1,17 @@
+import 'package:anime_tv/core/widgets/teto_dialog.dart';
 import 'dart:async';
 
 import 'package:anime_tv/core/localization/teto_localizations.dart';
+import 'package:anime_tv/core/platform/platform_capabilities.dart';
+import 'package:anime_tv/core/widgets/teto_compact_menu.dart';
 import 'package:anime_tv/core/preferences/caption_language.dart';
+import 'package:anime_tv/core/preferences/caption_track_preference.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/features/player/presentation/player_presentation_palette.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'package:flutter/services.dart';
 
 const playerControlsIdleTimeout = Duration(seconds: 5);
@@ -229,7 +235,8 @@ double playerSeekPreviewBottom({
   required double viewportWidth,
   required double viewportHeight,
 }) {
-  final compact = viewportWidth < 720 || viewportHeight < 480;
+  final compact =
+      viewportWidth < 720 || (viewportHeight < 480 && viewportWidth < 800);
   return compact ? 162 : 210;
 }
 
@@ -265,6 +272,11 @@ bool skipSegmentReachesPlaybackEnd({
 /// permission to start another engine or pop the route while the old surface
 /// may still be owned. Whether a later attempt is safe is engine-specific.
 class PlayerReleaseCoordinator {
+  PlayerReleaseCoordinator({this.waitTimeout});
+
+  /// Bounds the caller's wait, never the native ownership operation. A timed
+  /// out release remains joined on retry until its real result arrives.
+  final Duration? waitTimeout;
   Future<bool>? _activeRelease;
   bool _released = false;
   Object? _lastFailure;
@@ -279,16 +291,34 @@ class PlayerReleaseCoordinator {
   Future<bool> release(Future<void> Function() releaseAction) {
     if (_released) return Future<bool>.value(true);
     final active = _activeRelease;
-    if (active != null) return active;
+    if (active != null) return _waitForRelease(active);
     final operation = _runRelease(releaseAction);
     _activeRelease = operation;
-    return operation;
+    return _waitForRelease(operation);
+  }
+
+  Future<bool> _waitForRelease(Future<bool> operation) {
+    final timeout = waitTimeout;
+    if (timeout == null) return operation;
+    return operation.timeout(
+      timeout,
+      onTimeout: () {
+        _lastFailure = TimeoutException(
+          'Native player release is still pending.',
+        );
+        _lastFailureStackTrace = StackTrace.current;
+        return false;
+      },
+    );
   }
 
   Future<bool> _runRelease(Future<void> Function() releaseAction) async {
     _attemptCount++;
     try {
-      await releaseAction();
+      // A synchronous native failure must also finish asynchronously, after
+      // release() has assigned ownership of this attempt. Otherwise a failed
+      // Future could remain installed forever and every retry would rejoin it.
+      await Future<void>.sync(releaseAction);
       _released = true;
       _lastFailure = null;
       _lastFailureStackTrace = null;
@@ -303,13 +333,107 @@ class PlayerReleaseCoordinator {
   }
 }
 
+/// Keeps a failed close actionable on TV without permitting unsafe route exit.
+class PlayerReleaseRecoveryPanel extends StatelessWidget {
+  const PlayerReleaseRecoveryPanel({required this.onRetry, super.key});
+
+  final VoidCallback onRetry;
+
+  @override
+  // A fresh scope lets Retry take focus after the already-focused closing
+  // screen changes to recovery. Autofocus in the old scope alone is ignored.
+  Widget build(BuildContext context) => FocusScope(
+    child: Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 480),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                context.tr(
+                  'Could not release the player safely. Press Exit to retry.',
+                ),
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              const SizedBox(height: 20),
+              TvFocusable(
+                key: const ValueKey('player-close-retry'),
+                autofocus: true,
+                animateFocus: false,
+                onPressed: onRetry,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 24,
+                    vertical: 14,
+                  ),
+                  decoration: TetoBoxStyle.decoration(context.appPalette),
+                  child: Text(context.tr('Retry')),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+KeyEventResult handlePlayerReleaseRecoveryKey(
+  KeyEvent event, {
+  required VoidCallback onRetry,
+}) {
+  final key = event.logicalKey;
+  if (key == LogicalKeyboardKey.goBack ||
+      key == LogicalKeyboardKey.browserBack ||
+      key == LogicalKeyboardKey.escape) {
+    if (event is KeyUpEvent) onRetry();
+    return KeyEventResult.handled;
+  }
+  if (key == LogicalKeyboardKey.arrowLeft ||
+      key == LogicalKeyboardKey.arrowRight ||
+      key == LogicalKeyboardKey.arrowUp ||
+      key == LogicalKeyboardKey.arrowDown ||
+      key == LogicalKeyboardKey.enter ||
+      key == LogicalKeyboardKey.numpadEnter ||
+      key == LogicalKeyboardKey.select ||
+      key == LogicalKeyboardKey.space ||
+      key == LogicalKeyboardKey.gameButtonA) {
+    return KeyEventResult.ignored;
+  }
+  // Let the focused retry button's activation shortcuts handle Select.
+  // Never forward transport
+  // commands to an engine whose teardown is pending or has failed.
+  return KeyEventResult.handled;
+}
+
 /// Closed diagnostic code for a failed player teardown. Raw native exception
 /// messages can contain media paths or provider URLs, so lifecycle reporting
 /// must classify the failure without copying those messages.
 String playerReleaseFailureCode(Object? error) {
   if (error is PlatformException) {
     final code = error.code.trim().toLowerCase();
-    return const {'media3_release_pending', 'media3_closed'}.contains(code)
+    final details = error.details;
+    if (code == 'media3_command_failed' && details is Map) {
+      final kind = details['exceptionKind'];
+      if (const {
+        'network_on_main_thread',
+        'concurrent_modification',
+        'security',
+        'illegal_state',
+      }.contains(kind)) {
+        return 'media3_$kind';
+      }
+    }
+    return const {
+          'media3_release_pending',
+          'media3_closed',
+          'media3_command_failed',
+          'media3_invalid_argument',
+          'media3_unsupported',
+        }.contains(code)
         ? code
         : 'platform_error';
   }
@@ -441,6 +565,7 @@ int playerTrackLanguageScore({
   required String preferredLanguage,
   bool isDefault = false,
   bool subtitle = false,
+  CaptionTrackPreference captionPreference = CaptionTrackPreference.automatic,
 }) {
   if (!playerTrackMatchesLanguage(
     language: language,
@@ -460,6 +585,12 @@ int playerTrackLanguageScore({
           label.contains('songs') ||
           label.contains('forced'))) {
     score -= 25;
+  }
+  if (subtitle &&
+      score > 0 &&
+      captionPreference != CaptionTrackPreference.automatic &&
+      captionTrackPreferenceForTitle(title) == captionPreference) {
+    score += 50;
   }
   return score;
 }
@@ -484,11 +615,14 @@ Future<T?> showPlayerTrackPicker<T>({
   required IconData icon,
   required List<PlayerTrackOption<T>> options,
   required T selectedValue,
+  String? description,
 }) {
   final palette = context.appPalette;
-  return showDialog<T>(
+  return showTetoDialog<T>(
     context: context,
-    barrierColor: palette == AppThemePalette.defaults
+    barrierColor: PlatformCapabilities.windows
+        ? const Color(0x33000000)
+        : palette == AppThemePalette.defaults
         ? const Color(0x99000000)
         : palette.background.withValues(alpha: .60),
     builder: (context) => PlayerTrackPicker<T>(
@@ -496,6 +630,7 @@ Future<T?> showPlayerTrackPicker<T>({
       icon: icon,
       options: options,
       selectedValue: selectedValue,
+      description: description,
     ),
   );
 }
@@ -529,14 +664,9 @@ Future<double?> showPlayerPlaybackSpeedPicker({
   );
 }
 
-const playerCaptionSizeValues = <double>[28, 34, 42, 50];
+const playerCaptionSizeValues = <double>[12, 18, 28, 34, 42, 50];
 
-String playerCaptionSizeLabel(double size) => switch (size) {
-  <= 30 => 'Small',
-  <= 38 => 'Medium',
-  <= 46 => 'Large',
-  _ => 'Extra large',
-};
+String playerCaptionSizeLabel(double size) => size.round().toString();
 
 double nearestPlayerCaptionSize(double size) => playerCaptionSizeValues.reduce(
   (closest, candidate) =>
@@ -553,20 +683,19 @@ Future<double?> showPlayerCaptionSizePicker({
     icon: Icons.text_fields_rounded,
     selectedValue: nearestPlayerCaptionSize(current),
     options: [
-      PlayerTrackOption(value: 28, label: context.tr("Small")),
-      PlayerTrackOption(value: 34, label: context.tr("Medium")),
-      PlayerTrackOption(value: 42, label: context.tr("Large")),
-      PlayerTrackOption(value: 50, label: context.tr("Extra large")),
+      for (final size in playerCaptionSizeValues)
+        PlayerTrackOption(value: size, label: playerCaptionSizeLabel(size)),
     ],
   );
 }
 
-class PlayerTrackPicker<T> extends StatelessWidget {
+class PlayerTrackPicker<T> extends StatefulWidget {
   const PlayerTrackPicker({
     required this.title,
     required this.icon,
     required this.options,
     required this.selectedValue,
+    this.description,
     super.key,
   });
 
@@ -574,10 +703,75 @@ class PlayerTrackPicker<T> extends StatelessWidget {
   final IconData icon;
   final List<PlayerTrackOption<T>> options;
   final T selectedValue;
+  final String? description;
+
+  @override
+  State<PlayerTrackPicker<T>> createState() => _PlayerTrackPickerState<T>();
+}
+
+class _PlayerTrackPickerState<T> extends State<PlayerTrackPicker<T>> {
+  int? _choicesSignature;
+  bool _revealScheduled = false;
 
   @override
   Widget build(BuildContext context) {
+    final title = widget.title;
+    final icon = widget.icon;
+    final options = widget.options;
+    final selectedValue = widget.selectedValue;
+    final description = widget.description;
+    if (PlatformCapabilities.windows) {
+      return TetoCompactMenu<T>(
+        title: title,
+        icon: icon,
+        selectedValue: selectedValue,
+        description: description,
+        entries: [
+          for (final option in options)
+            TetoCompactMenuEntry(
+              value: option.value,
+              label: option.label,
+              detail: option.detail,
+              icon: option.icon,
+            ),
+        ],
+      );
+    }
     final palette = context.appPalette;
+    // A live list can move the focused action beyond the viewport without a
+    // focus-change event. Reveal that same action after the new layout.
+    final signature = Object.hashAll(
+      options.map(
+        (option) => Object.hash(option.value, option.label, option.detail),
+      ),
+    );
+    if (_choicesSignature != signature) {
+      _choicesSignature = signature;
+      if (!_revealScheduled) {
+        _revealScheduled = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _revealScheduled = false;
+          if (!context.mounted || ModalRoute.of(context)?.isCurrent == false) {
+            return;
+          }
+          final focusedContext = FocusManager.instance.primaryFocus?.context;
+          if (focusedContext == null ||
+              !focusedContext.mounted ||
+              focusedContext
+                      .findAncestorWidgetOfExactType<PlayerTrackPicker<T>>() !=
+                  widget) {
+            return;
+          }
+          unawaited(
+            Scrollable.ensureVisible(
+              focusedContext,
+              alignment: .5,
+              duration: const Duration(milliseconds: 100),
+            ),
+          );
+        });
+      }
+    }
     final usesDefaultPalette = palette == AppThemePalette.defaults;
     final hasSelected = options.any((option) => option.value == selectedValue);
     return Dialog(
@@ -587,15 +781,18 @@ class PlayerTrackPicker<T> extends StatelessWidget {
       backgroundColor: Colors.transparent,
       elevation: 0,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 1040, maxHeight: 220),
+        constraints: BoxConstraints(
+          maxWidth: 1040,
+          maxHeight: description == null ? 220 : 270,
+        ),
         child: DecoratedBox(
           key: const ValueKey('player-track-picker-panel'),
           decoration: BoxDecoration(
             color: usesDefaultPalette
                 ? const Color(0xFA080808)
                 : palette.surface.withValues(alpha: .98),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: palette.accent.withValues(alpha: .75)),
+            borderRadius: BorderRadius.circular(TetoBoxStyle.radius),
+            border: Border.all(color: TetoBoxStyle.outline(palette)),
             boxShadow: [
               BoxShadow(
                 color: usesDefaultPalette
@@ -616,38 +813,75 @@ class PlayerTrackPicker<T> extends StatelessWidget {
                   children: [
                     Icon(icon, color: palette.accentBright, size: 20),
                     const SizedBox(width: 9),
-                    Text(
-                      title,
-                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.w900,
+                    Expanded(
+                      child: Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.w900,
+                        ),
                       ),
                     ),
-                    const Spacer(),
-                    Text(
-                      context.tr("Select with D-pad"),
-                      style: TextStyle(color: palette.mutedText, fontSize: 11),
-                    ),
+                    if (MediaQuery.sizeOf(context).width >= 600) ...[
+                      const SizedBox(width: 8),
+                      Text(
+                        context.tr("Select with D-pad"),
+                        style: TextStyle(
+                          color: palette.mutedText,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
+                if (description != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    description,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: palette.mutedText, fontSize: 12),
+                  ),
+                ],
                 const SizedBox(height: 12),
                 SizedBox(
                   height: 72,
                   child: ListView.separated(
                     scrollDirection: Axis.horizontal,
+                    // Keep neighboring choices mounted even with large text,
+                    // so a remote can move to them before they scroll in.
+                    scrollCacheExtent: const ScrollCacheExtent.pixels(600),
                     itemCount: options.length,
+                    // Late audio/caption discovery may insert tracks before
+                    // Close or Studio. Keep focus attached to the same action,
+                    // never to whichever track inherits its old list index.
+                    findItemIndexCallback: (key) {
+                      if (key is! ValueKey<T>) return null;
+                      final index = options.indexWhere(
+                        (option) => option.value == key.value,
+                      );
+                      return index < 0 ? null : index;
+                    },
                     separatorBuilder: (_, _) => const SizedBox(width: 9),
                     itemBuilder: (context, index) {
                       final option = options[index];
                       final selected = option.value == selectedValue;
                       return TvFocusable(
-                        key: ValueKey('player-track-option-$index'),
+                        key: ValueKey<T>(option.value),
                         autofocus: selected || (!hasSelected && index == 0),
                         focusScale: 1.02,
-                        borderRadius: BorderRadius.circular(9),
+                        borderRadius: BorderRadius.circular(
+                          TetoBoxStyle.radius,
+                        ),
                         onPressed: () =>
                             Navigator.of(context).pop(option.value),
                         child: Container(
-                          constraints: const BoxConstraints(minWidth: 150),
+                          key: ValueKey('player-track-option-$index'),
+                          constraints: const BoxConstraints(
+                            minWidth: 150,
+                            maxWidth: 280,
+                          ),
                           padding: const EdgeInsets.symmetric(
                             horizontal: 14,
                             vertical: 10,
@@ -658,7 +892,14 @@ class PlayerTrackPicker<T> extends StatelessWidget {
                                 : usesDefaultPalette
                                 ? const Color(0xFF171717)
                                 : palette.surfaceRaised,
-                            borderRadius: BorderRadius.circular(9),
+                            borderRadius: BorderRadius.circular(
+                              TetoBoxStyle.radius,
+                            ),
+                            border: Border.all(
+                              color: selected
+                                  ? palette.accentBright.withValues(alpha: .72)
+                                  : TetoBoxStyle.outline(palette),
+                            ),
                           ),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
@@ -721,7 +962,7 @@ class PlayerTrackPicker<T> extends StatelessWidget {
 
 Future<bool?> showPlayerExitConfirmation(BuildContext context) {
   final palette = context.appPalette;
-  return showDialog<bool>(
+  return showTetoDialog<bool>(
     context: context,
     barrierDismissible: false,
     barrierColor: palette.usesDefaultPlayerPalette
@@ -785,12 +1026,8 @@ class _PlayerExitDialogState extends State<PlayerExitDialog> {
               color: palette.playerSurface(
                 defaultColor: const Color(0xFA09090B),
               ),
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(
-                color: palette.usesDefaultPlayerPalette
-                    ? Colors.white.withValues(alpha: .3)
-                    : palette.accent.withValues(alpha: .3),
-              ),
+              borderRadius: BorderRadius.circular(TetoBoxStyle.radius),
+              border: Border.all(color: TetoBoxStyle.outline(palette)),
               boxShadow: [
                 BoxShadow(
                   color: palette.usesDefaultPlayerPalette
@@ -832,7 +1069,9 @@ class _PlayerExitDialogState extends State<PlayerExitDialog> {
                         focusNode: _continueFocus,
                         autofocus: true,
                         focusScale: 1.015,
-                        borderRadius: BorderRadius.circular(9),
+                        borderRadius: BorderRadius.circular(
+                          TetoBoxStyle.radius,
+                        ),
                         onPressed: () => Navigator.of(context).pop(false),
                         child: Container(
                           key: const ValueKey('player-exit-continue-surface'),
@@ -846,7 +1085,12 @@ class _PlayerExitDialogState extends State<PlayerExitDialog> {
                             color: palette.playerSelectableSurface(
                               defaultColor: const Color(0xA629292E),
                             ),
-                            borderRadius: BorderRadius.circular(9),
+                            borderRadius: BorderRadius.circular(
+                              TetoBoxStyle.radius,
+                            ),
+                            border: Border.all(
+                              color: TetoBoxStyle.outline(palette),
+                            ),
                           ),
                           child: Row(
                             mainAxisAlignment: MainAxisAlignment.center,
@@ -875,7 +1119,9 @@ class _PlayerExitDialogState extends State<PlayerExitDialog> {
                         key: const ValueKey('player-exit-confirm'),
                         focusNode: _exitFocus,
                         focusScale: 1.015,
-                        borderRadius: BorderRadius.circular(9),
+                        borderRadius: BorderRadius.circular(
+                          TetoBoxStyle.radius,
+                        ),
                         onPressed: () => Navigator.of(context).pop(true),
                         child: Container(
                           key: const ValueKey('player-exit-confirm-surface'),
@@ -887,7 +1133,12 @@ class _PlayerExitDialogState extends State<PlayerExitDialog> {
                           alignment: Alignment.center,
                           decoration: BoxDecoration(
                             color: palette.accent,
-                            borderRadius: BorderRadius.circular(9),
+                            borderRadius: BorderRadius.circular(
+                              TetoBoxStyle.radius,
+                            ),
+                            border: Border.all(
+                              color: TetoBoxStyle.outline(palette),
+                            ),
                           ),
                           child: Row(
                             mainAxisAlignment: MainAxisAlignment.center,

@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:anime_tv/core/diagnostics/diagnostic_incident_bus.dart';
 import 'package:anime_tv/core/preferences/title_language_preference.dart';
 import 'package:anime_tv/features/catalog/data/anilist_catalog_client.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
@@ -8,6 +9,79 @@ import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'normal catalog queries retain only positive Japanese cast evidence',
+    () async {
+      final dio = Dio(BaseOptions(baseUrl: 'https://graphql.anilist.co'))
+        ..interceptors.add(
+          InterceptorsWrapper(
+            onRequest: (options, handler) {
+              final query = (options.data as Map)['query'] as String;
+              expect(
+                query,
+                contains(
+                  'originalVoiceCast: characters(perPage: 3, sort: ROLE)',
+                ),
+              );
+              expect(query, contains('voiceActors(language: JAPANESE) { id }'));
+              expect(query, contains('countryOfOrigin'));
+              handler.resolve(
+                Response(
+                  requestOptions: options,
+                  data: {
+                    'data': {
+                      'Page': {
+                        'media': [
+                          {
+                            'id': 1,
+                            'idMal': 101,
+                            'title': {'english': 'First'},
+                            'originalVoiceCast': {
+                              'edges': [
+                                {
+                                  'voiceActors': [
+                                    {'id': 44},
+                                  ],
+                                },
+                              ],
+                            },
+                          },
+                          {
+                            'id': 2,
+                            'idMal': 102,
+                            'title': {'english': 'Second'},
+                            'countryOfOrigin': 'JP',
+                            'originalVoiceCast': {
+                              'edges': [
+                                {'voiceActors': []},
+                              ],
+                            },
+                          },
+                          {
+                            'id': 3,
+                            'idMal': 103,
+                            'title': {'english': 'Third'},
+                          },
+                        ],
+                      },
+                    },
+                  },
+                ),
+              );
+            },
+          ),
+        );
+      final anime = await AniListCatalogClient(dio: dio).trending();
+      expect(anime.map((item) => item.hasJapaneseVoiceCast), [
+        true,
+        false,
+        false,
+      ]);
+      expect(anime.map((item) => item.idMal), [101, 102, 103]);
+      expect(anime.map((item) => item.countryOfOrigin), [null, 'JP', null]);
+    },
+  );
+
   Dio interceptedDio(dynamic responseData) {
     final dio = Dio(BaseOptions(baseUrl: 'https://graphql.anilist.co'));
     dio.interceptors.add(
@@ -273,6 +347,113 @@ void main() {
   };
 
   group('AniListCatalogClient', () {
+    test('a timeout reports only when the catalog cannot recover', () async {
+      final incidents = <DiagnosticIncident>[];
+      diagnosticIncidentListener = incidents.add;
+      addTearDown(() => diagnosticIncidentListener = null);
+      final dio = Dio(BaseOptions(baseUrl: 'https://graphql.anilist.co'))
+        ..interceptors.add(
+          InterceptorsWrapper(
+            onRequest: (options, handler) => handler.reject(
+              DioException(
+                requestOptions: options,
+                type: DioExceptionType.connectionTimeout,
+              ),
+              true,
+            ),
+          ),
+        );
+      final client = AniListCatalogClient(dio: dio, kitsuDio: mappedKitsuDio());
+      expect(await client.search('Fallback'), isNotEmpty);
+      expect(incidents, isEmpty);
+
+      await expectLater(
+        client.characterDetails(123),
+        throwsA(isA<AniListCatalogException>()),
+      );
+      expect(
+        incidents.single.message,
+        'AniList request failed (connectionTimeout)',
+      );
+    });
+
+    test(
+      'details exhaustion is a safe recoverable availability error',
+      () async {
+        final incidents = <DiagnosticIncident>[];
+        diagnosticIncidentListener = incidents.add;
+        addTearDown(() => diagnosticIncidentListener = null);
+        Dio unavailable(String baseUrl) =>
+            Dio(BaseOptions(baseUrl: baseUrl))
+              ..interceptors.add(
+                InterceptorsWrapper(
+                  onRequest: (options, handler) {
+                    handler.reject(
+                      DioException(
+                        requestOptions: options,
+                        type: DioExceptionType.connectionError,
+                        error: const SocketException(
+                          'private https://example.test/?token=secret',
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              );
+        final client = AniListCatalogClient(
+          dio: unavailable('https://graphql.anilist.co'),
+          kitsuDio: unavailable('https://kitsu.io/api/edge/'),
+          jikanDio: unavailable('https://api.jikan.moe/v4/'),
+          aniZipDio: unavailable('https://hayase.ani.zip/v1/'),
+        );
+        await expectLater(
+          client.details(100),
+          throwsA(
+            isA<AnimeDetailsUnavailableException>()
+                .having(
+                  (error) => error.toString(),
+                  'safe message',
+                  AnimeDetailsUnavailableException.message,
+                )
+                .having(
+                  (error) => error.toString(),
+                  'private details',
+                  isNot(contains('secret')),
+                ),
+          ),
+        );
+        expect(incidents.single.component, 'catalog-availability');
+        expect(incidents.single.context.toString(), isNot(contains('secret')));
+      },
+    );
+
+    test(
+      'definitive missing anime is not hidden as a temporary outage',
+      () async {
+        var backupCalls = 0;
+        final client = AniListCatalogClient(
+          dio: interceptedDio({
+            'data': {'Media': null},
+          }),
+          kitsuDio: kitsuDio((_) {
+            backupCalls++;
+            return const {};
+          }),
+        );
+        await expectLater(
+          client.details(100),
+          throwsA(
+            isA<AniListCatalogException>().having(
+              (error) => error.retryable,
+              'retryable',
+              isFalse,
+            ),
+          ),
+        );
+        expect(backupCalls, 0);
+      },
+    );
+
     test('details maps premiere and next-episode schedule metadata', () async {
       final client = AniListCatalogClient(
         dio: interceptedDio({
@@ -790,7 +971,12 @@ void main() {
               'included': kitsuIncluded(),
             },
           ),
-          jikanDio: jikanDio((_) => throw StateError('Jikan unavailable')),
+          jikanDio: jikanDio(
+            (options) => throw DioException(
+              requestOptions: options,
+              type: DioExceptionType.connectionError,
+            ),
+          ),
         );
 
         final results = await client.discover(

@@ -4,6 +4,102 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   test(
+    'long-running sessions reload episode metadata after its five-minute age',
+    () async {
+      var now = DateTime.utc(2026, 10, 18, 12);
+      var requests = 0;
+      final dio = Dio(BaseOptions(baseUrl: 'https://api.ani.zip/'))
+        ..interceptors.add(
+          InterceptorsWrapper(
+            onRequest: (options, handler) {
+              requests++;
+              handler.resolve(
+                Response<Map<String, dynamic>>(
+                  requestOptions: options,
+                  data: {
+                    'mappings': {'anilist_id': 1},
+                    'episodes': {
+                      for (var episode = 1; episode <= requests; episode++)
+                        '$episode': {
+                          'episode': '$episode',
+                          'title': {'en': 'Episode $episode'},
+                        },
+                    },
+                  },
+                ),
+              );
+            },
+          ),
+        );
+      final client = AniListCatalogClient(
+        episodeMetadataDio: dio,
+        now: () => now,
+      );
+      expect(await client.episodeMetadata(1), hasLength(1));
+      now = now.add(const Duration(minutes: 4));
+      expect(await client.episodeMetadata(1), hasLength(1));
+      expect(requests, 1);
+      now = now.add(const Duration(minutes: 1));
+      expect(await client.episodeMetadata(1), hasLength(2));
+      expect(requests, 2);
+    },
+  );
+
+  test(
+    'retains bounded explicit TVDB/absolute crosswalks and rejects non-integer values',
+    () async {
+      final dio = Dio(BaseOptions(baseUrl: 'https://api.ani.zip/'))
+        ..interceptors.add(
+          InterceptorsWrapper(
+            onRequest: (options, handler) => handler.resolve(
+              Response<Map<String, dynamic>>(
+                requestOptions: options,
+                data: {
+                  'mappings': {'anilist_id': 185874},
+                  'episodes': {
+                    '6': {
+                      'episode': '6',
+                      'title': {'en': 'The End'},
+                      'tvdbShowId': 74796,
+                      'seasonNumber': 17,
+                      'episodeNumber': 46,
+                      'absoluteEpisodeNumber': 412,
+                    },
+                    '7': {
+                      'episode': '7',
+                      'tvdbShowId': -1,
+                      'seasonNumber': 0,
+                      'episodeNumber': 46.5,
+                      'absoluteEpisodeNumber': '100001',
+                    },
+                    'S1': {
+                      'episode': 'S1',
+                      'tvdbShowId': 74796,
+                      'seasonNumber': 0,
+                      'episodeNumber': 46,
+                      'absoluteEpisodeNumber': 412,
+                    },
+                  },
+                },
+              ),
+            ),
+          ),
+        );
+      final rows = await AniListCatalogClient(
+        episodeMetadataDio: dio,
+      ).episodeMetadata(185874);
+      expect(rows[6]?.tvdbShowId, 74796);
+      expect(rows[6]?.tvdbSeasonNumber, 17);
+      expect(rows[6]?.tvdbEpisodeNumber, 46);
+      expect(rows[6]?.absoluteEpisodeNumber, 412);
+      expect(rows[7]?.tvdbShowId, isNull);
+      expect(rows[7]?.tvdbSeasonNumber, isNull);
+      expect(rows[7]?.tvdbEpisodeNumber, isNull);
+      expect(rows[7]?.absoluteEpisodeNumber, isNull);
+      expect(rows.containsKey(0), isFalse);
+    },
+  );
+  test(
     'loads, validates, sanitizes, and caches AniZip episode metadata',
     () async {
       var requests = 0;

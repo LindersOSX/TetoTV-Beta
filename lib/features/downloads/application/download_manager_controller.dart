@@ -3,6 +3,9 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
+import 'package:anime_tv/core/config/feature_availability.dart';
+import 'package:anime_tv/core/platform/platform_capabilities.dart';
+import 'package:anime_tv/core/platform/windows_lifecycle.dart';
 
 import 'package:anime_tv/features/downloads/data/adaptive_offline_download_transfer_client.dart';
 import 'package:anime_tv/features/downloads/data/dio_download_transfer_client.dart';
@@ -12,6 +15,7 @@ import 'package:anime_tv/features/downloads/data/offline_download_storage.dart';
 import 'package:anime_tv/features/downloads/application/offline_download_keep_alive.dart';
 import 'package:anime_tv/features/downloads/domain/download_job.dart';
 import 'package:anime_tv/features/downloads/domain/downloaded_episode_asset.dart';
+import 'package:anime_tv/features/streaming/domain/debrid_service.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 final downloadRepositoryProvider = Provider<DownloadRepository>(
@@ -40,6 +44,7 @@ final downloadManagerProvider =
         transferClient: ref.watch(downloadTransferClientProvider),
         directPeerWorker: ref.watch(directPeerDownloadWorkerProvider),
         keepAlive: ref.watch(offlineDownloadKeepAliveProvider),
+        pluginDownloadsAvailable: FeatureAvailability.extensionCatalogs,
       );
     });
 
@@ -104,6 +109,7 @@ class DownloadManagerController extends StateNotifier<DownloadManagerState> {
         const UnsupportedDirectPeerDownloadWorker(),
     OfflineDownloadKeepAlive keepAlive = const NoopOfflineDownloadKeepAlive(),
     bool autoInitialize = true,
+    this.pluginDownloadsAvailable = true,
     DateTime Function()? now,
     Random? random,
   }) : _repository = repository,
@@ -114,6 +120,15 @@ class DownloadManagerController extends StateNotifier<DownloadManagerState> {
        _now = now ?? (() => DateTime.now().toUtc()),
        _random = random ?? Random.secure(),
        super(DownloadManagerState()) {
+    if (PlatformCapabilities.windows) {
+      _removeWindowsLifecycle = WindowsLifecycle.instance.register(
+        onClose: () async {
+          await pauseForDesktopSuspend();
+          return true;
+        },
+        onSuspend: pauseForDesktopSuspend,
+      );
+    }
     if (autoInitialize) unawaited(initialize());
   }
 
@@ -133,6 +148,8 @@ class DownloadManagerController extends StateNotifier<DownloadManagerState> {
   Future<void>? _initializing;
   bool _pumping = false;
   bool _disposed = false;
+  bool _desktopPaused = false;
+  void Function()? _removeWindowsLifecycle;
 
   Future<void> initialize() {
     final current = _initializing;
@@ -188,8 +205,32 @@ class DownloadManagerController extends StateNotifier<DownloadManagerState> {
     }
   }
 
+  final bool pluginDownloadsAvailable;
+
+  bool canTransfer(DownloadJob job) =>
+      pluginDownloadsAvailable ||
+      job.transport != DownloadTransport.https ||
+      DebridService.fromSlug(job.providerId) != null ||
+      (job.providerId?.startsWith('http-addon:') ?? false);
+
+  DownloadJob _pauseUnavailableTransfer(DownloadJob job) => job.copyWith(
+    status: DownloadJobStatus.paused,
+    errorCode: 'plugin_downloads_paused',
+    errorMessage: 'This download is paused because its source plugin is unavailable.',
+    speedBytesPerSecond: 0,
+  );
+
   Future<DownloadJob> _recoverPersistedJob(DownloadJob persisted) async {
     var job = persisted;
+    if (!await _storage.locationAvailable(job.relativePath)) {
+      return job.copyWith(
+        status: job.status.isActive ? DownloadJobStatus.paused : job.status,
+        errorCode: 'download_location_unavailable',
+        errorMessage:
+            'Reconnect the original download drive or folder, then refresh. Your download has not been moved or deleted.',
+        speedBytesPerSecond: 0,
+      );
+    }
     final completedFile = await _storage.finalFile(job);
     final completedArtifactValid = await _storage.completedArtifactIsValid(job);
 
@@ -216,6 +257,10 @@ class DownloadManagerController extends StateNotifier<DownloadManagerState> {
             ? job.updatedAt
             : _now(),
       );
+    }
+
+    if (!job.status.isTerminal && !canTransfer(job)) {
+      return _pauseUnavailableTransfer(job);
     }
 
     if (job.remoteTransferId == _ephemeralAuthorizationMarker &&
@@ -285,6 +330,7 @@ class DownloadManagerController extends StateNotifier<DownloadManagerState> {
     }
     final values = requests.toList(growable: false);
     if (values.isEmpty) return const [];
+    await _storage.initializeLocation();
     var queuePosition = state.jobs.fold<int>(
       -1,
       (maximum, job) => max(maximum, job.queuePosition),
@@ -349,6 +395,7 @@ class DownloadManagerController extends StateNotifier<DownloadManagerState> {
     }
     await activeRun;
     final latest = state.job(id) ?? job;
+    if (latest.status.isTerminal) return;
     await _replaceAndPersist(
       latest.copyWith(
         status: DownloadJobStatus.paused,
@@ -361,6 +408,8 @@ class DownloadManagerController extends StateNotifier<DownloadManagerState> {
   Future<void> resume(String id) async {
     final job = state.job(id);
     if (job == null || job.status != DownloadJobStatus.paused) return;
+    if (!canTransfer(job)) return;
+    _desktopPaused = false;
     await _replaceAndPersist(
       job.copyWith(
         status: DownloadJobStatus.queued,
@@ -384,6 +433,7 @@ class DownloadManagerController extends StateNotifier<DownloadManagerState> {
             job.status != DownloadJobStatus.unsupported)) {
       return;
     }
+    if (!canTransfer(job)) return;
     if (refreshedSourceUri != null &&
         (refreshedSourceUri.scheme.toLowerCase() != 'https' ||
             refreshedSourceUri.host.isEmpty ||
@@ -469,6 +519,41 @@ class DownloadManagerController extends StateNotifier<DownloadManagerState> {
   }
 
   Future<void> refreshStorageUsage() async {
+    // Recheck detachable locations without reinitializing or restarting active
+    // transfers. A reconnect must make a completed episode usable immediately.
+    for (final original in [...state.jobs]) {
+      if (_disposed) return;
+      if (original.status.isActive ||
+          !original.relativePath.startsWith('locations/') ||
+          (original.status != DownloadJobStatus.completed &&
+              original.errorCode != 'download_location_unavailable')) {
+        continue;
+      }
+      try {
+        final DownloadJob recovered;
+        if (original.status == DownloadJobStatus.completed) {
+          recovered = await _recoverPersistedJob(original);
+        } else if (await _storage.locationAvailable(original.relativePath)) {
+          recovered = original.copyWith(
+            clearErrorCode: true,
+            clearErrorMessage: true,
+          );
+        } else {
+          continue;
+        }
+        if (_disposed) return;
+        if (identical(state.job(original.id), original)) {
+          await _repository.upsertJob(recovered);
+          if (!_disposed && identical(state.job(original.id), original)) {
+            _replaceInMemory(recovered);
+          }
+        }
+      } on FileSystemException {
+        // A drive changing during refresh is retried by the next refresh.
+      } on OfflineDownloadStorageException {
+        // Keep the prior unavailable state rather than dropping this job.
+      }
+    }
     final bytes = await _storage.usedBytes();
     if (!_disposed) state = state.copyWith(storageUsedBytes: bytes);
   }
@@ -497,10 +582,10 @@ class DownloadManagerController extends StateNotifier<DownloadManagerState> {
   }
 
   Future<void> _pump() async {
-    if (_pumping || _disposed || !state.initialized) return;
+    if (_pumping || _disposed || _desktopPaused || !state.initialized) return;
     _pumping = true;
     try {
-      while (!_disposed) {
+      while (!_disposed && !_desktopPaused) {
         DownloadJob? next;
         for (final job in state.jobs) {
           if (job.status == DownloadJobStatus.queued) {
@@ -514,6 +599,7 @@ class DownloadManagerController extends StateNotifier<DownloadManagerState> {
     } finally {
       _pumping = false;
       if (!_disposed &&
+          !_desktopPaused &&
           state.jobs.any((job) => job.status == DownloadJobStatus.queued)) {
         unawaited(_pump());
       }
@@ -523,6 +609,10 @@ class DownloadManagerController extends StateNotifier<DownloadManagerState> {
   Future<void> _run(DownloadJob original) async {
     final current = state.job(original.id);
     if (current == null || current.status != DownloadJobStatus.queued) return;
+    if (!canTransfer(current)) {
+      await _replaceAndPersist(_pauseUnavailableTransfer(current));
+      return;
+    }
     if (current.transport == DownloadTransport.https &&
         current.sourceUri == null) {
       await _fail(
@@ -536,7 +626,9 @@ class DownloadManagerController extends StateNotifier<DownloadManagerState> {
     final keepAliveLease = await acquireOfflineDownloadKeepAliveSafely(
       _keepAlive,
     );
-    if (_disposed) {
+    if (_disposed ||
+        _desktopPaused ||
+        state.job(current.id)?.status != DownloadJobStatus.queued) {
       await releaseOfflineDownloadKeepAliveSafely(keepAliveLease);
       return;
     }
@@ -774,6 +866,7 @@ class DownloadManagerController extends StateNotifier<DownloadManagerState> {
 
   @override
   void dispose() {
+    _removeWindowsLifecycle?.call();
     _disposed = true;
     for (final timer in _progressPersistence.values) {
       timer.cancel();
@@ -789,6 +882,31 @@ class DownloadManagerController extends StateNotifier<DownloadManagerState> {
     _activeRuns.clear();
     _directPeerCapabilities.clear();
     super.dispose();
+  }
+
+  /// Stop network/file writes before Windows sleeps or closes the process.
+  /// Preserve partial files and pause queued jobs; resuming remains explicit.
+  Future<void> pauseForDesktopSuspend() async {
+    _desktopPaused = true;
+    await _initializing;
+    if (_disposed) return;
+    final jobs = state.jobs
+        .where((job) => job.status.canPause)
+        .map((job) => job.id)
+        .toList();
+    try {
+      for (final id in jobs) {
+        await pause(id);
+      }
+      // A job may have published Completed while its final storage scan is
+      // still releasing directory handles. Drain those runs before closing or
+      // allowing a removable drive to be safely disconnected.
+      await Future.wait(_activeRuns.values.map((run) => run.future).toList());
+    } finally {
+      // All existing jobs now carry a durable paused state. Do not prevent a
+      // later explicit new download when the user returns to the app.
+      _desktopPaused = false;
+    }
   }
 }
 

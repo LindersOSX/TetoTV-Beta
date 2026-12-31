@@ -5,14 +5,23 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 class ReleaseHighlightsList extends StatelessWidget {
-  const ReleaseHighlightsList({required this.notes, this.style, super.key});
+  const ReleaseHighlightsList({
+    required this.notes,
+    this.style,
+    this.completeItems = false,
+    super.key,
+  });
 
   final String notes;
   final TextStyle? style;
+  final bool completeItems;
 
   @override
   Widget build(BuildContext context) {
-    final items = customerReleaseHighlights(notes);
+    final items = customerReleaseHighlights(
+      notes,
+      truncateItems: !completeItems,
+    );
     final textStyle =
         style ?? TextStyle(color: context.appPalette.primaryText, height: 1.4);
     if (items.isEmpty) {

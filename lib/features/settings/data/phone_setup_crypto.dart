@@ -1,9 +1,9 @@
 import 'dart:convert';
 
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
+import 'package:anime_tv/core/platform/platform_capabilities.dart';
 import 'package:anime_tv/features/settings/domain/phone_setup_pairing.dart';
 import 'package:cryptography/cryptography.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 abstract interface class PhoneSetupCryptography {
@@ -80,7 +80,7 @@ class AndroidPhoneSetupP256Ecdh extends Ecdh {
 }
 
 Ecdh _defaultPhoneSetupEcdh() {
-  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+  if (PlatformCapabilities.android || PlatformCapabilities.windows) {
     return AndroidPhoneSetupP256Ecdh();
   }
   return Ecdh.p256(length: 32);
@@ -124,6 +124,19 @@ class SecurePhoneSetupCryptography implements PhoneSetupCryptography {
     required String pairingId,
     required PhoneSetupKeyMaterial deviceKey,
     required PhoneSetupEncryptedSubmission envelope,
+  }) async => PhoneSetupBundle.parse(
+    await decryptPayloadBytes(
+      pairingId: pairingId,
+      deviceKey: deviceKey,
+      envelope: envelope,
+    ),
+  );
+
+  Future<List<int>> decryptPayloadBytes({
+    required String pairingId,
+    required PhoneSetupKeyMaterial deviceKey,
+    required PhoneSetupEncryptedSubmission envelope,
+    String protocolInfo = _protocolInfo,
   }) async {
     if (!RegExp(r'^[A-Za-z0-9_-]{16,80}$').hasMatch(pairingId) ||
         envelope.browserPublicKey.length != _publicKeyLengthBytes ||
@@ -159,7 +172,7 @@ class SecurePhoneSetupCryptography implements PhoneSetupCryptography {
       encryptionKey = await _hkdf.deriveKey(
         secretKey: shared,
         nonce: context,
-        info: utf8.encode(_protocolInfo),
+        info: utf8.encode(protocolInfo),
       );
       final cleartext = await _cipher.decrypt(
         SecretBox(
@@ -170,7 +183,7 @@ class SecurePhoneSetupCryptography implements PhoneSetupCryptography {
         secretKey: encryptionKey,
         aad: context,
       );
-      return PhoneSetupBundle.parse(cleartext);
+      return cleartext;
     } on SecretBoxAuthenticationError {
       throw const FormatException(
         'The phone setup failed its encryption check. Create a new code.',

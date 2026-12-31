@@ -7,6 +7,50 @@ import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'poll retries transient DNS without replacing the pairing session',
+    () async {
+      var calls = 0;
+      final delays = <Duration>[];
+      final dio = _dio((request, handler) {
+        calls++;
+        expect(request.headers['Authorization'], 'Pairing device-secret');
+        if (calls < 3) {
+          _rejectDns(request, handler);
+          return;
+        }
+        handler.resolve(
+          Response<Object?>(
+            requestOptions: request,
+            statusCode: 200,
+            data: {'status': 'pending'},
+          ),
+        );
+      });
+      addTearDown(() => dio.close(force: true));
+      final client = TrackingPairingClient(
+        TrackingProvider.anilist,
+        baseUrl: 'https://auth.example.test',
+        dio: dio,
+        delay: (duration) async => delays.add(duration),
+      );
+      final session = PairingSession(
+        pairingId: 'pair-id',
+        deviceCode: 'device-secret',
+        userCode: 'CODE',
+        verificationUri: 'https://auth.example.test/pair',
+        verificationUriComplete: 'https://auth.example.test/pair?code=CODE',
+        expiresAt: DateTime.now().add(const Duration(minutes: 5)),
+        pollInterval: const Duration(seconds: 5),
+      );
+      expect((await client.poll(session)).status, PairingStatus.pending);
+      expect(calls, 3);
+      expect(delays, const [
+        Duration(milliseconds: 400),
+        Duration(milliseconds: 1200),
+      ]);
+    },
+  );
   test('health retries bounded Android DNS lookup failures', () async {
     var calls = 0;
     final delays = <Duration>[];

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:anime_tv/core/preferences/source_audio_support.dart';
 
 import 'package:anime_tv/features/aniyomi/domain/aniyomi_repository_models.dart';
 import 'package:anime_tv/features/marketplace/domain/addon_models.dart'
@@ -21,7 +22,8 @@ abstract final class AniyomiRepositoryLimits {
 ///
 /// Supported: legacy anime/manga indexes and metadata; canonical inline JSON
 /// stores for both media kinds.
-/// Protobuf, gzip and delegated stores are explicitly unsupported here.
+/// Byte catalogs (including gzip/protobuf) use parseAniyomiRepositoryBytes first.
+/// Delegated stores remain unsupported; parsing never follows remote links.
 /// Schema snapshot: aniyomiorg/aniyomi commit
 /// 4b5b90a3749b2c0504d4ffdd9416051d4730226c, MangaExtensionApi.kt and
 /// data/.../extension/anime/model/NetworkAnimeExtensionStore.kt.
@@ -29,27 +31,45 @@ AniyomiRepositoryDocument parseAniyomiRepository(
   String payload, {
   required Uri repositoryUri,
   required AniyomiMediaKind kind,
-}) => _Parser(kind, _publicUrl(repositoryUri.toString())).parse(payload);
+  bool detectMediaKind = false,
+}) => _Parser(
+  kind,
+  _publicUrl(repositoryUri.toString()),
+  detectMediaKind,
+).parse(payload);
 
 final class _Parser {
-  _Parser(this.kind, this.repositoryUri);
+  _Parser(this.kind, this.repositoryUri, this.detectMediaKind);
 
-  final AniyomiMediaKind kind;
+  AniyomiMediaKind kind;
   final Uri repositoryUri;
+  final bool detectMediaKind;
   final _packages = <String>{};
   final _sourceIds = <String>{};
   var _sourceCount = 0;
 
   AniyomiRepositoryDocument parse(String payload) {
-    final path = repositoryUri.path.toLowerCase();
-    if (path.endsWith('.pb') || path.endsWith('.gz')) {
-      _fail(
-        AniyomiRepositoryParseError.unsupportedFormat,
-        'Protobuf and compressed Aniyomi indexes are not supported.',
-      );
-    }
     final decoded = _decodeBounded(payload);
     if (decoded is List) {
+      // Some stores replaced their legacy index with migration placeholders.
+      // These share sentinel source IDs and are not real installable sources.
+      if (decoded.isNotEmpty &&
+          decoded.every(
+            (entry) =>
+                entry is Map &&
+                ((entry['pkg'] ==
+                            'eu.kanade.tachiyomi.extension.all.keiyoushi' &&
+                        entry['name'] == 'Outdated App') ||
+                    (entry['pkg'] ==
+                            'eu.kanade.tachiyomi.extension.all.mihon' &&
+                        entry['name'] == 'Update to Mihon 0.20.1+')),
+          )) {
+        _fail(
+          AniyomiRepositoryParseError.obsoleteCatalog,
+          'This legacy catalog has moved to the current Protobuf index.',
+        );
+      }
+      _detectKind(decoded, legacy: true);
       return AniyomiRepositoryDocument(
         kind: kind,
         repositoryUri: repositoryUri,
@@ -98,16 +118,40 @@ final class _Parser {
       );
     }
     final list = _object(object['extensionList'], 'extensionList');
+    final entries = _list(list['extensions'], 'extensions');
+    _detectKind(entries, legacy: false);
     return AniyomiRepositoryDocument(
       kind: kind,
       repositoryUri: repositoryUri,
       format: AniyomiRepositoryFormat.animeStore,
       metadata: metadata,
-      extensions: _entries(
-        _list(list['extensions'], 'extensions'),
-        legacy: false,
-      ),
+      extensions: _entries(entries, legacy: false),
     );
+  }
+
+  // A menu choice cannot turn an anime APK into a manga APK. Correct a
+  // homogeneous catalog only when both its package namespace and API agree.
+  // Native inspection still verifies the actual APK kind before approval.
+  void _detectKind(List<dynamic> entries, {required bool legacy}) {
+    if (!detectMediaKind || entries.isEmpty) return;
+    final detected = <AniyomiMediaKind>{};
+    for (final raw in entries) {
+      if (raw is! Map) return;
+      final package = raw[legacy ? 'pkg' : 'packageName'];
+      final version = raw[legacy ? 'version' : 'extensionLib'];
+      if (package is! String || version is! String) return;
+      final api = legacy ? _legacyLibrary(version) : _library(version);
+      if (package.startsWith('eu.kanade.tachiyomi.animeextension.') &&
+          RegExp(r'^[0-9]+$').hasMatch(api)) {
+        detected.add(AniyomiMediaKind.anime);
+      } else if (package.startsWith('eu.kanade.tachiyomi.extension.') &&
+          RegExp(r'^1\.[0-9]+$').hasMatch(api)) {
+        detected.add(AniyomiMediaKind.manga);
+      } else {
+        return;
+      }
+    }
+    if (detected.length == 1) kind = detected.single;
   }
 
   List<AniyomiRepositoryExtension> _entries(
@@ -133,6 +177,28 @@ final class _Parser {
             kind != AniyomiMediaKind.manga ||
             error.code != AniyomiRepositoryParseError.unsafeResource) {
           rethrow;
+        }
+      }
+    }
+    if (legacy && kind == AniyomiMediaKind.anime) {
+      // Old indexes sometimes assign the same source ID to different APKs.
+      // Do not prefer whichever package appeared first, or expose either
+      // package for approval. This is only catalog filtering; malformed
+      // entries and duplicates within one APK still fail validation.
+      final seen = <String>{};
+      final conflicts = <String>{};
+      for (final extension in extensions) {
+        for (final source in extension.sources) {
+          if (!seen.add(source.id)) conflicts.add(source.id);
+        }
+      }
+      if (conflicts.isNotEmpty) {
+        extensions.removeWhere(
+          (extension) =>
+              extension.sources.any((source) => conflicts.contains(source.id)),
+        );
+        if (extensions.isEmpty) {
+          _invalid('No unambiguous Aniyomi extensions remain in this catalog.');
         }
       }
     }
@@ -236,6 +302,7 @@ final class _Parser {
       isNsfw: warning,
       isTorrent: isTorrent,
       sources: sources,
+      reportedAudioSupport: sourceAudioSupportFromMetadata(item),
     );
     // Only publish identities after required APK/icon URLs have passed the
     // public-HTTPS policy. A skipped unsafe entry must not reserve identities
@@ -260,7 +327,11 @@ final class _Parser {
       }
       final source = _object(raw, 'source');
       final id = _exactLong(source['id'], 'source id');
-      if (_sourceIds.contains(id) || !localSourceIds.add(id)) {
+      // Cross-APK conflicts in legacy anime catalogs are isolated after all
+      // entries have passed validation. Modern stores still fail closed.
+      final isolateCrossApkConflicts = legacy && kind == AniyomiMediaKind.anime;
+      if (!localSourceIds.add(id) ||
+          (!isolateCrossApkConflicts && _sourceIds.contains(id))) {
         _invalid('Duplicate Aniyomi source identity.');
       }
       final home = source[legacy ? 'baseUrl' : 'homeUrl'];
@@ -270,9 +341,10 @@ final class _Parser {
         try {
           homeUri = _publicUrl(value);
         } on AniyomiRepositoryParseException catch (error) {
-          if (legacy ||
-              kind != AniyomiMediaKind.manga ||
-              error.code != AniyomiRepositoryParseError.unsafeResource) {
+          // The homepage is optional metadata, not a fetch target. Discard an
+          // unsafe homepage without hiding an otherwise valid source. APK,
+          // icon, redirect and runtime network checks are independent.
+          if (error.code != AniyomiRepositoryParseError.unsafeResource) {
             rethrow;
           }
         }
@@ -293,6 +365,7 @@ final class _Parser {
         }
       }
       return AniyomiRepositorySource(
+        reportedAudioSupport: sourceAudioSupportFromMetadata(source),
         kind: kind,
         id: id,
         name: !legacy && kind == AniyomiMediaKind.manga
@@ -328,7 +401,7 @@ Object? _decodeBounded(String payload) {
       !(trimmed.startsWith('[') || trimmed.startsWith('{'))) {
     _fail(
       AniyomiRepositoryParseError.unsupportedFormat,
-      'Only uncompressed JSON Aniyomi repositories are supported.',
+      'This catalog is not valid JSON. Binary catalogs require byte decoding.',
     );
   }
   var depth = 0;

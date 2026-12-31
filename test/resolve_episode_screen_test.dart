@@ -1,12 +1,20 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:ui' as ui;
+import 'package:flutter/rendering.dart';
 
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
 import 'package:anime_tv/core/preferences/title_language_preference.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:anime_tv/core/preferences/playback_audio_preference.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
+import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
 import 'package:anime_tv/core/widgets/tv_text_input.dart';
 import 'package:anime_tv/features/downloads/application/download_manager_controller.dart';
+import 'package:anime_tv/features/downloads/application/download_library_service.dart';
+import 'package:anime_tv/features/downloads/domain/download_episode_match.dart';
+import 'package:anime_tv/features/downloads/presentation/download_match_dialog.dart';
 import 'package:anime_tv/features/downloads/domain/download_job.dart';
 import 'package:anime_tv/features/local_media/application/library_episode_source_service.dart';
 import 'package:anime_tv/features/local_media/domain/jellyfin_models.dart';
@@ -20,24 +28,537 @@ import 'package:anime_tv/features/player/domain/library_playback_request.dart';
 import 'package:anime_tv/features/settings/application/display_preferences_controller.dart';
 import 'package:anime_tv/features/settings/application/settings_preferences_controller.dart';
 import 'package:anime_tv/features/streaming/data/composite_release_source.dart';
+import 'package:anime_tv/features/streaming/data/direct_torrent_stream_resolver.dart';
+import 'package:anime_tv/features/streaming/data/debrid_account_history.dart';
 import 'package:anime_tv/features/streaming/data/all_debrid_client.dart';
 import 'package:anime_tv/features/streaming/data/premiumize_client.dart';
 import 'package:anime_tv/features/streaming/data/real_debrid_client.dart';
 import 'package:anime_tv/features/streaming/data/torbox_client.dart';
 import 'package:anime_tv/features/streaming/domain/debrid_service.dart';
+import 'package:anime_tv/features/streaming/domain/episode_identity_guard.dart';
 import 'package:anime_tv/features/streaming/domain/stream_resolver.dart';
 import 'package:anime_tv/features/streaming/domain/stream_ranking_preferences.dart';
 import 'package:anime_tv/features/streaming/presentation/resolve_episode_screen.dart';
+import 'package:anime_tv/features/streaming/presentation/stream_source_setup_notice.dart';
+import 'package:anime_tv/features/streaming/presentation/stream_source_setup_options.dart';
 import 'package:anime_tv/features/watch_together/domain/watch_party_source_descriptor.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart' hide ProviderScope;
+import 'package:flutter_riverpod/flutter_riverpod.dart'
+    as riverpod
+    show ProviderScope;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
+import 'package:dio/dio.dart';
+
+/// Existing picker tests provide fake linked accounts. Keep the new account
+/// history lookup local to those tests instead of contacting a real service.
+// ignore: non_constant_identifier_names
+Widget ProviderScope({
+  Key? key,
+  required Widget child,
+  List<Override> overrides = const [],
+}) => riverpod.ProviderScope(
+  key: key,
+  overrides: [
+    debridAccountHistoryProvider.overrideWithValue(
+      const _EmptyDebridAccountHistory(),
+    ),
+    ...overrides,
+  ],
+  child: child,
+);
+
+class _EmptyDebridAccountHistory extends DebridAccountHistory {
+  const _EmptyDebridAccountHistory();
+
+  @override
+  Future<List<DebridAccountHistoryItem>> list(
+    DebridService service,
+    String token, {
+    CancelToken? cancelToken,
+  }) async => const [];
+
+  @override
+  Future<List<DebridAccountHistoryItem>> listAll(
+    DebridService service,
+    String token, {
+    CancelToken? cancelToken,
+  }) async => const [];
+}
+
+class _FixedDebridAccountHistory extends DebridAccountHistory {
+  const _FixedDebridAccountHistory(this.items);
+
+  final List<DebridAccountHistoryItem> items;
+
+  @override
+  Future<List<DebridAccountHistoryItem>> list(
+    DebridService service,
+    String token, {
+    CancelToken? cancelToken,
+  }) async => items;
+
+  @override
+  Future<List<DebridAccountHistoryItem>> listAll(
+    DebridService service,
+    String token, {
+    CancelToken? cancelToken,
+  }) async => items;
+}
+
+class _ManualDebridAccountHistory extends _FixedDebridAccountHistory {
+  _ManualDebridAccountHistory(super.items, this.files);
+
+  final List<DebridAccountVideoFile> files;
+  int fileQueries = 0;
+  int episodeResolutions = 0;
+
+  @override
+  Future<List<DebridAccountVideoFile>> videoFiles(
+    DebridAccountHistoryItem item,
+    String token,
+  ) async {
+    fileQueries++;
+    return files;
+  }
+
+  @override
+  Future<StreamReady> resolve(
+    DebridAccountHistoryItem item,
+    String token,
+    EpisodeReference episode,
+  ) async {
+    episodeResolutions++;
+    throw const EpisodeIdentityAmbiguousException(
+      reasonCode: 'episode_file_identity_ambiguous',
+    );
+  }
+}
+
+Future<void> _mountManualCachedTest(
+  WidgetTester tester,
+  _ManualDebridAccountHistory history,
+  LibraryPlaybackRouteOpener opener, {
+  bool openItem = true,
+  List<Override> overrides = const [],
+}) async {
+  FlutterSecureStorage.setMockInitialValues({
+    DebridService.realDebrid.tokenStorageKey: 'valid-manual-token',
+  });
+  await tester.binding.setSurfaceSize(const Size(1920, 1080));
+  addTearDown(() => tester.binding.setSurfaceSize(null));
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [
+        debridAccountHistoryProvider.overrideWithValue(history),
+        libraryPlaybackRouteOpenerProvider.overrideWithValue(opener),
+        configuredReleaseSourceProvider.overrideWithValue(
+          const _FakeReleaseSource(),
+        ),
+        webStreamAggregatorProvider.overrideWithValue(
+          _FixedWebAggregator(const []),
+        ),
+        ...overrides,
+      ],
+      child: const MaterialApp(
+        home: ResolveEpisodeScreen(
+          episode: EpisodeReference(
+            anilistMediaId: 88001,
+            title: 'Current Show',
+            episode: 1,
+          ),
+        ),
+      ),
+    ),
+  );
+  await _pumpUntilFound(
+    tester,
+    find.byKey(const ValueKey('stream-picker-cached')),
+  );
+  await tester.tap(find.byKey(const ValueKey('stream-picker-cached')));
+  await _pumpUntilFound(
+    tester,
+    find.byKey(ValueKey('account:realdebrid:${history.items.first.id}')),
+  );
+  if (openItem) {
+    await tester.tap(
+      find.byKey(ValueKey('account:realdebrid:${history.items.first.id}')),
+    );
+  }
+  await tester.pump();
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  testWidgets(
+    'holding a Cached item opens shared matching once and short presses honor saved unmatch',
+    (tester) async {
+      var opens = 0;
+      final history = _ManualDebridAccountHistory(
+        const [
+          DebridAccountHistoryItem(
+            id: 'hold-match',
+            name: 'Current Show complete',
+            service: DebridService.realDebrid,
+            ready: true,
+          ),
+        ],
+        [
+          DebridAccountVideoFile(
+            id: 'a',
+            name: 'Current Show - 01.mkv',
+            size: 1000,
+            open: () async {
+              opens++;
+              throw StateError('Holding must not start a stream');
+            },
+          ),
+        ],
+      );
+      await _mountManualCachedTest(
+        tester,
+        history,
+        (_, _, {required automatic}) async => null,
+        openItem: false,
+        overrides: [
+          downloadLibraryEnabledProvider.overrideWithValue(false),
+          automaticCachedDownloadMatchProvider.overrideWith(
+            (ref, file) async => const DownloadEpisodeMatch(
+              EpisodeReference(
+                anilistMediaId: 88001,
+                title: 'Current Show',
+                episode: 1,
+              ),
+            ),
+          ),
+        ],
+      );
+      final card = find.byKey(const ValueKey('account:realdebrid:hold-match'));
+      final focus = tester
+          .widget<FocusableActionDetector>(
+            find
+                .descendant(
+                  of: card,
+                  matching: find.byType(FocusableActionDetector),
+                )
+                .first,
+          )
+          .focusNode!;
+      focus.requestFocus();
+      await tester.pump();
+      // TV firmware may send repeated Down/Up packets during a physical hold.
+      for (var i = 0; i < 10; i++) {
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.select);
+        await tester.pump(const Duration(milliseconds: 80));
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.select);
+        await tester.pump(const Duration(milliseconds: 80));
+      }
+      expect(history.fileQueries, 0);
+      await tester.pump(const Duration(milliseconds: 200));
+      await _pumpUntilFound(
+        tester,
+        find.byKey(const ValueKey('cached-file:a')),
+      );
+      expect(history.fileQueries, 1);
+      expect(history.episodeResolutions, 0);
+      expect(opens, 0);
+      await tester.tap(find.byKey(const ValueKey('cached-file:a')));
+      await _pumpUntilFound(tester, find.byType(DownloadMatchDialog));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'download-match.play-matched',
+      );
+      await tester.tap(find.byKey(const ValueKey('download-unmatch')));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('No episode match'), findsOneWidget);
+      final scope = riverpod.ProviderScope.containerOf(
+        tester.element(find.byType(DownloadMatchDialog)),
+      );
+      final matchDialog = tester.widget<DownloadMatchDialog>(
+        find.byType(DownloadMatchDialog),
+      );
+      expect(
+        (await scope
+                .read(downloadMatchStoreProvider)
+                .read(matchDialog.profile, matchDialog.fileKey))
+            ?.episode,
+        isNull,
+      );
+      expect(
+        await scope
+            .read(downloadMatchStoreProvider)
+            .hasItemChoices(matchDialog.profile, matchDialog.itemKey!),
+        isTrue,
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(card);
+      await _pumpUntilFound(
+        tester,
+        find.byKey(const ValueKey('cached-file:a')),
+      );
+      await tester.tap(find.byKey(const ValueKey('cached-file:a')));
+      await _pumpUntilFound(tester, find.byType(DownloadMatchDialog));
+      await _pumpUntilFound(tester, find.text('No episode match'));
+      expect(find.text('No episode match'), findsOneWidget);
+      expect(history.episodeResolutions, 0);
+      expect(opens, 0);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'manual Cached player failure stays actionable without catalog failover',
+    (tester) async {
+      final history = _ManualDebridAccountHistory(
+        const [
+          DebridAccountHistoryItem(
+            id: 'failed',
+            name: 'Unrecognized show',
+            service: DebridService.realDebrid,
+            ready: true,
+          ),
+        ],
+        [
+          DebridAccountVideoFile(
+            id: '1',
+            name: 'Unrecognized show.mkv',
+            size: 1000,
+            open: () async => StreamReady(
+              uri: Uri.parse('https://cdn.test/a.mkv'),
+              displayName: 'Unrecognized show.mkv',
+            ),
+          ),
+        ],
+      );
+      var opens = 0;
+      await _mountManualCachedTest(tester, history, (
+        _,
+        _, {
+        required automatic,
+      }) async {
+        opens++;
+        return const LibraryPlaybackResult(
+          position: Duration.zero,
+          duration: Duration.zero,
+          reason: LibraryPlaybackEndReason.failed,
+          started: false,
+          error: 'private provider URL must not appear',
+        );
+      });
+      await _pumpUntilFound(
+        tester,
+        find.byKey(const ValueKey('cached-file:1')),
+      );
+      await tester.tap(find.byKey(const ValueKey('cached-file:1')));
+      await _pumpUntilFound(
+        tester,
+        find.textContaining(
+          'This file could not play with your selected player',
+        ),
+      );
+      expect(opens, 1);
+      expect(history.episodeResolutions, 0);
+      expect(find.textContaining('private provider URL'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'unmatched Cached item opens the chosen file without catalog tracking',
+    (tester) async {
+      var opened = 0;
+      LibraryPlaybackRequest? request;
+      final history = _ManualDebridAccountHistory(
+        const [
+          DebridAccountHistoryItem(
+            id: 'other',
+            name: 'Unrecognized season pack',
+            service: DebridService.realDebrid,
+            ready: true,
+          ),
+        ],
+        [
+          DebridAccountVideoFile(
+            id: '6',
+            name: 'Other Show - 01.mkv',
+            size: 1000,
+            open: () async {
+              opened++;
+              return StreamReady(
+                uri: Uri.parse('https://cdn.test/01.mkv'),
+                displayName: 'Other Show - 01.mkv',
+                debridService: DebridService.realDebrid,
+              );
+            },
+          ),
+          DebridAccountVideoFile(
+            id: '1',
+            name: 'Other Show - 06.mkv',
+            size: 2000,
+            open: () async {
+              opened++;
+              return StreamReady(
+                uri: Uri.parse('https://cdn.test/06.mkv'),
+                displayName: 'Other Show - 06.mkv',
+                debridService: DebridService.realDebrid,
+              );
+            },
+          ),
+        ],
+      );
+      await _mountManualCachedTest(tester, history, (
+        _,
+        value, {
+        required automatic,
+      }) async {
+        request = value;
+        expect(automatic, isFalse);
+        return null;
+      });
+      await _pumpUntilFound(
+        tester,
+        find.byKey(const ValueKey('cached-file:1')),
+      );
+      expect(opened, 0);
+      expect(request, isNull);
+      expect(history.episodeResolutions, 0);
+      expect(find.textContaining('does not update progress'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('cached-file:1')));
+      for (var i = 0; i < 10 && request == null; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(opened, 1);
+      expect(request!.source.path, '/06.mkv');
+      expect(request!.title, 'Other Show - 06.mkv');
+      expect(request!.sourceProviderId, 'account-realdebrid');
+      expect(request!.watchPartyIdentity, isNull);
+      expect(request!.isolation.animeTrackingEnabled, isFalse);
+      expect(request!.isolation.animeCheckpointEnabled, isFalse);
+      expect(request!.isolation.nextEpisodeEnabled, isFalse);
+      expect(request!.isolation.aniSkipEnabled, isFalse);
+      expect(request!.onProgress, isNull);
+      expect(request!.onFinished, isNull);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('canceling Cached file selection does not open a stream', (
+    tester,
+  ) async {
+    var opened = 0;
+    var routed = 0;
+    final history = _ManualDebridAccountHistory(
+      const [
+        DebridAccountHistoryItem(
+          id: 'cancel',
+          name: 'Other Show',
+          service: DebridService.realDebrid,
+          ready: true,
+        ),
+      ],
+      [
+        DebridAccountVideoFile(
+          id: '1',
+          name: 'Other Show.mkv',
+          size: 1000,
+          open: () async {
+            opened++;
+            throw StateError('Must not open');
+          },
+        ),
+      ],
+    );
+    await _mountManualCachedTest(tester, history, (
+      _,
+      _, {
+      required automatic,
+    }) async {
+      routed++;
+      return null;
+    });
+    await _pumpUntilFound(tester, find.byKey(const ValueKey('cached-file:1')));
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byKey(const ValueKey('cached-file:1')), findsNothing);
+    expect(opened, 0);
+    expect(routed, 0);
+    expect(find.text('Choose your stream'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'matching Cached pack with ambiguous episode files offers manual selection',
+    (tester) async {
+      final history = _ManualDebridAccountHistory(
+        const [
+          DebridAccountHistoryItem(
+            id: 'ambiguous',
+            name: 'Current Show complete',
+            service: DebridService.realDebrid,
+            ready: true,
+          ),
+        ],
+        [
+          DebridAccountVideoFile(
+            id: 'a',
+            name: 'Unnumbered file.mkv',
+            size: 1000,
+            open: () async => StreamReady(
+              uri: Uri.parse('https://cdn.test/a.mkv'),
+              displayName: 'Unnumbered file.mkv',
+            ),
+          ),
+        ],
+      );
+      await _mountManualCachedTest(
+        tester,
+        history,
+        (_, _, {required automatic}) async => null,
+      );
+      await _pumpUntilFound(
+        tester,
+        find.byKey(const ValueKey('cached-file:a')),
+      );
+      expect(history.episodeResolutions, 1);
+      expect(history.fileQueries, 1);
+      expect(find.textContaining('could not prove'), findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'pending Cached download stays unavailable instead of guessing a file',
+    (tester) async {
+      final history = _ManualDebridAccountHistory(const [
+        DebridAccountHistoryItem(
+          id: 'pending',
+          name: 'Pending Show',
+          service: DebridService.realDebrid,
+          ready: false,
+        ),
+      ], []);
+      await _mountManualCachedTest(
+        tester,
+        history,
+        (_, _, {required automatic}) async => null,
+      );
+      await _pumpUntilFound(
+        tester,
+        find.textContaining('This download is not ready'),
+      );
+      expect(history.fileQueries, 0);
+      expect(history.episodeResolutions, 0);
+      expect(find.text('Choose a video file'), findsNothing);
+    },
+  );
 
   test('download preparation keeps actionable provider failures', () {
     final rateLimited = RealDebridException.rateLimited(
@@ -80,6 +601,16 @@ void main() {
     expect(
       shouldRecordResolveCrashReport(
         const WebStreamPreflightFailure('validation_failed'),
+      ),
+      isFalse,
+    );
+    expect(
+      shouldRecordResolveCrashReport(const DirectTorrentBusyException()),
+      isFalse,
+    );
+    expect(
+      shouldRecordResolveCrashReport(
+        const DirectTorrentMetadataTimeoutException(),
       ),
       isFalse,
     );
@@ -139,6 +670,150 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('Cached lists unrelated and pending account downloads', (
+    tester,
+  ) async {
+    FlutterSecureStorage.setMockInitialValues({
+      DebridService.realDebrid.tokenStorageKey: 'valid-manual-token',
+    });
+    await tester.binding.setSurfaceSize(const Size(1920, 1080));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          debridAccountHistoryProvider.overrideWithValue(
+            const _FixedDebridAccountHistory([
+              DebridAccountHistoryItem(
+                id: 'other-show',
+                name: 'Completely Different Show S01E01',
+                service: DebridService.realDebrid,
+                ready: true,
+              ),
+              DebridAccountHistoryItem(
+                id: 'pending',
+                name: 'Another Movie Download',
+                service: DebridService.realDebrid,
+                ready: false,
+              ),
+            ]),
+          ),
+          configuredReleaseSourceProvider.overrideWithValue(
+            const _FakeReleaseSource(),
+          ),
+          webStreamAggregatorProvider.overrideWithValue(
+            _FixedWebAggregator(const []),
+          ),
+        ],
+        child: const MaterialApp(
+          home: ResolveEpisodeScreen(
+            episode: EpisodeReference(
+              anilistMediaId: 88001,
+              title: 'Current Show',
+              episode: 1,
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await _pumpUntilFound(
+      tester,
+      find.byKey(const ValueKey('stream-picker-cached')),
+    );
+    await tester.tap(find.byKey(const ValueKey('stream-picker-cached')));
+    await _pumpUntilFound(
+      tester,
+      find.text('Completely Different Show S01E01'),
+    );
+    expect(find.text('Another Movie Download'), findsOneWidget);
+    expect(find.text('NOT READY'), findsOneWidget);
+  });
+
+  testWidgets('matching account downloads join the correct audio tabs', (
+    tester,
+  ) async {
+    FlutterSecureStorage.setMockInitialValues({
+      DebridService.realDebrid.tokenStorageKey: 'valid-manual-token',
+    });
+    await tester.binding.setSurfaceSize(const Size(1920, 1080));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          debridAccountHistoryProvider.overrideWithValue(
+            const _FixedDebridAccountHistory([
+              DebridAccountHistoryItem(
+                id: 'dub',
+                name: 'Current Show S01E01 [DUB]',
+                service: DebridService.realDebrid,
+                ready: true,
+              ),
+              DebridAccountHistoryItem(
+                id: 'sub',
+                name: 'Current Show S01E01 [SUB]',
+                service: DebridService.realDebrid,
+                ready: true,
+              ),
+              DebridAccountHistoryItem(
+                id: 'unknown',
+                name: 'Current Show S01E01',
+                service: DebridService.realDebrid,
+                ready: true,
+              ),
+              DebridAccountHistoryItem(
+                id: 'unrelated',
+                name: 'Different Show S01E01 [DUB]',
+                service: DebridService.realDebrid,
+                ready: true,
+              ),
+            ]),
+          ),
+          configuredReleaseSourceProvider.overrideWithValue(
+            const _FakeReleaseSource(),
+          ),
+          webStreamAggregatorProvider.overrideWithValue(
+            _FixedWebAggregator(const []),
+          ),
+        ],
+        child: const MaterialApp(
+          home: ResolveEpisodeScreen(
+            episode: EpisodeReference(
+              anilistMediaId: 88002,
+              title: 'Current Show',
+              episode: 1,
+            ),
+          ),
+        ),
+      ),
+    );
+
+    const dub = ValueKey('matched-account:realdebrid:dub');
+    const sub = ValueKey('matched-account:realdebrid:sub');
+    const unknown = ValueKey('matched-account:realdebrid:unknown');
+    await _pumpUntilFound(
+      tester,
+      find.byKey(const ValueKey('stream-picker-dub')),
+    );
+    await tester.tap(find.byKey(const ValueKey('stream-picker-dub')));
+    await _pumpUntilFound(tester, find.byKey(dub));
+    expect(find.byKey(sub), findsNothing);
+    expect(find.byKey(unknown), findsNothing);
+    expect(find.text('CACHED'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('stream-picker-sub')));
+    await _pumpUntilFound(tester, find.byKey(sub));
+    expect(find.byKey(dub), findsNothing);
+    expect(find.byKey(unknown), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('stream-picker-all')));
+    await _pumpUntilFound(tester, find.byKey(unknown));
+    expect(find.byKey(dub), findsOneWidget);
+    expect(find.byKey(sub), findsOneWidget);
+    expect(find.text('Different Show S01E01 [DUB]'), findsNothing);
+  });
 
   test('download source revision reacts only to matching completions', () {
     final now = DateTime.utc(2026, 8, 24);
@@ -617,6 +1292,197 @@ void main() {
           null,
         );
   });
+
+  for (final autoPlay in [false, true]) {
+    for (final linkedAccount in [false, true]) {
+      testWidgets(
+        'missing stream setup is actionable with autoplay=$autoPlay linked=$linkedAccount',
+        (tester) async {
+          FlutterSecureStorage.setMockInitialValues({
+            if (linkedAccount)
+              DebridService.realDebrid.tokenStorageKey: 'fixture-token',
+          });
+          final aggregator = _SourceSetupWebAggregator();
+          await _pumpSourceSetupScenario(
+            tester,
+            aggregator,
+            autoPlay: autoPlay,
+          );
+          await _pumpUntilFound(
+            tester,
+            find.text(StreamSourceSetupNotice.title),
+          );
+          expect(find.text(StreamSourceSetupNotice.message), findsOneWidget);
+          expect(find.text('No playable stream found'), findsNothing);
+          expect(find.text('Add a release'), findsNothing);
+          await tester.tap(find.text('Manage sources'));
+          await _pumpUntilFound(tester, find.text('SOURCE SETUP OPENED'));
+          expect(tester.takeException(), isNull);
+        },
+      );
+    }
+  }
+
+  testWidgets(
+    'returning from source setup searches newly configured providers',
+    (tester) async {
+      final aggregator = _SourceSetupWebAggregator();
+      await _pumpSourceSetupScenario(tester, aggregator);
+      await _pumpUntilFound(tester, find.text(StreamSourceSetupNotice.title));
+      await tester.tap(find.text('Manage sources'));
+      await _pumpUntilFound(tester, find.text('SOURCE SETUP OPENED'));
+      aggregator.progress = WebStreamSearchProgress(
+        totalProviders: 1,
+        completedProviders: 1,
+        aggregation: WebStreamAggregation(
+          streams: [
+            _providerWebStream(
+              providerId: 'configured-web',
+              providerName: 'Newly configured provider',
+              quality: '1080p',
+            ),
+          ],
+        ),
+      );
+      await tester.tap(find.text('Done setting up'));
+      await _pumpUntilFound(tester, find.text('Newly configured provider'));
+      expect(find.text(StreamSourceSetupNotice.title), findsNothing);
+      expect(aggregator.searches, 2);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'missing-source playback explains both options and opens configuration',
+    (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
+      await _pumpSourceSetupScenario(tester, _SourceSetupWebAggregator());
+      await _pumpUntilFound(tester, find.text(StreamSourceSetupNotice.title));
+      expect(find.text('Setup options'), findsNothing);
+      expect(find.text('Set up streaming'), findsNothing);
+      expect(
+        find.text(StreamSourceSetupOptions.torrentDescription),
+        findsOneWidget,
+      );
+      expect(
+        find.text(StreamSourceSetupOptions.webDescription),
+        findsOneWidget,
+      );
+      expect(find.text(StreamSourceSetupOptions.pluginSteps), findsOneWidget);
+      expect(find.text('Manage sources'), findsOneWidget);
+      await tester.tap(find.text('Manage sources'));
+      await _pumpUntilFound(tester, find.text('SOURCE SETUP OPENED'));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'inline setup keeps the episode context without a separate help screen',
+    (tester) async {
+      await _pumpSourceSetupScenario(tester, _SourceSetupWebAggregator());
+      await _pumpUntilFound(tester, find.text(StreamSourceSetupNotice.title));
+      expect(find.text(StreamSourceSetupNotice.title), findsOneWidget);
+      expect(find.text('Setup options'), findsNothing);
+      expect(
+        find.text(StreamSourceSetupOptions.torrentDescription),
+        findsOneWidget,
+      );
+      expect(
+        find.text(StreamSourceSetupOptions.webDescription),
+        findsOneWidget,
+      );
+      expect(find.text('Manage sources').hitTestable(), findsOneWidget);
+      expect(find.text('SOURCE SETUP OPENED'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  for (final status in [
+    WebProviderFailureStatus.noMatch,
+    WebProviderFailureStatus.failed,
+    WebProviderFailureStatus.unavailable,
+  ]) {
+    testWidgets('a configured provider $status is not missing setup', (
+      tester,
+    ) async {
+      FlutterSecureStorage.setMockInitialValues({});
+      final aggregator = _SourceSetupWebAggregator()
+        ..progress = WebStreamSearchProgress(
+          totalProviders: status == WebProviderFailureStatus.unavailable
+              ? 0
+              : 1,
+          completedProviders: status == WebProviderFailureStatus.unavailable
+              ? 0
+              : 1,
+          aggregation: WebStreamAggregation(
+            failures: [
+              WebProviderFailure(
+                providerId: 'configured-web',
+                providerName: 'Configured provider',
+                message: 'Fixture provider outcome',
+                status: status,
+              ),
+            ],
+          ),
+        );
+      await _pumpSourceSetupScenario(tester, aggregator);
+      await _pumpUntilFound(tester, find.text('No playable stream found'));
+      expect(find.text(StreamSourceSetupNotice.title), findsNothing);
+      expect(find.text(StreamSourceSetupNotice.message), findsNothing);
+      expect(find.text('Manage sources'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('source discovery must finish before suggesting setup', (
+    tester,
+  ) async {
+    final gate = Completer<void>();
+    final aggregator = _SourceSetupWebAggregator()..gate = gate.future;
+    await _pumpSourceSetupScenario(tester, aggregator);
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text(StreamSourceSetupNotice.title), findsNothing);
+    gate.complete();
+    await _pumpUntilFound(tester, find.text(StreamSourceSetupNotice.title));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a configured torrent manifest is not missing setup', (
+    tester,
+  ) async {
+    await _pumpSourceSetupScenario(
+      tester,
+      _SourceSetupWebAggregator(),
+      releaseSource: const _ListReleaseSource([]),
+    );
+    await _pumpUntilFound(
+      tester,
+      find.textContaining('No playable streams were returned'),
+    );
+    expect(find.text(StreamSourceSetupNotice.title), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'a torrent manifest without playback access explains the next step',
+    (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
+      await _pumpSourceSetupScenario(
+        tester,
+        _SourceSetupWebAggregator(),
+        releaseSource: const _ListReleaseSource([]),
+      );
+      await _pumpUntilFound(
+        tester,
+        find.text(
+          'Your torrent manifest is configured. Connect a debrid account or enable Direct torrent in Streaming sources to play its releases.',
+        ),
+      );
+      expect(find.text(StreamSourceSetupNotice.message), findsNothing);
+      expect(find.text('Open accounts'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets(
     'manual picker hides AV1 only when this device lacks a hardware decoder',
@@ -1125,6 +1991,47 @@ void main() {
   });
 
   testWidgets(
+    'learned format failures beat exact-source affinity and automatic 4K preference',
+    (tester) async {
+      const bad = ReleaseCandidate(
+        infoHash: '1010101010101010101010101010101010101010',
+        magnetUri:
+            'magnet:?xt=urn:btih:1010101010101010101010101010101010101010',
+        releaseName: '[Fast] Show - 02 2160p HEVC DTS English Dub',
+        seeders: 500,
+        sourceId: 'fast-source',
+        provider: 'Fast Provider',
+        isDubbed: true,
+        quality: '2160p',
+        codec: 'HEVC',
+      );
+      const good = ReleaseCandidate(
+        infoHash: '2020202020202020202020202020202020202020',
+        magnetUri:
+            'magnet:?xt=urn:btih:2020202020202020202020202020202020202020',
+        releaseName: '[Safe] Show - 02 1080p x264 AAC English Dub',
+        seeders: 5,
+        sourceId: 'safe-source',
+        provider: 'Safe Provider',
+        isDubbed: true,
+        quality: '1080p',
+        codec: 'H.264',
+      );
+      final launch = await _pumpAutoplayLaunch(
+        tester,
+        mediaId: 88104,
+        releases: const [bad, good],
+        preferences: const SeriesPlaybackPreferences(preferredQuality: 'p2160'),
+        secureValues: const {'streaming_web_enabled': 'false'},
+        preferredProvider: 'Fast Provider',
+        preferredSourceId: 'fast-source',
+        failureCounts: {releasePlaybackFormatKey(bad)!: 1},
+      );
+      expect(launch.selectedRelease.infoHash, good.infoHash);
+    },
+  );
+
+  testWidgets(
     'strict H264 single episode beats an exact-source HEVC batch fallback',
     (tester) async {
       const exactFallback = ReleaseCandidate(
@@ -1423,8 +2330,111 @@ void main() {
     },
   );
 
+  for (final size in [const Size(1280, 720), const Size(390, 844)]) {
+    testWidgets(
+      'HTTPS cards share source layout without provider emoji at $size',
+      (tester) async {
+        if (const bool.fromEnvironment('CAPTURE_HTTP_ADDON_UI')) {
+          await tester.runAsync(() async {
+            await (FontLoader('Roboto')..addFont(
+                  rootBundle.load('assets/fonts/NotoSans-Regular.ttf'),
+                ))
+                .load();
+            await (FontLoader('MaterialIcons')
+                  ..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf')))
+                .load();
+          });
+        }
+        await tester.binding.setSurfaceSize(size);
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final capture = GlobalKey();
+        final stream = WebStreamResult(
+          providerId: 'http-addon:fixture',
+          providerName: 'PenguPlay',
+          title: 'Original parsed identity S01E16',
+          displayTitle: 'Red River • S01E16',
+          displayProvider: 'PenguPlay • VAPlayer',
+          displayDetails: 'H.264 • MKV • 836 MB',
+          uri: Uri.parse('https://video.example/episode.mkv'),
+          quality: '1080p',
+          audioCapability: WebStreamAudioCapability.unknown,
+        );
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              settingsPreferencesProvider.overrideWith(
+                (_) => _ResolveSettingsController(
+                  const SettingsPreferences(
+                    loaded: true,
+                    debridStreamsEnabled: false,
+                    webStreamsEnabled: true,
+                  ),
+                ),
+              ),
+              configuredReleaseSourceProvider.overrideWithValue(null),
+              webStreamAggregatorProvider.overrideWithValue(
+                _FixedWebAggregator([stream]),
+              ),
+              seriesPreferencesReaderProvider.overrideWithValue(
+                (_) async => const SeriesPlaybackPreferences(),
+              ),
+              seriesPreferencesWriterProvider.overrideWithValue(
+                (_, _) async {},
+              ),
+              resolveDeviceProfileReaderProvider.overrideWithValue(
+                () async => const TvDeviceProfile.unknown(),
+              ),
+              resolveFailureCountsReaderProvider.overrideWithValue(
+                (_) async => const {},
+              ),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.dark,
+              home: RepaintBoundary(
+                key: capture,
+                child: const ResolveEpisodeScreen(
+                  episode: EpisodeReference(
+                    anilistMediaId: 42006,
+                    title: 'Red River',
+                    episode: 16,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await _pumpUntilFound(tester, find.text('Red River • S01E16'));
+        expect(find.textContaining('PenguPlay • VAPlayer'), findsOneWidget);
+        expect(find.textContaining('H.264 • MKV • 836 MB'), findsOneWidget);
+        expect(find.text(stream.title), findsNothing);
+        expect(find.text('1080P'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        if (const bool.fromEnvironment('CAPTURE_HTTP_ADDON_UI')) {
+          await tester.pump(const Duration(milliseconds: 200));
+          final boundary =
+              capture.currentContext!.findRenderObject()!
+                  as RenderRepaintBoundary;
+          await tester.runAsync(() async {
+            final image = await boundary.toImage();
+            final bytes = await image.toByteData(
+              format: ui.ImageByteFormat.png,
+            );
+            await Directory(
+              'build/https-source-visuals',
+            ).create(recursive: true);
+            await File(
+              'build/https-source-visuals/card-${size.width.toInt()}.png',
+            ).writeAsBytes(bytes!.buffer.asUint8List());
+            image.dispose();
+          });
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
   testWidgets(
-    'Web-only results open in All and stay out of torrent audio tabs',
+    'Web-only results open in All and audio tabs filter known stream capabilities',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(1280, 720));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -1437,7 +2447,7 @@ void main() {
         }),
       );
       final sub = _providerWebStream(
-        providerId: 'sub-provider',
+        providerId: 'aniyomi:anime:source:101',
         providerName: 'Sub only result',
         quality: '720p',
         isDubbed: false,
@@ -1450,7 +2460,7 @@ void main() {
         audioCapability: WebStreamAudioCapability.dub,
       );
       final unknown = _providerWebStream(
-        providerId: 'unknown-provider',
+        providerId: 'http-addon-unknown',
         providerName: 'Audio unreported result',
         quality: '480p',
         isDubbed: false,
@@ -1498,22 +2508,33 @@ void main() {
       );
 
       await _pumpUntilFound(tester, find.text(dual.title));
+      expect(find.text('SUB / DUB'), findsOneWidget);
+      expect(find.text('AUDIO UNKNOWN'), findsOneWidget);
+      final titleRect = tester.getRect(find.text(dual.title));
+      final providerRect = tester.getRect(find.text(dual.providerName));
+      final qualityRect = tester.getRect(find.text('1080P'));
+      final audioRect = tester.getRect(find.text('SUB / DUB'));
+      expect(qualityRect.right, lessThan(titleRect.left));
+      expect(providerRect.left, greaterThan(titleRect.left));
+      expect(audioRect.left, titleRect.left + 8);
+      expect(audioRect.top, greaterThan(titleRect.bottom));
       expect(find.text(dub.title), findsOneWidget);
       expect(find.text(sub.title), findsOneWidget);
       expect(find.text(unknown.title), findsOneWidget);
 
       await tester.tap(find.byKey(const ValueKey('stream-picker-sub')));
       await tester.pump();
-      expect(find.text(dual.title), findsNothing);
-      expect(find.text(sub.title), findsNothing);
+      expect(find.text(dual.title), findsOneWidget);
+      expect(find.text(sub.title), findsOneWidget);
       expect(find.text(dub.title), findsNothing);
       expect(find.text(unknown.title), findsNothing);
 
       await tester.tap(find.byKey(const ValueKey('stream-picker-dub')));
       await tester.pump();
-      expect(find.text(dual.title), findsNothing);
+      expect(find.text(dual.title), findsOneWidget);
       expect(find.text(sub.title), findsNothing);
-      expect(find.text(dub.title), findsNothing);
+      expect(find.text(dub.title), findsOneWidget);
+      expect(find.text(unknown.title), findsNothing);
 
       await tester.tap(find.byKey(const ValueKey('stream-picker-all')));
       await tester.pump();
@@ -1582,6 +2603,9 @@ void main() {
   testWidgets('Dub tab filters torrents while All includes Web results', (
     tester,
   ) async {
+    await tester.binding.setSurfaceSize(const Size(1920, 1080));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    const subName = 'Mixed sources fixture [Cap.201]';
     final stream = _providerWebStream(
       providerId: 'mixed-web',
       providerName: 'Web result',
@@ -1602,7 +2626,27 @@ void main() {
             ),
           ),
           configuredReleaseSourceProvider.overrideWithValue(
-            const _FakeReleaseSource(),
+            const _ListReleaseSource([
+              ReleaseCandidate(
+                infoHash: '0123456789abcdef0123456789abcdef01234567',
+                magnetUri:
+                    'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567',
+                releaseName: 'Dubbed release',
+                seeders: 10,
+                sourceId: 'list',
+                isDubbed: true,
+              ),
+              ReleaseCandidate(
+                infoHash: 'a123456789abcdef0123456789abcdef01234567',
+                magnetUri:
+                    'magnet:?xt=urn:btih:a123456789abcdef0123456789abcdef01234567',
+                releaseName: subName,
+                seeders: 15,
+                sourceId: 'list',
+                isDubbed: true, // A legacy flag conflicts with typed audio.
+                audioIntent: ReleaseAudioIntent.sub,
+              ),
+            ]),
           ),
           webStreamAggregatorProvider.overrideWithValue(
             _FixedWebAggregator([stream]),
@@ -1622,7 +2666,7 @@ void main() {
           home: ResolveEpisodeScreen(
             episode: EpisodeReference(
               anilistMediaId: 42008,
-              title: 'Mixed sources fixture',
+              title: 'Mixed sources fixture 2',
               episode: 1,
             ),
           ),
@@ -1632,10 +2676,12 @@ void main() {
 
     await _pumpUntilFound(tester, find.text('Dubbed release'));
     expect(find.text(stream.title), findsNothing);
+    expect(find.text(subName), findsNothing);
     await tester.tap(find.byKey(const ValueKey('stream-picker-all')));
     await tester.pump();
     expect(find.text('Dubbed release'), findsOneWidget);
     expect(find.text(stream.title), findsOneWidget);
+    expect(find.text(subName), findsOneWidget);
   });
 
   testWidgets(
@@ -1672,6 +2718,26 @@ void main() {
     expect(find.textContaining('Download Manager'), findsOneWidget);
     expect(find.text('Cancel'), findsOneWidget);
   });
+
+  testWidgets(
+    'torrent metadata timeout remains recoverable in the source picker',
+    (tester) async {
+      final probe = await _pumpDirectTorrentScenario(
+        tester,
+        directError: const DirectTorrentMetadataTimeoutException(),
+      );
+      await _pumpUntilFound(tester, find.text('Dubbed release'));
+      await tester.tap(find.text('Dubbed release'));
+      await _pumpUntilFound(
+        tester,
+        find.textContaining('Torrent file information did not arrive'),
+      );
+      expect(probe.launch, isNull);
+      expect(find.textContaining('PlatformException'), findsNothing);
+      expect(find.textContaining('Try another release'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('disabled offline downloads remove source download actions', (
     tester,
@@ -1774,6 +2840,7 @@ void main() {
         const actionKeys = [
           'stream-picker-search-input',
           'stream-picker-all',
+          'stream-picker-cached',
           'stream-picker-sub',
           'stream-picker-dub',
           'stream-picker-filters',
@@ -1826,6 +2893,7 @@ void main() {
             .requestFocus();
         await tester.pump();
         for (final expected in [
+          'stream-picker.cached',
           'stream-picker.sub',
           'stream-picker.dub',
           'stream-picker.filters',
@@ -2417,6 +3485,234 @@ void main() {
     expect(webStreamMatchesLocalSearch(web, 'dub'), isFalse);
   });
 
+  testWidgets(
+    'compact source cards restore resolution tiles and green Cached',
+    (tester) async {
+      FlutterSecureStorage.setMockInitialValues({
+        DebridService.realDebrid.tokenStorageKey: 'valid-manual-token',
+      });
+      await tester.binding.setSurfaceSize(const Size(1920, 1080));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      const cachedHash = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      const rawTitle =
+          '[Group] Compact Example S01 [1080p]\n'
+          '[Group] Compact Example S01E01.mkv\n'
+          '👤 67 💾 577.58 MB ⚙️ NyaaSi';
+      const cachedRelease = ReleaseCandidate(
+        infoHash: cachedHash,
+        magnetUri: 'magnet:?xt=urn:btih:$cachedHash',
+        releaseName: rawTitle,
+        quality: '1080p',
+        codec: 'H.264',
+        sizeLabel: '577.58 MB',
+        seeders: 67,
+        sourceId: 'compact',
+        provider: 'NyaaSi',
+        isBatch: true,
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            debridAccountHistoryProvider.overrideWithValue(
+              const _FixedDebridAccountHistory([
+                DebridAccountHistoryItem(
+                  id: 'cached-compact',
+                  hash: cachedHash,
+                  name: 'Compact Example S01E01 1080p SUB',
+                  service: DebridService.realDebrid,
+                  ready: true,
+                ),
+              ]),
+            ),
+            configuredReleaseSourceProvider.overrideWithValue(
+              const _ListReleaseSource([cachedRelease]),
+            ),
+            webStreamAggregatorProvider.overrideWithValue(
+              _FixedWebAggregator(const []),
+            ),
+          ],
+          child: MaterialApp(
+            theme: AppTheme.dark,
+            home: const ResolveEpisodeScreen(
+              episode: EpisodeReference(
+                anilistMediaId: 88003,
+                title: 'Compact Example',
+                episode: 1,
+              ),
+            ),
+          ),
+        ),
+      );
+      final card = find.byKey(const ValueKey('debrid:$cachedHash'));
+      await _pumpUntilFound(
+        tester,
+        find.byKey(const ValueKey('stream-picker-all')),
+      );
+      await tester.tap(find.byKey(const ValueKey('stream-picker-all')));
+      await _pumpUntilFound(tester, card);
+      await _pumpUntilFound(
+        tester,
+        find.descendant(of: card, matching: find.text('CACHED')),
+      );
+      final tile = find.descendant(
+        of: card,
+        matching: find.byKey(const ValueKey('source-card-quality')),
+      );
+      expect(
+        find.descendant(of: tile, matching: find.text('1080P')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: card, matching: find.text('1080P')),
+        findsOneWidget,
+      );
+      expect(tester.getSize(tile), const Size(68, 68));
+      expect(tester.getSize(card).height, lessThanOrEqualTo(116));
+      final title = find.descendant(
+        of: card,
+        matching: find.byKey(const ValueKey('source-card-title')),
+      );
+      expect(
+        tester.widget<Text>(title).data,
+        '[Group] Compact Example S01 [1080p]',
+      );
+      final metadata = find.descendant(
+        of: card,
+        matching: find.byKey(const ValueKey('source-card-metadata')),
+      );
+      expect(tester.widget<Text>(metadata).data, '67 seeders • 577.58 MB');
+      expect(
+        tester.getRect(metadata).left,
+        greaterThan(tester.getRect(title).left),
+      );
+      final cached = tester.widget<Text>(
+        find.descendant(of: card, matching: find.text('CACHED')),
+      );
+      expect(cached.style?.color, const Color(0xFF65D6A0));
+      expect(
+        tester
+            .widget<Text>(
+              find.descendant(of: card, matching: find.text('RECOMMENDED')),
+            )
+            .style
+            ?.color,
+        AppThemePalette.defaults.accentBright,
+      );
+      final surface = tester.widget<Container>(
+        find.descendant(
+          of: card,
+          matching: find.byKey(const ValueKey('source-card-surface')),
+        ),
+      );
+      final fill = (surface.decoration! as BoxDecoration).color;
+      final focusable = find
+          .ancestor(of: title, matching: find.byType(TvFocusable))
+          .first;
+      final focus = tester.widget<FocusableActionDetector>(
+        find
+            .descendant(
+              of: focusable,
+              matching: find.byType(FocusableActionDetector),
+            )
+            .first,
+      );
+      focus.focusNode!.requestFocus();
+      await tester.pump(const Duration(milliseconds: 200));
+      final focusedSurface = tester.widget<Container>(
+        find.descendant(
+          of: card,
+          matching: find.byKey(const ValueKey('source-card-surface')),
+        ),
+      );
+      expect((focusedSurface.decoration! as BoxDecoration).color, fill);
+      expect(fill, TetoBoxStyle.fill(AppThemePalette.defaults));
+      final focusRing = tester.widget<AnimatedContainer>(
+        find
+            .descendant(of: focusable, matching: find.byType(AnimatedContainer))
+            .first,
+      );
+      expect(
+        (focusRing.foregroundDecoration! as BoxDecoration).color,
+        Colors.transparent,
+      );
+      expect(
+        (focusRing.foregroundDecoration! as BoxDecoration).border!.top.color,
+        AppThemePalette.defaults.focusRing,
+      );
+      // Display shortening must not remove metadata from search or identity.
+      expect(
+        releaseMatchesLocalStreamSearch(cachedRelease, 'S01E01 67 seeders'),
+        isTrue,
+      );
+      expect(cachedRelease.releaseName, rawTitle);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  for (final quality in const {
+    '2160p': '4K',
+    '720p': '720P',
+    '4320p': '8K',
+    '': 'AUTO',
+  }.entries) {
+    testWidgets('source resolution tile labels ${quality.value}', (
+      tester,
+    ) async {
+      FlutterSecureStorage.setMockInitialValues({
+        DebridService.realDebrid.tokenStorageKey: 'valid-manual-token',
+      });
+      await tester.binding.setSurfaceSize(const Size(960, 540));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            configuredReleaseSourceProvider.overrideWithValue(
+              _ListReleaseSource([
+                ReleaseCandidate(
+                  infoHash: 'resolution-tile',
+                  magnetUri: 'magnet:?xt=urn:btih:resolution-tile',
+                  releaseName: 'Resolution example',
+                  quality: quality.key.isEmpty ? null : quality.key,
+                  sourceId: 'compact',
+                  seeders: 12,
+                ),
+              ]),
+            ),
+            webStreamAggregatorProvider.overrideWithValue(
+              _FixedWebAggregator(const []),
+            ),
+          ],
+          child: MaterialApp(
+            theme: AppTheme.dark,
+            home: const ResolveEpisodeScreen(
+              episode: EpisodeReference(
+                anilistMediaId: 88004,
+                title: 'Resolution example',
+                episode: 1,
+              ),
+            ),
+          ),
+        ),
+      );
+      final card = find.byKey(const ValueKey('debrid:resolution-tile'));
+      await _pumpUntilFound(
+        tester,
+        find.byKey(const ValueKey('stream-picker-all')),
+      );
+      await tester.tap(find.byKey(const ValueKey('stream-picker-all')));
+      await _pumpUntilFound(tester, card);
+      final tile = find.descendant(
+        of: card,
+        matching: find.byKey(const ValueKey('source-card-quality')),
+      );
+      expect(
+        find.descendant(of: tile, matching: find.text(quality.value)),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   test(
     'local stream search covers media server, title, and codec metadata',
     () {
@@ -2634,7 +3930,7 @@ void main() {
             const ValueKey('stream-picker-primary-controls-scroll'),
           );
           expect(controlsScroll, findsOneWidget);
-          await tester.drag(controlsScroll, const Offset(-120, 0));
+          await tester.drag(controlsScroll, const Offset(-300, 0));
           await tester.pumpAndSettle();
           final refreshRect = tester.getRect(
             find.byKey(const ValueKey('stream-picker-refresh')),
@@ -2646,6 +3942,135 @@ void main() {
       },
     );
   }
+
+  testWidgets('source cards fit narrow screens with larger text', (
+    tester,
+  ) async {
+    FlutterSecureStorage.setMockInitialValues({
+      DebridService.realDebrid.tokenStorageKey: 'valid-manual-token',
+    });
+    await tester.binding.setSurfaceSize(const Size(360, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          configuredReleaseSourceProvider.overrideWithValue(
+            const _FakeReleaseSource(),
+          ),
+          webStreamAggregatorProvider.overrideWithValue(
+            _FixedWebAggregator(const []),
+          ),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.dark,
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: TextScaler.linear(1.6)),
+            child: child!,
+          ),
+          home: const ResolveEpisodeScreen(
+            episode: EpisodeReference(
+              anilistMediaId: 42,
+              title: 'Compact example',
+              episode: 1,
+            ),
+          ),
+        ),
+      ),
+    );
+    final card = find.byKey(
+      const ValueKey('debrid:0123456789abcdef0123456789abcdef01234567'),
+    );
+    await _pumpUntilFound(tester, card);
+    final tile = find.descendant(
+      of: card,
+      matching: find.byKey(const ValueKey('source-card-quality')),
+    );
+    expect(tester.getSize(tile), const Size(52, 58));
+    expect(
+      find.descendant(of: tile, matching: find.text('1080P')),
+      findsOneWidget,
+    );
+    expect(tester.getRect(card).right, lessThanOrEqualTo(360));
+    expect(tester.getRect(card).left, greaterThanOrEqualTo(0));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Cached remains readable and resolution follows a custom theme', (
+    tester,
+  ) async {
+    FlutterSecureStorage.setMockInitialValues({
+      DebridService.realDebrid.tokenStorageKey: 'valid-manual-token',
+    });
+    await tester.binding.setSurfaceSize(const Size(1280, 720));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final palette = AppThemePalette.fromSeeds(
+      background: const Color(0xFFFFFFFF),
+      surface: const Color(0xFFF6F6F6),
+      accent: const Color(0xFF6633BB),
+      primaryText: const Color(0xFF101010),
+      mutedText: const Color(0xFF555555),
+    );
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          debridAccountHistoryProvider.overrideWithValue(
+            const _FixedDebridAccountHistory([
+              DebridAccountHistoryItem(
+                id: 'theme-cache',
+                name: 'Compact Example S01E01 1080p SUB',
+                service: DebridService.realDebrid,
+                ready: true,
+              ),
+            ]),
+          ),
+          configuredReleaseSourceProvider.overrideWithValue(
+            const _FakeReleaseSource(),
+          ),
+          webStreamAggregatorProvider.overrideWithValue(
+            _FixedWebAggregator(const []),
+          ),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.darkFor(palette),
+          home: const ResolveEpisodeScreen(
+            episode: EpisodeReference(
+              anilistMediaId: 42,
+              title: 'Compact Example',
+              episode: 1,
+            ),
+          ),
+        ),
+      ),
+    );
+    final cachedTab = find.byKey(const ValueKey('stream-picker-cached'));
+    await _pumpUntilFound(tester, cachedTab);
+    await tester.tap(cachedTab);
+    final card = find.byKey(const ValueKey('account:realdebrid:theme-cache'));
+    await _pumpUntilFound(tester, card);
+    final cached = tester.widget<Text>(
+      find.descendant(of: card, matching: find.text('CACHED')),
+    );
+    final color = cached.style!.color!;
+    final fill = Color.alphaBlend(
+      color.withValues(alpha: .13),
+      TetoBoxStyle.fill(palette),
+    );
+    expect(contrastRatio(color, fill), greaterThanOrEqualTo(4.5));
+    expect(color, isNot(palette.accentBright));
+    final tile = tester.widget<Container>(
+      find.descendant(
+        of: card,
+        matching: find.byKey(const ValueKey('source-card-quality')),
+      ),
+    );
+    expect(
+      ((tile.decoration! as BoxDecoration).gradient! as LinearGradient).colors,
+      [palette.accent, palette.accentBright],
+    );
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
     'visible release fallback keeps the selected normalized quality first',
@@ -2743,6 +4168,13 @@ void main() {
 
       await _pumpUntilFound(tester, find.text(selected.releaseName));
       await tester.tap(find.text(selected.releaseName));
+      for (final hash in [selected.infoHash, sameQuality.infoHash]) {
+        final next = find.text('Try next matching source');
+        await _pumpUntilFound(tester, next);
+        expect(attempted.last, hash);
+        await tester.tap(next);
+        await tester.pump();
+      }
       await _pumpUntilFound(tester, find.text('QUALITY FALLBACK OPENED'));
 
       expect(attempted, [
@@ -4129,7 +5561,7 @@ void main() {
       await _pumpUntilFound(tester, find.text('No playable stream found'));
       expect(find.text('Choose your stream'), findsNothing);
       expect(find.text(fallback.title), findsNothing);
-      expect(find.text('Back'), findsOneWidget);
+      expect(find.byIcon(Icons.arrow_back_rounded), findsWidgets);
       expect(find.text('Retry'), findsOneWidget);
       gate.complete();
       await tester.pump();
@@ -4215,6 +5647,402 @@ void main() {
       expect(never.isCompleted, isFalse);
       never.complete(const []);
       await tester.pump();
+    },
+  );
+
+  testWidgets('empty Dub offers only sources that match the other filters', (
+    tester,
+  ) async {
+    await _pumpAutoPickScenario(
+      tester,
+      mediaId: 90807,
+      settings: const SettingsPreferences(
+        loaded: true,
+        webStreamsEnabled: true,
+        debridStreamsEnabled: false,
+      ),
+      seriesPreferences: const SeriesPlaybackPreferences(
+        preferredQuality: 'p1080',
+      ),
+      releases: const [],
+      webStreams: [
+        _providerWebStream(
+          providerId: 'sub-1080',
+          providerName: 'Matching Sub',
+          quality: '1080p',
+          isDubbed: false,
+        ),
+        _providerWebStream(
+          providerId: 'dub-720',
+          providerName: 'Wrong quality Dub',
+          quality: '720p',
+        ),
+      ],
+    );
+    await _pumpUntilFound(tester, find.text('Matching Sub'));
+    await tester.tap(find.byKey(const ValueKey('stream-picker-dub')));
+    final showAll = find.text('Show 1 source');
+    await _pumpUntilFound(tester, showAll);
+    expect(find.textContaining('None match DUB'), findsOneWidget);
+    expect(find.text('Matching Sub'), findsNothing);
+    expect(find.text('Wrong quality Dub'), findsNothing);
+    await tester.tap(showAll);
+    await _pumpUntilFound(tester, find.text('Matching Sub'));
+    expect(find.text('Wrong quality Dub'), findsNothing);
+  });
+
+  testWidgets('empty quality offers a one-tap quality change', (tester) async {
+    await _pumpAutoPickScenario(
+      tester,
+      mediaId: 90808,
+      settings: const SettingsPreferences(
+        loaded: true,
+        webStreamsEnabled: true,
+        debridStreamsEnabled: false,
+      ),
+      seriesPreferences: const SeriesPlaybackPreferences(
+        preferredQuality: 'p2160',
+      ),
+      releases: const [],
+      webStreams: [
+        _providerWebStream(
+          providerId: 'only-720',
+          providerName: '720p Provider',
+          quality: '720p',
+        ),
+      ],
+    );
+    final showAll = find.text('Show all qualities');
+    await _pumpUntilFound(tester, showAll);
+    expect(find.textContaining('None match 4K'), findsOneWidget);
+    expect(find.text('720p Provider'), findsNothing);
+    await tester.tap(showAll);
+    await _pumpUntilFound(tester, find.text('720p Provider'));
+  });
+
+  testWidgets('reset is offered when neither filter change is enough alone', (
+    tester,
+  ) async {
+    await _pumpAutoPickScenario(
+      tester,
+      mediaId: 90806,
+      settings: const SettingsPreferences(
+        loaded: true,
+        webStreamsEnabled: true,
+        debridStreamsEnabled: false,
+      ),
+      seriesPreferences: const SeriesPlaybackPreferences(
+        preferredQuality: 'p2160',
+      ),
+      releases: const [],
+      webStreams: [
+        _providerWebStream(
+          providerId: 'only-sub',
+          providerName: 'Only Sub Provider',
+          quality: '720p',
+          isDubbed: false,
+        ),
+      ],
+    );
+    await _pumpUntilFound(tester, find.text('Show all qualities'));
+    await tester.tap(find.byKey(const ValueKey('stream-picker-dub')));
+    final reset = find.text('Reset filters');
+    await _pumpUntilFound(tester, reset);
+    expect(find.text('Show all qualities'), findsNothing);
+    expect(find.text('Show 1 source'), findsNothing);
+    expect(find.textContaining('filter combination: 1'), findsOneWidget);
+    await tester.tap(reset);
+    await _pumpUntilFound(tester, find.text('Only Sub Provider'));
+  });
+
+  testWidgets('manual Web recovery stays inside the Dub filter', (
+    tester,
+  ) async {
+    final timeout = _providerWebStream(
+      providerId: 'failed-dub',
+      providerName: 'Failed Dub Provider',
+      quality: '1080p',
+    );
+    final nextDub = _providerWebStream(
+      providerId: 'next-dub',
+      providerName: 'Next Dub Provider',
+      quality: '720p',
+    );
+    final sub = _providerWebStream(
+      providerId: 'not-dub',
+      providerName: 'Sub Provider',
+      quality: '2160p',
+      isDubbed: false,
+    );
+    final attempted = <Uri>[];
+    final probe = await _pumpAutoPickScenario(
+      tester,
+      mediaId: 90809,
+      settings: const SettingsPreferences(
+        loaded: true,
+        webStreamsEnabled: true,
+        debridStreamsEnabled: false,
+      ),
+      releases: const [],
+      webStreams: [timeout, nextDub, sub],
+      preflight: (uri, headers, {audioTracks, subtitleUri}) async {
+        attempted.add(uri);
+        if (uri == timeout.uri) throw TimeoutException('private URL');
+        return ValidatedWebStream(
+          uri: uri,
+          headers: headers,
+          contentType: 'video/mp4',
+        );
+      },
+    );
+    await _pumpUntilFound(tester, find.text('Failed Dub Provider'));
+    await tester.tap(find.text('DUB').first);
+    await tester.pump();
+    expect(find.text('Sub Provider'), findsNothing);
+    await tester.tap(find.text('Failed Dub Provider'));
+    final next = find.text('Try next matching source');
+    await _pumpUntilFound(tester, next);
+    expect(attempted, [timeout.uri]);
+    expect(find.textContaining('too long to respond'), findsOneWidget);
+    expect(find.textContaining('private URL'), findsNothing);
+    await tester.tap(next);
+    await _pumpUntilFound(tester, find.text('AUTO PICK PLAYER OPENED'));
+    expect(attempted, [timeout.uri, nextDub.uri]);
+    expect(probe.launch?.stream.providerId, 'next-dub');
+  });
+
+  testWidgets(
+    'direct torrent shows free space and filters only known smaller results',
+    (tester) async {
+      const mib = 1024 * 1024;
+      ReleaseCandidate candidate(String name, String size, int value) =>
+          ReleaseCandidate(
+            infoHash: List.filled(40, value.toString()).join(),
+            magnetUri: '',
+            releaseName: name,
+            seeders: 30 - value,
+            sourceId: 'storage-test',
+            sizeLabel: size,
+            quality: '1080p',
+            isDubbed: true,
+          );
+      await _pumpDirectTorrentScenario(
+        tester,
+        capability: const DirectTorrentCapability(
+          supported: true,
+          engine: 'fixture',
+          maximumFileBytes: 6144 * mib,
+          supportsSeeking: true,
+          temporaryStorage: true,
+          availableBytes: 768 * mib,
+          reservedBytes: 256 * mib,
+          minimumBufferBytes: 0,
+        ),
+        source: _ListReleaseSource([
+          candidate('Large release', '1 GB', 1),
+          candidate('Small release', '300 MB', 2),
+          candidate('Unknown size', 'Unknown', 3),
+        ]),
+        directError: const DirectTorrentStorageException(
+          availableBytes: 768 * mib,
+          requiredBytes: 1280 * mib,
+        ),
+      );
+      await _pumpUntilFound(
+        tester,
+        find.text('Free for torrent playback: 768 MB'),
+      );
+      expect(find.textContaining('Est. 1.25 GB free needed'), findsOneWidget);
+      await tester.tap(find.text('Large release'));
+      await _pumpUntilFound(
+        tester,
+        find.text('This playback needs 1.25 GB free'),
+      );
+      await tester.tap(find.text('Show smaller releases'));
+      await tester.pump();
+      expect(find.text('Small release'), findsOneWidget);
+      expect(find.text('Large release'), findsNothing);
+      expect(find.text('Unknown size'), findsNothing);
+      final search = tester.widget<TvTextInput>(
+        find.byKey(const ValueKey('stream-picker-search-input')),
+      );
+      search.controller.text = 'Large release';
+      search.onChanged?.call(search.controller.text);
+      final removeLimit = find.text('Remove size limit');
+      await _pumpUntilFound(tester, removeLimit);
+      expect(find.textContaining('within 512 MB'), findsOneWidget);
+      await tester.tap(removeLimit);
+      await tester.pump();
+      expect(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is Text &&
+              widget.key == const ValueKey('source-card-title') &&
+              widget.data == 'Large release',
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Small release'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'picker renders the first and final Web results immediately, batching the rest',
+    (tester) async {
+      final web = _ControlledWebAggregator();
+      await _pumpAutoPickScenario(
+        tester,
+        mediaId: 90810,
+        settings: const SettingsPreferences(
+          loaded: true,
+          webStreamsEnabled: true,
+        ),
+        releases: const [],
+        webAggregator: web,
+      );
+      await _pumpUntilCondition(tester, () => web.progress.hasListener);
+
+      void emit(int count) {
+        web.progress.add(
+          WebStreamSearchProgress(
+            totalProviders: 5,
+            completedProviders: count,
+            aggregation: WebStreamAggregation(
+              streams: [
+                for (var i = 1; i <= count; i++)
+                  _providerWebStream(
+                    providerId: 'batch-$i',
+                    providerName: 'Provider $i',
+                    quality: '1080p',
+                  ),
+              ],
+            ),
+          ),
+        );
+      }
+
+      emit(1);
+      await tester.pump();
+      expect(find.text('Provider 1'), findsOneWidget);
+      expect(find.textContaining('Web 1/5'), findsOneWidget);
+
+      emit(2);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      emit(3);
+      await tester.pump();
+      expect(find.textContaining('Web 1/5'), findsOneWidget);
+      expect(find.text('Provider 2'), findsNothing);
+
+      await tester.pump(const Duration(milliseconds: 61));
+      expect(find.textContaining('Web 3/5'), findsOneWidget);
+      expect(find.text('Provider 2'), findsOneWidget);
+
+      emit(4);
+      await tester.pump();
+      expect(find.textContaining('Web 3/5'), findsOneWidget);
+      emit(5);
+      await tester.pump();
+      // A terminal update doesn't wait out the pending redraw timer.
+      expect(find.textContaining('5 Web'), findsOneWidget);
+      expect(find.textContaining('Web 3/5'), findsNothing);
+      await web.progress.close();
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'web discovery preserves the scrolled torrent row and its focus',
+    (tester) async {
+      final web = _ControlledWebAggregator();
+      await _pumpAutoPickScenario(
+        tester,
+        mediaId: 90811,
+        settings: const SettingsPreferences(
+          loaded: true,
+          webStreamsEnabled: true,
+          streamSourcePriority: StreamSourcePriority.debridFirst,
+        ),
+        releases: [
+          for (var index = 0; index < 24; index++)
+            ReleaseCandidate(
+              infoHash: index.toRadixString(16).padLeft(40, '0'),
+              magnetUri: '',
+              releaseName: 'Candidate ${String.fromCharCode(65 + index)}',
+              seeders: 24 - index,
+              sourceId: 'picker-fixture',
+              quality: '1080p',
+              isDubbed: true,
+            ),
+        ],
+        webAggregator: web,
+      );
+      await _pumpUntilFound(tester, find.text('DEBRID STREAMS'));
+      final scrollable = find.descendant(
+        of: find.byType(CustomScrollView),
+        matching: find.byType(Scrollable),
+      );
+      final position = tester.state<ScrollableState>(scrollable).position;
+      position.jumpTo(370);
+      await tester.pump();
+      final row = find
+          .byWidgetPredicate(
+            (widget) =>
+                widget.key is ValueKey<String> &&
+                (widget.key! as ValueKey<String>).value.startsWith('debrid:'),
+          )
+          .hitTestable()
+          .first;
+      final rowElement = tester.element(row);
+      final rowKey = rowElement.widget.key!;
+      final rowByKey = find.byKey(rowKey);
+      final detector = find
+          .descendant(
+            of: rowByKey,
+            matching: find.byType(FocusableActionDetector),
+          )
+          .first;
+      final focus = tester.widget<FocusableActionDetector>(detector).focusNode!;
+      focus.requestFocus();
+      await tester.pump();
+      expect(focus.hasFocus, isTrue);
+      final rowWidget = tester.widget(rowByKey);
+      final offset = position.pixels;
+      expect(offset, greaterThan(0));
+
+      final first = _providerWebStream(
+        providerId: 'first',
+        providerName: 'First Web result',
+        quality: '1080p',
+      );
+      web.progress.add(
+        WebStreamSearchProgress(
+          totalProviders: 2,
+          completedProviders: 1,
+          aggregation: WebStreamAggregation(streams: [first]),
+        ),
+      );
+      await tester.pump();
+      expect(find.textContaining('Web 1/2'), findsOneWidget);
+      expect(tester.element(rowByKey), same(rowElement));
+      expect(tester.widget(rowByKey), same(rowWidget));
+      expect(focus.hasFocus, isTrue);
+      expect(position.pixels, offset);
+
+      web.progress.add(
+        WebStreamSearchProgress(
+          totalProviders: 2,
+          completedProviders: 2,
+          aggregation: WebStreamAggregation(streams: [first]),
+        ),
+      );
+      await web.progress.close();
+      await tester.pump();
+      expect(tester.element(rowByKey), same(rowElement));
+      expect(focus.hasFocus, isTrue);
+      expect(position.pixels, offset);
+      expect(tester.takeException(), isNull);
     },
   );
 
@@ -4548,7 +6376,7 @@ void main() {
       );
 
       await _pumpUntilFound(tester, find.text('No playable stream found'));
-      expect(find.text('Back'), findsOneWidget);
+      expect(find.byIcon(Icons.arrow_back_rounded), findsWidgets);
       expect(find.text('Retry'), findsOneWidget);
       expect(find.text('Magnet URI'), findsNothing);
       expect(find.text('Send to Real-Debrid'), findsNothing);
@@ -4702,7 +6530,7 @@ void main() {
       await _pumpUntilFound(tester, find.text('No playable stream found'));
       expect(find.text('Choose your stream'), findsNothing);
       expect(find.text('Magnet URI'), findsNothing);
-      expect(find.text('Back'), findsOneWidget);
+      expect(find.byIcon(Icons.arrow_back_rounded), findsWidgets);
       expect(find.text('Retry'), findsOneWidget);
     },
   );
@@ -4748,7 +6576,7 @@ void main() {
       await _pumpUntilFound(tester, find.text('No playable stream found'));
       expect(find.text('Choose your stream'), findsNothing);
       expect(find.text('Magnet URI'), findsNothing);
-      expect(find.text('Back'), findsOneWidget);
+      expect(find.byIcon(Icons.arrow_back_rounded), findsWidgets);
       expect(find.text('Retry'), findsOneWidget);
     },
   );
@@ -4935,7 +6763,7 @@ void main() {
   });
 
   testWidgets(
-    'release-specific failures continue through the fifth unique candidate',
+    'explicit next source continues through the fifth unique candidate',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(1920, 1080));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -4986,13 +6814,20 @@ void main() {
 
       await _pumpUntilFound(tester, find.text('Release 5'));
       await tester.tap(find.text('Release 5'));
+      for (var attempt = 1; attempt < 5; attempt++) {
+        final next = find.text('Try next matching source');
+        await _pumpUntilFound(tester, next);
+        expect(resolverCalls, attempt);
+        await tester.tap(next);
+        await tester.pump();
+      }
       await _pumpUntilFound(tester, find.text('PLAYER OPENED'));
 
       expect(resolverCalls, 5);
     },
   );
 
-  testWidgets('cached candidate failover keeps one opening shell mounted', (
+  testWidgets('manual failure returns to picker until the viewer tries next', (
     tester,
   ) async {
     await tester.binding.setSurfaceSize(const Size(1920, 1080));
@@ -5060,10 +6895,17 @@ void main() {
     await tester.pump();
     await tester.pump();
 
-    expect(resolverCalls, 2);
-    expect(find.byKey(const ValueKey('resolve-opening-shell')), findsOneWidget);
+    expect(resolverCalls, 1);
+    expect(find.byKey(const ValueKey('resolve-opening-shell')), findsNothing);
     expect(find.byKey(const ValueKey('resolve-search-shell')), findsNothing);
-    expect(find.text('Choose your stream'), findsNothing);
+    final next = find.text('Try next matching source');
+    expect(next, findsOneWidget);
+    await tester.tap(next);
+    await _pumpUntilFound(
+      tester,
+      find.byKey(const ValueKey('resolve-opening-shell')),
+    );
+    expect(resolverCalls, 2);
 
     secondReady.complete();
     await _pumpUntilFound(tester, find.text('PLAYER OPENED'));
@@ -5162,12 +7004,20 @@ void main() {
 
     await _pumpUntilFound(tester, find.text('Release 3'));
     await tester.tap(find.text('Release 3'));
+    for (var attempt = 1; attempt < 3; attempt++) {
+      final next = find.text('Try next matching source');
+      await _pumpUntilFound(tester, next);
+      expect(resolverCalls, attempt);
+      await tester.tap(next);
+      await tester.pump();
+    }
     await _pumpUntilFound(
       tester,
       find.textContaining('could not provide 3 different releases'),
     );
 
     expect(resolverCalls, 3);
+    expect(find.text('Try next matching source'), findsNothing);
     expect(find.textContaining('infringing_file'), findsNothing);
   });
 
@@ -5214,7 +7064,8 @@ void main() {
         find.textContaining('No instantly cached Real-Debrid stream was found'),
       );
 
-      expect(resolverCalls, 3);
+      expect(resolverCalls, 1);
+      expect(find.text('Try next matching source'), findsOneWidget);
       expect(find.textContaining('did not leave an uncached'), findsOneWidget);
     },
   );
@@ -5582,6 +7433,53 @@ void main() {
     expect(probe.launch?.selectedRelease.infoHash, _autoPickDub1080.infoHash);
     expect(find.text('DEBRID STREAMS'), findsNothing);
   });
+
+  testWidgets(
+    'Auto Pick prioritizes preferred Spanish audio over higher quality English',
+    (tester) async {
+      final probe = await _pumpAutoPickScenario(
+        tester,
+        mediaId: 99115,
+        settings: const SettingsPreferences(
+          loaded: true,
+          preferredAudioLanguage: 'spa',
+          webStreamsEnabled: false,
+          autoPickSourceEnabled: true,
+          autoPickAudio: AutoPickAudio.dubOnly,
+          autoPickQualityPriority: [
+            AutoPickQuality.p2160,
+            AutoPickQuality.p1080,
+          ],
+        ),
+        releases: [
+          ReleaseCandidate(
+            infoHash: 'a' * 40,
+            magnetUri: 'magnet:?xt=urn:btih:${'a' * 40}',
+            releaseName: 'Show - 01 English Dub',
+            quality: '2160p',
+            seeders: 1000,
+            sourceId: 'english',
+            isDubbed: true,
+          ),
+          ReleaseCandidate(
+            infoHash: 'b' * 40,
+            magnetUri: 'magnet:?xt=urn:btih:${'b' * 40}',
+            releaseName: 'Show - 01 Spanish Dub',
+            quality: '1080p',
+            seeders: 1,
+            sourceId: 'spanish',
+            isDubbed: true,
+          ),
+        ],
+        resolverFactory:
+            ({required service, required token, required source}) =>
+                const _ReadyResolver(),
+      );
+      await _pumpUntilFound(tester, find.text('AUTO PICK PLAYER OPENED'));
+      expect(probe.launch?.selectedRelease.sourceId, 'spanish');
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets(
     'default Auto Pick keeps unknown Your Media behind a matching Debrid tier',
@@ -6195,6 +8093,35 @@ void main() {
     expect(find.textContaining('Automatic selection could not'), findsNothing);
   });
 
+  testWidgets('Auto Pick avoids a learned bad 4K format across quality tiers', (
+    tester,
+  ) async {
+    const bad = ReleaseCandidate(
+      infoHash: '1010101010101010101010101010101010101010',
+      magnetUri: 'magnet:?xt=urn:btih:1010101010101010101010101010101010101010',
+      releaseName: 'Show 2160p HEVC DTS English Dub',
+      quality: '2160p',
+      codec: 'HEVC',
+      seeders: 500,
+      sourceId: 'fast',
+      isDubbed: true,
+    );
+    final probe = await _pumpAutoPickScenario(
+      tester,
+      mediaId: 99018,
+      settings: const SettingsPreferences(
+        loaded: true,
+        autoPickSourceEnabled: true,
+        webStreamsEnabled: false,
+        autoPickAudio: AutoPickAudio.dubOnly,
+      ),
+      releases: const [bad, _autoPickDub1080],
+      failureCounts: {releasePlaybackFormatKey(bad)!: 1},
+    );
+    await _pumpUntilFound(tester, find.text('AUTO PICK PLAYER OPENED'));
+    expect(probe.launch?.selectedRelease.infoHash, _autoPickDub1080.infoHash);
+  });
+
   testWidgets('Auto Pick honors quality priority while keeping audio strict', (
     tester,
   ) async {
@@ -6408,8 +8335,8 @@ void main() {
     );
     await _pumpUntilFound(tester, find.text('No playable stream found'));
 
-    await tester.tap(find.text('Back'));
-    await tester.tap(find.text('Back'));
+    await tester.tap(find.byIcon(Icons.arrow_back_rounded).first);
+    await tester.tap(find.byIcon(Icons.arrow_back_rounded).first);
     await tester.pumpAndSettle();
 
     expect(find.text('DETAILS 99013'), findsOneWidget);
@@ -6732,6 +8659,9 @@ Future<_DirectTorrentProbe> _pumpDirectTorrentScenario(
   bool autoPick = false,
   bool directTorrentSupported = true,
   bool offlineDownloadsEnabled = true,
+  Object? directError,
+  DirectTorrentCapability? capability,
+  ReleaseSource source = const _FakeReleaseSource(),
 }) async {
   FlutterSecureStorage.setMockInitialValues({});
   await tester.binding.setSurfaceSize(const Size(1920, 1080));
@@ -6780,9 +8710,7 @@ Future<_DirectTorrentProbe> _pumpDirectTorrentScenario(
     ProviderScope(
       overrides: [
         settingsPreferencesProvider.overrideWith((_) => probe.settings),
-        configuredReleaseSourceProvider.overrideWithValue(
-          const _FakeReleaseSource(),
-        ),
+        configuredReleaseSourceProvider.overrideWithValue(source),
         addonStoreProvider.overrideWithValue(_NoopAddonStore()),
         webStreamAggregatorProvider.overrideWithValue(_FixedWebAggregator([])),
         libraryEpisodeSourceServiceProvider.overrideWithValue(
@@ -6800,13 +8728,14 @@ Future<_DirectTorrentProbe> _pumpDirectTorrentScenario(
         ),
         directTorrentCapabilityReaderProvider.overrideWithValue(
           () async => directTorrentSupported
-              ? _supportedDirectTorrentCapability
+              ? capability ?? _supportedDirectTorrentCapability
               : const DirectTorrentCapability.unsupported(),
         ),
         directTorrentStreamResolverFactoryProvider.overrideWithValue(({
           required source,
         }) {
           probe.factoryCalls++;
+          if (directError != null) return _ErrorResolver(directError);
           return const _DirectReadyResolver();
         }),
       ],
@@ -6815,6 +8744,91 @@ Future<_DirectTorrentProbe> _pumpDirectTorrentScenario(
   );
   await tester.pump();
   return probe;
+}
+
+Future<void> _pumpSourceSetupScenario(
+  WidgetTester tester,
+  _SourceSetupWebAggregator aggregator, {
+  bool autoPlay = false,
+  ReleaseSource? releaseSource,
+}) async {
+  await tester.binding.setSurfaceSize(const Size(960, 540));
+  addTearDown(() => tester.binding.setSurfaceSize(null));
+  final router = GoRouter(
+    initialLocation: '/resolve',
+    routes: [
+      GoRoute(
+        path: '/resolve',
+        builder: (_, _) => ResolveEpisodeScreen(
+          episode: EpisodeReference(
+            anilistMediaId: 42009,
+            title: 'Source setup fixture',
+            episode: 1,
+            autoPlay: autoPlay,
+          ),
+        ),
+      ),
+      GoRoute(
+        path: '/settings/marketplace',
+        builder: (context, _) => Scaffold(
+          body: Column(
+            children: [
+              const Text('SOURCE SETUP OPENED'),
+              TextButton(
+                onPressed: () => context.pop(),
+                child: const Text('Done setting up'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ],
+  );
+  addTearDown(router.dispose);
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [
+        settingsPreferencesProvider.overrideWith(
+          (_) => _ResolveSettingsController(
+            const SettingsPreferences(loaded: true),
+          ),
+        ),
+        configuredReleaseSourceProvider.overrideWithValue(releaseSource),
+        webStreamAggregatorProvider.overrideWithValue(aggregator),
+        libraryEpisodeSourceServiceProvider.overrideWithValue(
+          _FixedLibraryEpisodeSourceService(const [], connected: false),
+        ),
+        seriesPreferencesReaderProvider.overrideWithValue(
+          (_) async => const SeriesPlaybackPreferences(),
+        ),
+        resolveDeviceProfileReaderProvider.overrideWithValue(
+          () async => const TvDeviceProfile.unknown(),
+        ),
+        resolveFailureCountsReaderProvider.overrideWithValue(
+          (_) async => const {},
+        ),
+      ],
+      child: MaterialApp.router(theme: AppTheme.dark, routerConfig: router),
+    ),
+  );
+  await tester.pump();
+}
+
+class _SourceSetupWebAggregator extends WebStreamAggregator {
+  _SourceSetupWebAggregator() : super(AddonStore(TetoTvDatabase.instance));
+
+  WebStreamSearchProgress progress = const WebStreamSearchProgress();
+  Future<void>? gate;
+  int searches = 0;
+
+  @override
+  Stream<WebStreamSearchProgress> searchIncrementally(
+    EpisodeReference episode,
+  ) async* {
+    searches++;
+    if (gate case final pending?) await pending;
+    yield progress;
+  }
 }
 
 class _ResolveSettingsController extends SettingsPreferencesController {
@@ -6953,6 +8967,7 @@ Future<_AutoPickProbe> _pumpAutoPickScenario(
   LibraryEpisodeSourceService? libraryService,
   LibraryPlaybackRouteOpener? libraryPlaybackOpener,
   bool autoPlay = false,
+  Map<String, int> failureCounts = const {},
 }) async {
   FlutterSecureStorage.setMockInitialValues({
     DebridService.realDebrid.tokenStorageKey: 'valid-auto-pick-token',
@@ -7004,7 +9019,7 @@ Future<_AutoPickProbe> _pumpAutoPickScenario(
           () async => const TvDeviceProfile.unknown(),
         ),
         resolveFailureCountsReaderProvider.overrideWithValue(
-          (_) async => const {},
+          (_) async => failureCounts,
         ),
         webStreamAggregatorProvider.overrideWithValue(
           webAggregator ?? _FixedWebAggregator(webStreams),
@@ -7563,6 +9578,18 @@ class _ForegroundBudgetWebAggregator extends WebStreamAggregator {
   }
 }
 
+class _ControlledWebAggregator extends WebStreamAggregator {
+  _ControlledWebAggregator() : super(AddonStore(TetoTvDatabase.instance));
+
+  final progress = StreamController<WebStreamSearchProgress>();
+
+  @override
+  Stream<WebStreamSearchProgress> watchSearchIncrementally(
+    EpisodeReference episode, {
+    bool refresh = false,
+  }) => progress.stream;
+}
+
 class _ProgressiveWebAggregator extends WebStreamAggregator {
   _ProgressiveWebAggregator({
     required this.first,
@@ -7669,5 +9696,6 @@ class _NoopAddonStore extends AddonStore {
     Object error, {
     String? stage,
     String? reason,
+    bool reportIncident = true,
   }) async => ProviderHealth(providerId: id);
 }

@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:anime_tv/core/platform/platform_capabilities.dart';
+import 'package:anime_tv/features/downloads/data/offline_download_locations.dart';
 import 'package:anime_tv/features/downloads/data/hls_offline_download_transfer_client.dart';
 import 'package:anime_tv/features/downloads/domain/download_job.dart';
 import 'package:path/path.dart' as path;
@@ -19,10 +21,37 @@ class OfflineDownloadStorageException implements Exception {
 
 /// Owns all filesystem paths used by persistent episode downloads.
 class OfflineDownloadStorage {
-  OfflineDownloadStorage({OfflineDownloadRootResolver? resolveRoot})
-    : _resolveRoot = resolveRoot ?? _applicationSupportRoot;
+  OfflineDownloadStorage({
+    OfflineDownloadRootResolver? resolveRoot,
+    OfflineDownloadLocations? locations,
+  }) : _resolveRoot = resolveRoot ?? _applicationSupportRoot,
+       _locations =
+           locations ??
+           (resolveRoot == null && PlatformCapabilities.windows
+               ? OfflineDownloadLocations.instance
+               : null);
 
   final OfflineDownloadRootResolver _resolveRoot;
+  final OfflineDownloadLocations? _locations;
+
+  Future<void> initializeLocation() async => _locations?.load();
+
+  Future<String> currentDirectory() async {
+    await initializeLocation();
+    return _locations?.roots[_locations.active] ?? (await root()).path;
+  }
+
+  Future<void> chooseDirectory(Directory directory) async {
+    final locations = _locations;
+    if (locations == null) {
+      throw UnsupportedError(
+        'Custom download folders are not available on this platform.',
+      );
+    }
+    await locations.choose(directory);
+  }
+
+  Future<void> useDefaultDirectory() async => _locations?.useDefault();
 
   static Future<Directory> _applicationSupportRoot() async {
     final support = await getApplicationSupportDirectory();
@@ -49,7 +78,9 @@ class OfflineDownloadStorage {
         : safeJob.substring(0, safeJob.length.clamp(1, 64));
     final mediaId = request.anilistMediaId.toString().padLeft(10, '0');
     final episode = request.episode.toString().padLeft(4, '0');
-    return 'shows/anilist-$mediaId/season-0001/'
+    final location = _locations?.active;
+    final prefix = location == null ? '' : 'locations/$location/';
+    return '${prefix}shows/anilist-$mediaId/season-0001/'
         'episode-$episode/$boundedJob/media.$extension';
   }
 
@@ -57,14 +88,25 @@ class OfflineDownloadStorage {
 
   Future<File> partFile(DownloadJob job) => resolveFile(job.partRelativePath);
 
+  Future<bool> locationAvailable(String relativePath) async {
+    _validateRelativePath(relativePath);
+    try {
+      await _target(relativePath);
+      return true;
+    } on OfflineDownloadStorageException catch (error) {
+      if (error.code == 'missing_location' ||
+          error.code == 'location_unavailable') {
+        return false;
+      }
+      rethrow;
+    }
+  }
+
   Future<File> resolveFile(String relativePath) async {
     _validateRelativePath(relativePath);
-    final base = await root();
+    final (base, artifact) = await _target(relativePath);
     final resolved = path.normalize(
-      path.join(
-        base.absolute.path,
-        relativePath.replaceAll('/', path.separator),
-      ),
+      path.join(base.absolute.path, artifact.replaceAll('/', path.separator)),
     );
     if (!path.isWithin(base.absolute.path, resolved)) {
       throw const OfflineDownloadStorageException(
@@ -72,7 +114,49 @@ class OfflineDownloadStorage {
         'The download path leaves app-private storage.',
       );
     }
+    await _rejectLinks(base, resolved);
     return File(resolved);
+  }
+
+  Future<(Directory, String)> _target(String relativePath) async {
+    final normalized = relativePath.replaceAll('\\', '/');
+    if (!normalized.startsWith('locations/')) return (await root(), normalized);
+    await initializeLocation();
+    final segments = normalized.split('/');
+    final configured = segments.length > 2
+        ? _locations?.roots[segments[1]]
+        : null;
+    if (configured == null) {
+      throw const OfflineDownloadStorageException(
+        'missing_location',
+        'This download folder is no longer configured.',
+      );
+    }
+    final directory = Directory(configured);
+    if (!await directory.exists()) {
+      throw const OfflineDownloadStorageException(
+        'location_unavailable',
+        'The download drive or folder is unavailable. Reconnect it and retry.',
+      );
+    }
+    return (directory, segments.skip(2).join('/'));
+  }
+
+  Future<void> _rejectLinks(Directory base, String destination) async {
+    var current = base.path;
+    for (final segment in [
+      '',
+      ...path.split(path.relative(destination, from: base.path)),
+    ]) {
+      if (segment.isNotEmpty) current = path.join(current, segment);
+      if (await FileSystemEntity.type(current, followLinks: false) ==
+          FileSystemEntityType.link) {
+        throw const OfflineDownloadStorageException(
+          'unsafe_path',
+          'Download paths cannot contain symbolic links.',
+        );
+      }
+    }
   }
 
   Future<File> preparePartFile(DownloadJob job) async {
@@ -133,10 +217,10 @@ class OfflineDownloadStorage {
   }
 
   Future<void> deleteJobFiles(DownloadJob job) async {
+    final (base, _) = await _target(job.relativePath);
     final partial = await partFile(job);
     if (_isHlsJob(job)) {
       final segmentDirectory = hlsSegmentDirectoryForPartialFile(partial);
-      final base = await root();
       final target = path.normalize(segmentDirectory.absolute.path);
       if (path.isWithin(base.absolute.path, target) &&
           await FileSystemEntity.type(target, followLinks: false) ==
@@ -147,7 +231,7 @@ class OfflineDownloadStorage {
     final progressiveValidator = File('${partial.path}.validator');
     for (final file in [partial, progressiveValidator, await finalFile(job)]) {
       if (await file.exists()) await file.delete();
-      await _deleteEmptyParents(file.parent);
+      await _deleteEmptyParents(file.parent, base);
     }
   }
 
@@ -243,29 +327,48 @@ class OfflineDownloadStorage {
   }
 
   Future<void> deleteRelativeArtifact(String relativePath) async {
+    final (base, _) = await _target(relativePath);
     final file = await resolveFile(relativePath);
     if (await file.exists()) await file.delete();
-    await _deleteEmptyParents(file.parent);
+    await _deleteEmptyParents(file.parent, base);
   }
 
   Future<int> usedBytes() async {
-    final base = await root();
+    await initializeLocation();
+    final roots = [
+      await root(),
+      for (final value in _locations?.roots.values ?? <String>[])
+        Directory(value),
+    ];
     var total = 0;
-    await for (final entity in base.list(recursive: true, followLinks: false)) {
-      if (entity is File) {
-        try {
-          total += await entity.length();
-        } on FileSystemException {
-          // A concurrent cancel/delete may remove a file between listing and
-          // stat. The next refresh will report the exact total.
+    for (final base in roots) {
+      try {
+        if (!await base.exists()) continue;
+        if (await FileSystemEntity.type(base.path, followLinks: false) ==
+            FileSystemEntityType.link) {
+          continue;
         }
+        await for (final entity in base.list(
+          recursive: true,
+          followLinks: false,
+        )) {
+          if (entity is File) {
+            try {
+              total += await entity.length();
+            } on FileSystemException {
+              // Concurrent deletion can remove a file between listing and stat.
+            }
+          }
+        }
+      } on FileSystemException {
+        // A removable drive can disappear after exists() or during enumeration.
+        // Size is best effort; one drive must not hide the rest of the queue.
       }
     }
     return total;
   }
 
-  Future<void> _deleteEmptyParents(Directory directory) async {
-    final base = await root();
+  Future<void> _deleteEmptyParents(Directory directory, Directory base) async {
     var current = directory;
     while (path.isWithin(base.path, current.path) &&
         current.path != base.path) {
@@ -289,7 +392,13 @@ void _validateRelativePath(String value) {
   if (normalized.isEmpty ||
       normalized.startsWith('/') ||
       RegExp(r'^[A-Za-z]:').hasMatch(normalized) ||
-      segments.any((segment) => segment.isEmpty || segment == '..')) {
+      segments.any(
+        (segment) =>
+            segment.isEmpty ||
+            segment == '..' ||
+            segment == '.' ||
+            RegExp(r'[\x00-\x1f:*?"<>|]').hasMatch(segment),
+      )) {
     throw OfflineDownloadStorageException(
       'unsafe_path',
       'Invalid app-relative download path: $value',

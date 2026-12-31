@@ -5,7 +5,8 @@ param(
     [switch]$RequireResolvedBinaries,
     [string]$ResolvedBinaryDirectory = "",
     [string]$BundlePath = "",
-    [string]$ReleaseTag = ""
+    [string]$ReleaseTag = "",
+    [string]$SourceSnapshotBundle = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -159,7 +160,7 @@ function Test-NativeSourceBundle([string]$Path) {
                 $name.StartsWith('/') -or
                 $name.Contains('\') -or
                 $name -match '(^|/)\.\.(/|$)' -or
-                $name -notmatch '^(?:sources/|licenses/|[^/]+$)'
+                $name -notmatch '^(?:sources/|licenses/|torrent_cache/|[^/]+$)'
             ) {
                 $bundleFailures.Add("Unsafe or unexpected archive path: $name")
             }
@@ -194,6 +195,18 @@ function Test-NativeSourceBundle([string]$Path) {
         foreach ($name in $actualLicenseNames) {
             if ($expectedLicenseNames -cnotcontains $name) {
                 $bundleFailures.Add("Unexpected license entry: $name")
+            }
+        }
+
+        $expectedCacheNames = @($script:manifest.build.cacheExtensionFiles | ForEach-Object path)
+        $actualCacheNames = @($entryNames | Where-Object { $_.StartsWith('torrent_cache/') })
+        if (@(Compare-Object $expectedCacheNames $actualCacheNames).Count -ne 0) {
+            $bundleFailures.Add('Bounded-cache source files differ from the exact manifest allowlist')
+        }
+        foreach ($source in $script:manifest.build.cacheExtensionFiles) {
+            $entry = $archive.GetEntry([string]$source.path)
+            if ($null -eq $entry -or (Get-ZipEntrySha256 $entry) -cne [string]$source.sha256) {
+                $bundleFailures.Add("Bounded-cache source digest mismatch: $($source.path)")
             }
         }
 
@@ -233,6 +246,15 @@ function Test-NativeSourceBundle([string]$Path) {
                     $bundleFailures.Add("Bundled build provenance uses a different build script")
                 }
                 $bundledOutputText = @($bundledProvenance.outputChecksums) -join "`n"
+                if ($bundledProvenance.cacheExtensionSha256 -cne $script:manifest.build.cacheExtensionSha256) {
+                    $bundleFailures.Add('Native build provenance uses different bounded-cache sources')
+                }
+                if ($bundledProvenance.reuseEvidenceSha256) {
+                    $reuse = $archive.GetEntry('REUSED_NATIVE_INPUT_PROVENANCE.json')
+                    if ($null -eq $reuse -or (Get-ZipEntrySha256 $reuse) -cne $bundledProvenance.reuseEvidenceSha256) {
+                        $bundleFailures.Add('Reused native input provenance is missing or changed')
+                    }
+                }
                 foreach ($artifact in $script:manifest.binaryArtifacts) {
                     if (-not $bundledOutputText.Contains("$($artifact.sha256)  $($artifact.fileName)")) {
                         $bundleFailures.Add("Bundled build provenance does not bind $($artifact.fileName)")
@@ -357,6 +379,10 @@ Test-FileText "android/app/build.gradle.kts" "TETOTV_NATIVE_ARTIFACT_DIR"
 Test-FileText "android/app/build.gradle.kts" "selfBuiltLibtorrentArtifacts"
 Test-FileText "tool/native/build_native_playback.sh" "build_libmpv"
 Test-FileText "tool/native/build_native_playback.sh" "build_libtorrent4j"
+foreach ($source in $manifest.build.cacheExtensionFiles) {
+    Test-Condition ([string]$source.path -match '^torrent_cache/(?:tests/)?[A-Za-z0-9_.-]+$') 'Unsafe bounded-cache source path'
+    Test-Hash (Join-Path $repoRoot "tool/native/$($source.path)") $source.sha256 $source.path
+}
 $pubspecText = Get-Content -Raw -LiteralPath (Join-Path $repoRoot "pubspec.yaml")
 
 foreach ($license in $manifest.licenseAssets) {
@@ -451,6 +477,7 @@ if ($null -ne $resolvedProvenance) {
         Test-Condition ($provenance.selfBuilt -eq $true) "Native build provenance does not assert selfBuilt=true"
         Test-Condition ([string]$provenance.buildScriptSha256 -ceq [string]$manifest.build.scriptSha256) "Native build provenance was produced by a different build script"
         $provenanceOutputText = @($provenance.outputChecksums) -join "`n"
+        Test-Condition ($provenance.cacheExtensionSha256 -ceq $manifest.build.cacheExtensionSha256) 'Resolved provenance uses different bounded-cache sources'
         foreach ($artifact in $manifest.binaryArtifacts) {
             Test-Condition $provenanceOutputText.Contains("$($artifact.sha256)  $($artifact.fileName)") "Native build provenance does not bind $($artifact.fileName)"
         }
@@ -484,8 +511,8 @@ if (-not [string]::IsNullOrWhiteSpace($BundlePath)) {
 
 if (-not $StageBundle) { exit 0 }
 
-if ($ReleaseTag -notmatch '^v(?:1|2)\.\d+\.\d+$') {
-    throw "-StageBundle requires -ReleaseTag in Public v1.x.y or Beta v2.x.y form."
+if ($ReleaseTag -notmatch '^v(?:0\.[1-9]\d*|1\.\d+(?:\.\d+)?|2\.\d+\.\d+)$') {
+    throw "-StageBundle requires Public v1.x/pre-launch v0.x or Beta v1.x.y/legacy v2.x.y form."
 }
 
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
@@ -508,6 +535,7 @@ Copy-Item -LiteralPath $manifestPath -Destination $outputFull
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\NATIVE_PLAYBACK_REDISTRIBUTION.md") -Destination $outputFull
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\DIRECT_TORRENT_STREAMING.md") -Destination $outputFull
 Copy-Item -LiteralPath (Join-Path $repoRoot "tool\native\build_native_playback.sh") -Destination (Join-Path $outputFull "BUILD_NATIVE_PLAYBACK.sh")
+Copy-Item -LiteralPath (Join-Path $repoRoot "tool\native\torrent_cache") -Destination (Join-Path $outputFull "torrent_cache") -Recurse
 $provenanceSource = if (-not [string]::IsNullOrWhiteSpace($ResolvedBinaryDirectory)) {
     Join-Path $ResolvedBinaryDirectory "NATIVE_BUILD_PROVENANCE.json"
 } else {
@@ -517,11 +545,46 @@ if (-not (Test-Path -LiteralPath $provenanceSource -PathType Leaf)) {
     throw "Cannot stage native source bundle without NATIVE_BUILD_PROVENANCE.json."
 }
 Copy-Item -LiteralPath $provenanceSource -Destination $outputFull
+if (Test-Path -LiteralPath (Join-Path (Split-Path $provenanceSource -Parent) 'REUSED_NATIVE_INPUT_PROVENANCE.json')) {
+    Copy-Item -LiteralPath (Join-Path (Split-Path $provenanceSource -Parent) 'REUSED_NATIVE_INPUT_PROVENANCE.json') -Destination $outputFull
+}
 foreach ($license in $manifest.licenseAssets) {
     Copy-Item -LiteralPath (Join-Path $repoRoot $license.path) -Destination $licenseDir
 }
 
 $resolvedRefs = [System.Collections.Generic.List[object]]::new()
+$reusedArchive = $null
+$reusedRecords = @{}
+if ($SourceSnapshotBundle) {
+    $reusedArchive = [IO.Compression.ZipFile]::OpenRead([IO.Path]::GetFullPath($SourceSnapshotBundle))
+    $sourceManifest = Read-ZipEntryText ($reusedArchive.GetEntry('native_playback_manifest.json')) | ConvertFrom-Json
+    foreach ($field in @('sourceRoots', 'libmpvDeclaredDependencyRefs', 'sourceArchives')) {
+        if (($sourceManifest.$field | ConvertTo-Json -Depth 12 -Compress) -cne ($manifest.$field | ConvertTo-Json -Depth 12 -Compress)) {
+            throw "Cached native source inputs differ: $field"
+        }
+    }
+    $records = Read-ZipEntryText ($reusedArchive.GetEntry('RESOLVED_SOURCE_REFS.json')) | ConvertFrom-Json
+    foreach ($record in $records) {
+        if ($reusedRecords.ContainsKey($record.id) -or $record.archive -notmatch '^[A-Za-z0-9_.-]+$' -or $record.sha256 -notmatch '^[0-9a-f]{64}$') {
+            throw 'Invalid cached source snapshot record.'
+        }
+        $entry = $reusedArchive.GetEntry("sources/$($record.archive)")
+        if ($null -eq $entry -or (Get-ZipEntrySha256 $entry) -cne $record.sha256) { throw 'Cached source snapshot failed its hash check.' }
+        $reusedRecords[$record.id] = $record
+    }
+    $expectedCount = @($manifest.sourceRoots).Count + @($manifest.libmpvDeclaredDependencyRefs).Count + @($manifest.sourceArchives).Count
+    if ($reusedRecords.Count -ne $expectedCount) { throw 'Cached native source count differs.' }
+}
+
+function Copy-CachedSource($Record) {
+    $entry = $script:reusedArchive.GetEntry("sources/$($Record.archive)")
+    $destination = Join-Path $script:sourceDir $Record.archive
+    $inputStream = $entry.Open()
+    $outputStream = [IO.File]::Open($destination, [IO.FileMode]::CreateNew)
+    try { $inputStream.CopyTo($outputStream) } finally { $outputStream.Dispose(); $inputStream.Dispose() }
+    if ($Record.archive.EndsWith('.zip')) { Assert-ArchiveBuildScriptsUseLf $destination $Record.id }
+    $script:resolvedRefs.Add($Record)
+}
 function Assert-ArchiveBuildScriptsUseLf([string]$ArchivePath, [string]$Id) {
     $sourceArchive = [IO.Compression.ZipFile]::OpenRead($ArchivePath)
     try {
@@ -557,6 +620,13 @@ function Assert-ArchiveBuildScriptsUseLf([string]$ArchivePath, [string]$Id) {
 }
 
 function Export-GitSnapshot([string]$Id, [string]$Repository, [string]$Ref, [bool]$Immutable) {
+    if ($null -ne $script:reusedArchive) {
+        $record = $script:reusedRecords[$Id]
+        if ($null -eq $record -or $record.repository -cne $Repository -or $record.requestedRef -cne $Ref -or $record.immutableInput -ne $Immutable -or
+            ($Immutable -and $record.resolvedCommit -cne $Ref)) { throw "Cached source identity differs: $Id" }
+        Copy-CachedSource $record
+        return
+    }
     $checkout = Join-Path $script:checkoutDir $Id
     if ($Immutable) {
         & git clone --quiet --no-checkout $Repository $checkout
@@ -597,6 +667,13 @@ foreach ($source in $manifest.libmpvDeclaredDependencyRefs) {
 }
 
 foreach ($archive in $manifest.sourceArchives) {
+    if ($null -ne $reusedArchive) {
+        $record = $reusedRecords[$archive.id]
+        if ($null -eq $record -or $record.repository -cne $archive.url -or $record.sha256 -cne $archive.sha256) { throw 'Cached source distribution identity differs.' }
+        Copy-CachedSource $record
+        if ((Get-Item -LiteralPath (Join-Path $sourceDir $record.archive)).Length -ne $archive.size) { throw 'Cached source distribution size differs.' }
+        continue
+    }
     $destination = Join-Path $sourceDir $archive.fileName
     $temporary = "$destination.download"
     if (Test-Path -LiteralPath $temporary) {
@@ -623,6 +700,7 @@ foreach ($archive in $manifest.sourceArchives) {
     }
 }
 
+if ($null -ne $reusedArchive) { $reusedArchive.Dispose() }
 $resolvedRefs | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 -LiteralPath (Join-Path $outputFull "RESOLVED_SOURCE_REFS.json")
 $hashLines = Get-ChildItem -Path $sourceDir -File | Sort-Object Name | ForEach-Object {
     "{0}  sources/{1}" -f (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant(), $_.Name

@@ -1,4 +1,5 @@
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/core/tv/interaction_sound_scope.dart';
 import 'package:anime_tv/core/tv/tv_shortcuts.dart';
@@ -7,6 +8,56 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('a control attached to an already-focused input keeps its ring', (
+    tester,
+  ) async {
+    final focus = FocusNode();
+    final useButton = ValueNotifier(false);
+    addTearDown(focus.dispose);
+    addTearDown(useButton.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.dark,
+        home: Scaffold(
+          body: Center(
+            child: ValueListenableBuilder<bool>(
+              valueListenable: useButton,
+              builder: (_, button, _) => button
+                  ? TvFocusable(
+                      focusNode: focus,
+                      onPressed: () {},
+                      child: const SizedBox(width: 240, height: 52),
+                    )
+                  : TextField(
+                      focusNode: focus,
+                      autofocus: true,
+                      readOnly: true,
+                    ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(focus.hasPrimaryFocus, isTrue);
+    useButton.value = true;
+    await tester.pumpAndSettle();
+    expect(focus.hasPrimaryFocus, isTrue);
+    final outline =
+        tester
+                .widget<AnimatedContainer>(
+                  find.descendant(
+                    of: find.byType(TvFocusable),
+                    matching: find.byType(AnimatedContainer),
+                  ),
+                )
+                .foregroundDecoration!
+            as BoxDecoration;
+    expect(outline.border!.top.color, AppColors.focusRing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('focus ring uses bright Teto red with dark contrast keylines', (
     tester,
   ) async {
@@ -32,6 +83,8 @@ void main() {
     final decoration = animated.decoration! as BoxDecoration;
     final foreground = animated.foregroundDecoration! as BoxDecoration;
     expect(foreground.border!.top.color, AppColors.focusRing);
+    expect(foreground.border!.top.strokeAlign, BorderSide.strokeAlignInside);
+    expect(foreground.color, Colors.transparent);
     expect(decoration.boxShadow, hasLength(2));
     expect(decoration.boxShadow!.last.color, AppColors.focusGlow);
     expect(
@@ -40,7 +93,36 @@ void main() {
     );
   });
 
-  testWidgets('artwork focus can glow without a dark contrast keyline', (
+  testWidgets('pressing a TV control keeps its interior unchanged', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TvFocusable(
+            autofocus: true,
+            onPressed: () {},
+            child: const SizedBox(width: 120, height: 60),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    final gesture = await tester.startGesture(
+      tester.getCenter(find.byType(TvFocusable)),
+    );
+    await tester.pump();
+    final foreground =
+        tester
+                .widget<AnimatedContainer>(find.byType(AnimatedContainer))
+                .foregroundDecoration!
+            as BoxDecoration;
+    expect(foreground.color, Colors.transparent);
+    expect(foreground.border!.top.color, AppColors.focusRing);
+    await gesture.up();
+  });
+
+  testWidgets('artwork focus stays outside without obscuring image edges', (
     tester,
   ) async {
     await tester.pumpWidget(
@@ -50,6 +132,7 @@ void main() {
           body: TvFocusable(
             autofocus: true,
             showFocusContrastKeyline: false,
+            focusRingOutside: true,
             onPressed: () {},
             child: const SizedBox(width: 52, height: 52),
           ),
@@ -66,6 +149,13 @@ void main() {
     expect(decoration.boxShadow, hasLength(1));
     expect(decoration.boxShadow!.single.color, AppColors.focusGlow);
     expect(foreground.border!.top.color, AppColors.focusRing);
+    expect(foreground.border!.top.strokeAlign, BorderSide.strokeAlignOutside);
+    expect(foreground.border!.dimensions, EdgeInsets.zero);
+    expect(tester.getSize(find.byType(TvFocusable)), const Size(52, 52));
+    expect(
+      tester.getRect(find.byType(TvFocusable)).width,
+      greaterThanOrEqualTo(52),
+    );
     final darkKeylines = tester
         .widgetList<DecoratedBox>(
           find.descendant(
@@ -167,7 +257,7 @@ void main() {
     expect(foreground.border!.top.color, AppColors.focusRing);
   });
 
-  testWidgets('touch press keeps activation and uses the shared red state', (
+  testWidgets('touch press keeps activation and uses an outer red ring', (
     tester,
   ) async {
     var calls = 0;
@@ -193,22 +283,161 @@ void main() {
     );
     final foreground = pressed.foregroundDecoration! as BoxDecoration;
     expect(foreground.border!.top.color, AppColors.focusRing);
+    expect(
+      tester.widget<AnimatedScale>(find.byType(AnimatedScale)).scale,
+      .985,
+    );
+    expect(foreground.color, Colors.transparent);
 
     await touch.up();
     await tester.pump();
     expect(calls, 1);
   });
 
-  test('shared Material controls use dark-red idle and bright-red focus', () {
-    final style = AppTheme.dark.outlinedButtonTheme.style!;
-    expect(style.backgroundColor!.resolve({}), AppColors.selectableSurface);
-    expect(
-      style.backgroundColor!.resolve({WidgetState.hovered}),
-      AppColors.selectableSurfaceHover,
+  testWidgets('remote focus clears a stationary pointer hover highlight', (
+    tester,
+  ) async {
+    final header = FocusNode(debugLabel: 'section.header');
+    final control = FocusNode(debugLabel: 'section.control');
+    addTearDown(header.dispose);
+    addTearDown(control.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TvShortcuts(
+          child: Scaffold(
+            body: Column(
+              children: [
+                TvFocusable(
+                  key: const ValueKey('header'),
+                  focusNode: header,
+                  onPressed: () {},
+                  child: const SizedBox(width: 200, height: 60),
+                ),
+                TvFocusable(
+                  key: const ValueKey('control'),
+                  focusNode: control,
+                  onPressed: () {},
+                  child: const SizedBox(width: 200, height: 60),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
+    final headerDetector = tester.widget<FocusableActionDetector>(
+      find.descendant(
+        of: find.byKey(const ValueKey('header')),
+        matching: find.byType(FocusableActionDetector),
+      ),
+    );
+    Color ring(String key) =>
+        (tester
+                    .widget<AnimatedContainer>(
+                      find.descendant(
+                        of: find.byKey(ValueKey(key)),
+                        matching: find.byType(AnimatedContainer),
+                      ),
+                    )
+                    .foregroundDecoration!
+                as BoxDecoration)
+            .border!
+            .top
+            .color;
+
+    headerDetector.onShowHoverHighlight!(true);
+    await tester.pumpAndSettle();
+    expect(header.hasPrimaryFocus, isTrue);
+    expect(ring('header'), AppColors.focusRing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    expect(control.hasPrimaryFocus, isTrue);
+    expect(ring('header'), Colors.transparent);
+    expect(ring('control'), AppColors.focusRing);
+    // Moving the pointer back still selects the header normally.
+    headerDetector.onShowHoverHighlight!(false);
+    headerDetector.onShowHoverHighlight!(true);
+    await tester.pumpAndSettle();
+    expect(header.hasPrimaryFocus, isTrue);
+    expect(ring('control'), Colors.transparent);
+  });
+
+  testWidgets('remote press is distinct from focused idle state', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.dark,
+        home: Scaffold(
+          body: TvFocusable(
+            autofocus: true,
+            onPressed: () {},
+            onLongPress: () {},
+            child: const SizedBox(width: 100, height: 60),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(
+      tester.widget<AnimatedScale>(find.byType(AnimatedScale)).scale,
+      greaterThan(1),
+    );
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.select);
+    await tester.pump();
+    expect(
+      tester.widget<AnimatedScale>(find.byType(AnimatedScale)).scale,
+      .985,
+    );
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.select);
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(
+      tester.widget<AnimatedScale>(find.byType(AnimatedScale)).scale,
+      greaterThan(1),
+    );
+  });
+
+  testWidgets(
+    'press-only remote controls show feedback without delaying action',
+    (tester) async {
+      var calls = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark,
+          home: Scaffold(
+            body: TvFocusable(
+              autofocus: true,
+              onPressed: () => calls++,
+              child: const SizedBox(width: 100, height: 60),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.select);
+      await tester.pump();
+      expect(
+        tester.widget<AnimatedScale>(find.byType(AnimatedScale)).scale,
+        .985,
+      );
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.select);
+      await tester.pump();
+      expect(
+        tester.widget<AnimatedScale>(find.byType(AnimatedScale)).scale,
+        greaterThan(1),
+      );
+      expect(calls, 1);
+    },
+  );
+
+  test('shared Material controls use neutral cards and accent focus', () {
+    final style = AppTheme.dark.outlinedButtonTheme.style!;
+    final fill = TetoBoxStyle.fill(AppThemePalette.defaults);
+    expect(style.backgroundColor!.resolve({}), fill);
+    expect(style.backgroundColor!.resolve({WidgetState.hovered}), fill);
     expect(
       style.side!.resolve({WidgetState.focused})!.color,
-      AppColors.focusRing,
+      AppThemePalette.defaults.accentBright,
     );
   });
 

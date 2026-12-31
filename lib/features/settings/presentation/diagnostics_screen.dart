@@ -1,3 +1,5 @@
+import 'package:anime_tv/core/widgets/teto_dialog.dart';
+import 'package:anime_tv/core/widgets/teto_confirmation_dialog.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
 import 'dart:async';
 
@@ -8,10 +10,18 @@ import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_status_style.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
+import 'package:anime_tv/core/theme/teto_ui_tokens.dart';
+import 'package:anime_tv/core/widgets/teto_page_header.dart';
+import 'package:anime_tv/core/widgets/teto_browse_status.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:anime_tv/features/settings/application/advanced_diagnostics_context.dart';
+import 'advanced_diagnostics_review.dart';
 
 class DiagnosticsScreen extends StatefulWidget {
   const DiagnosticsScreen({super.key});
@@ -49,6 +59,7 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
             (values[3] as LocalCrashSummaryHistory).droppedOutsideWindow,
         sourceDroppedForCapacity:
             (values[3] as LocalCrashSummaryHistory).droppedForCapacity,
+        sourceExitHistory: (values[3] as LocalCrashSummaryHistory).exitHistory,
       ),
       isTelevision: values[4] as bool,
     );
@@ -64,49 +75,35 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              _DiagnosticsAction(
-                label: 'Back',
-                icon: Icons.arrow_back_rounded,
-                autofocus: true,
-                onPressed: context.pop,
-              ),
-              const SizedBox(width: 16),
-              Expanded(
-                child: LocalizedText(
-                  'Diagnostics',
-                  style: Theme.of(context).textTheme.headlineSmall,
-                ),
-              ),
-              _DiagnosticsAction(
-                label: 'Refresh',
-                icon: Icons.refresh_rounded,
-                onPressed: _refresh,
-              ),
-            ],
+          TetoPageHeader(
+            title: 'Diagnostics',
+            autofocusBack: true,
+            onBack: context.pop,
+            action: _DiagnosticsAction(
+              label: 'Refresh',
+              icon: Icons.refresh_rounded,
+              onPressed: _refresh,
+            ),
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: TetoUiSpace.section),
           Expanded(
             child: FutureBuilder<_DiagnosticsViewData>(
               future: _data,
               builder: (context, snapshot) {
                 if (snapshot.hasError) {
-                  return Center(
-                    child: LocalizedText(
-                      'Diagnostics failed: ${snapshot.error}',
-                    ),
+                  return TetoBrowseError(
+                    title: 'Could not load diagnostics',
+                    message:
+                        'Device information could not be read. Retry, or return to Settings.',
+                    onRetry: _refresh,
+                    onBack: () => Navigator.of(context).maybePop(),
                   );
                 }
                 final data = snapshot.data;
                 if (data == null) {
-                  return Center(
-                    child: CircularProgressIndicator(
-                      color: context.appPalette.accentBright,
-                    ),
-                  );
+                  return const TetoBrowseLoading(title: 'Loading diagnostics');
                 }
-                return _DiagnosticsBody(data: data);
+                return _DiagnosticsBody(data: data, onShareFinished: _refresh);
               },
             ),
           ),
@@ -116,13 +113,14 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
   );
 }
 
-class _DiagnosticsBody extends StatelessWidget {
-  const _DiagnosticsBody({required this.data});
+class _DiagnosticsBody extends ConsumerWidget {
+  const _DiagnosticsBody({required this.data, required this.onShareFinished});
 
   final _DiagnosticsViewData data;
+  final VoidCallback onShareFinished;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final palette = context.appPalette;
     final events = (data.database['diagnosticEvents'] as List? ?? const [])
         .whereType<Map>()
@@ -169,13 +167,17 @@ class _DiagnosticsBody extends StatelessWidget {
                 spacing: 9,
                 runSpacing: 9,
                 children: [
-                  _SendDiagnosticsAction(data: data),
+                  DiagnosticsSendAction(
+                    onDeliveryFinished: onShareFinished,
+                    reportBuilder: () => _advancedReport(data, context),
+                  ),
                   _DiagnosticsAction(
                     label: 'Copy full report',
                     icon: Icons.copy_rounded,
                     onPressed: () async {
+                      final report = await _advancedReport(data, context);
                       await Clipboard.setData(
-                        ClipboardData(text: _reportText(data)),
+                        ClipboardData(text: report.report),
                       );
                       if (!context.mounted) return;
                       ScaffoldMessenger.of(context).showSnackBar(
@@ -191,7 +193,10 @@ class _DiagnosticsBody extends StatelessWidget {
                     label: 'Export full report',
                     icon: Icons.file_download_outlined,
                     onPressed: () async {
-                      final file = await const DiagnosticsExporter().export();
+                      final report = await _advancedReport(data, context);
+                      final file = await const DiagnosticsExporter().export(
+                        report: report.report,
+                      );
                       await Clipboard.setData(ClipboardData(text: file.path));
                       if (!context.mounted) return;
                       ScaffoldMessenger.of(context).showSnackBar(
@@ -224,21 +229,31 @@ class _DiagnosticsBody extends StatelessWidget {
             ),
             _DiagnosticCard(
               title: 'DEVICE',
-              value: '${data.profile.manufacturer} ${data.profile.model}',
-              detail:
-                  'Android ${data.profile.sdk} • ${data.profile.abis.join(', ')}',
+              value: data.profile.displayName,
+              detail: data.profile.systemDescription,
               icon: Icons.devices_rounded,
             ),
             _DiagnosticCard(
               title: 'DISPLAY',
-              value: data.profile.hasHdr ? 'HDR available' : 'SDR display',
+              value:
+                  data.profile.isWindows &&
+                      data.profile.displayProbeStatus != 'available'
+                  ? 'Windows could not check the current display'
+                  : data.profile.hasHdr
+                  ? 'HDR available'
+                  : 'SDR display',
               detail: '${data.profile.displayModes.length} display mode(s)',
               icon: Icons.monitor_rounded,
             ),
             _DiagnosticCard(
               title: 'VIDEO DECODERS',
               value: '${hardwareCodecs.length} hardware format(s)',
-              detail: hardwareCodecs.isEmpty
+              detail:
+                  data.profile.isWindows &&
+                      data.profile.videoProbeStatus != 'available' &&
+                      hardwareCodecs.isEmpty
+                  ? 'Windows could not check decoder support'
+                  : hardwareCodecs.isEmpty
                   ? 'No hardware decoders reported'
                   : hardwareCodecs.join(', '),
               icon: Icons.video_settings_rounded,
@@ -420,30 +435,23 @@ class _PlaybackComparisonCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = context.appPalette;
-    final accent = successful
-        ? const Color(0xFF62D394)
-        : const Color(0xFFFF6B78);
+    final tone = successful ? TetoStatusTone.success : TetoStatusTone.error;
+    final accent = tone.foreground(palette);
     return Semantics(
       label: '$title ${_outcomeLabel(value['finalOutcome'])}',
       child: Container(
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
-          color: palette.selectableSurface,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: accent.withValues(alpha: .72)),
+          color: tone.surface(palette),
+          borderRadius: BorderRadius.circular(TetoUiSpace.surfaceRadius),
+          border: Border.all(color: tone.border(palette)),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
               children: [
-                Icon(
-                  successful
-                      ? Icons.check_circle_outline_rounded
-                      : Icons.error_outline_rounded,
-                  size: 18,
-                  color: accent,
-                ),
+                Icon(tone.icon, size: 18, color: accent),
                 const SizedBox(width: 7),
                 LocalizedText(
                   title,
@@ -605,14 +613,13 @@ IconData _stageIcon(String stage) => switch (stage) {
 };
 
 Color _stageColor(BuildContext context, String stage, Object? status) {
-  if (status == 'failed' || status == 'open_failed') {
-    return const Color(0xFFFF6B78);
-  }
-  if (stage == 'fallback_attempted') return const Color(0xFFFFB85C);
-  if (status == 'working' || status == 'completed') {
-    return const Color(0xFF62D394);
-  }
-  return context.appPalette.accentBright;
+  final tone = switch ((stage, status)) {
+    (_, 'failed' || 'open_failed') => TetoStatusTone.error,
+    ('fallback_attempted', _) => TetoStatusTone.warning,
+    (_, 'working' || 'completed') => TetoStatusTone.success,
+    _ => TetoStatusTone.info,
+  };
+  return tone.foreground(context.appPalette, on: context.appPalette.surface);
 }
 
 String _sourceKindLabel(Object? value) => switch (value) {
@@ -667,53 +674,130 @@ String _timestampLabel(Object? value) {
   return '${timestamp.month}/${timestamp.day} $hour:$minute $period';
 }
 
-class _SendDiagnosticsAction extends StatefulWidget {
-  const _SendDiagnosticsAction({required this.data});
+typedef DiagnosticsClientFactory =
+    ExplicitDiagnosticsReportApi Function(CancelToken cancellation);
+typedef DiagnosticsShareEventSink =
+    Future<void> Function(Map<String, Object?> details);
 
-  final _DiagnosticsViewData data;
+/// Explicit, consent-gated sharing with a cancellable busy state. The factory
+/// and sink also let tests exercise failures without uploading real reports.
+class DiagnosticsSendAction extends StatefulWidget {
+  const DiagnosticsSendAction({
+    super.key,
+    required this.reportBuilder,
+    this.clientFactory,
+    this.eventSink,
+    this.onDeliveryFinished,
+  });
+
+  final FutureOr<ExplicitDiagnosticsReport> Function() reportBuilder;
+  final DiagnosticsClientFactory? clientFactory;
+  final DiagnosticsShareEventSink? eventSink;
+  final VoidCallback? onDeliveryFinished;
 
   @override
-  State<_SendDiagnosticsAction> createState() => _SendDiagnosticsActionState();
+  State<DiagnosticsSendAction> createState() => _DiagnosticsSendActionState();
 }
 
-class _SendDiagnosticsActionState extends State<_SendDiagnosticsAction> {
+class _DiagnosticsSendActionState extends State<DiagnosticsSendAction> {
   bool _sending = false;
+  bool _confirming = false;
+  bool _preparing = false;
+  CancelToken? _cancellation;
+
+  void _record(String outcome, Stopwatch elapsed, {String? reason}) {
+    final details = <String, Object?>{
+      'operation': 'explicit_support_share',
+      'outcome': outcome,
+      'elapsed_ms': elapsed.elapsedMilliseconds,
+      'reason_code': ?reason,
+    };
+    // Storage must never delay the button becoming usable again. This closed
+    // context contains no report body, identities, URLs, or confirmation ID.
+    try {
+      final sink = widget.eventSink;
+      final recorded = sink != null
+          ? sink(details)
+          : TetoTvDatabase.instance.recordDiagnosticEvent(
+              category: 'diagnostic-share',
+              message: 'Explicit support report delivery',
+              details: details,
+            );
+      unawaited(
+        recorded.timeout(const Duration(seconds: 1)).catchError((_) {}).then((
+          _,
+        ) {
+          // A copied report should include the just-recorded result, not the
+          // stale snapshot from before the user pressed Send.
+          if (outcome != 'started' && mounted) {
+            widget.onDeliveryFinished?.call();
+          }
+        }),
+      );
+    } catch (_) {
+      // A diagnostic logger cannot interfere with sharing or cancellation.
+    }
+  }
+
+  @override
+  void dispose() {
+    _cancellation?.cancel();
+    super.dispose();
+  }
 
   Future<void> _send() async {
-    if (_sending) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const LocalizedText('Send diagnostic report?'),
-        content: const LocalizedText(
-          'This posts the complete bounded, redacted technical dump shown in Diagnostics to TetoTV’s private Discord support channel. It includes the app build, device capabilities, player and provider health, performance timings, and the preceding 48 hours of persisted events and crash summaries. Account identity, credentials, watch-room secrets, direct media sources, file paths, and network addresses are excluded.',
-        ),
-        actions: [
-          TextButton(
-            autofocus: true,
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const LocalizedText('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const LocalizedText('Send report'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-    setState(() => _sending = true);
+    if (_sending) {
+      _cancellation?.cancel();
+      return;
+    }
+    if (_confirming) return;
+    _confirming = true;
+    bool? confirmed;
     try {
-      final data = widget.data;
-      final report = ExplicitDiagnosticsReport.fromSnapshot(
-        version: data.version,
-        profile: data.profile,
-        isTelevision: data.isTelevision,
-        diagnostics: data.database,
+      confirmed = await _confirmSend();
+    } finally {
+      _confirming = false;
+    }
+    if (confirmed != true || !mounted) return;
+    final cancellation = CancelToken();
+    _cancellation = cancellation;
+    final elapsed = Stopwatch()..start();
+    setState(() {
+      _sending = true;
+      _preparing = true;
+    });
+    try {
+      // Paint the cancellable state before preparing the bounded snapshot.
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted || cancellation.isCancelled) {
+        throw const DiagnosticsShareException(
+          'Sending was cancelled. Support may have received the report, but delivery was not confirmed.',
+          failure: DiagnosticsShareFailure.cancelled,
+        );
+      }
+      final report = await Future.any<ExplicitDiagnosticsReport>([
+        Future.sync(widget.reportBuilder).timeout(const Duration(seconds: 30)),
+        cancellation.whenCancel.then(
+          (_) => throw const DiagnosticsShareException(
+            'Report preparation was cancelled. Nothing was sent.',
+            failure: DiagnosticsShareFailure.cancelled,
+          ),
+        ),
+      ]);
+      if (!mounted || cancellation.isCancelled) return;
+      validateAdvancedDiagnosticsExport(report.report);
+      final approved = await showTetoDialog<bool>(
+        context: context,
+        builder: (_) => AdvancedDiagnosticsReview(report: report.report),
       );
-      final acknowledgement = await ExplicitDiagnosticsReportClient().send(
-        report,
-      );
+      if (!mounted || cancellation.isCancelled || approved != true) return;
+      setState(() => _preparing = false);
+      _record('started', elapsed);
+      final client =
+          widget.clientFactory?.call(cancellation) ??
+          ExplicitDiagnosticsReportClient(cancelToken: cancellation);
+      final acknowledgement = await client.send(report);
+      _record(acknowledgement.duplicate ? 'duplicate' : 'confirmed', elapsed);
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -725,11 +809,13 @@ class _SendDiagnosticsActionState extends State<_SendDiagnosticsAction> {
         ),
       );
     } on DiagnosticsShareException catch (error) {
+      _record('unconfirmed', elapsed, reason: error.failure.name);
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text(error.message)));
+      ).showSnackBar(SnackBar(content: LocalizedText(error.message)));
     } catch (_) {
+      _record('unconfirmed', elapsed, reason: 'unknown');
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -739,26 +825,75 @@ class _SendDiagnosticsActionState extends State<_SendDiagnosticsAction> {
         ),
       );
     } finally {
-      if (mounted) setState(() => _sending = false);
+      elapsed.stop();
+      if (identical(_cancellation, cancellation)) {
+        _cancellation = null;
+        if (mounted) setState(() => _sending = false);
+      }
     }
+  }
+
+  Future<bool?> _confirmSend() {
+    return showTetoDialog<bool>(
+      context: context,
+      builder: (_) => TetoConfirmationDialog(
+        title: 'Advanced diagnostics warning',
+        message:
+            'Advanced diagnostics contains detailed device, display, app and reader settings, extension versions and readiness, search failures, download summaries, and up to 48 hours of saved events and crash summaries. Anyone with access to the private Discord support channel can read it. Passwords, tokens, cookies, keys, account identities, private URLs, paths and media files remain excluded. This is not a full device dump and cannot recover information that was never recorded. Review the report next; nothing is sent until you confirm.',
+        confirmLabel: 'Review report',
+        icon: Icons.privacy_tip_outlined,
+        confirmIcon: Icons.description_outlined,
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) => _DiagnosticsAction(
-    label: _sending ? 'Sending…' : 'Send to support',
-    icon: _sending ? Icons.hourglass_top_rounded : Icons.send_rounded,
+    label: _sending
+        ? (_preparing ? 'Preparing… Cancel' : 'Sending… Cancel')
+        : 'Send to support',
+    icon: _sending ? Icons.close_rounded : Icons.send_rounded,
     primary: true,
     onPressed: _send,
   );
 }
 
-String _reportText(_DiagnosticsViewData data) => buildRedactedDiagnosticsText(
-  version: data.version,
-  profile: data.profile,
-  isTelevision: data.isTelevision,
-  diagnostics: data.database,
-  generatedAt: DateTime.now().toUtc(),
-);
+Future<ExplicitDiagnosticsReport> _advancedReport(
+  _DiagnosticsViewData data,
+  BuildContext context,
+) async {
+  final runtime = captureAdvancedDiagnosticsContext(
+    ProviderScope.containerOf(context, listen: false),
+    context,
+  );
+  final db = TetoTvDatabase.instance;
+  final values = await Future.wait<Object>([
+    db.diagnosticsSnapshot(),
+    loadAdvancedMangaDiagnostics(await db.database).catchError(
+      (_) => <String, Object?>{
+        'available': false,
+        'reason': 'collection_failed',
+      },
+    ),
+    AndroidTvBridge.instance.getRecentLocalCrashSummaries().catchError(
+      (_) => const LocalCrashSummaryHistory.empty(),
+    ),
+  ]);
+  final crashes = values[2] as LocalCrashSummaryHistory;
+  return ExplicitDiagnosticsReport.fromSnapshot(
+    version: data.version,
+    profile: data.profile,
+    isTelevision: data.isTelevision,
+    diagnostics: attachRecentCrashSummaries(
+      values[0] as Map<String, Object?>,
+      crashes.summaries,
+      sourceDroppedOutsideWindow: crashes.droppedOutsideWindow,
+      sourceDroppedForCapacity: crashes.droppedForCapacity,
+      sourceExitHistory: crashes.exitHistory,
+    ),
+    advancedContext: {...runtime, 'mangaStorage': values[1]},
+  );
+}
 
 class _DiagnosticCard extends StatelessWidget {
   const _DiagnosticCard({
@@ -832,14 +967,12 @@ class _DiagnosticsAction extends StatelessWidget {
     required this.icon,
     required this.onPressed,
     this.primary = false,
-    this.autofocus = false,
   });
 
   final String label;
   final IconData icon;
   final VoidCallback onPressed;
   final bool primary;
-  final bool autofocus;
 
   @override
   Widget build(BuildContext context) {
@@ -848,7 +981,6 @@ class _DiagnosticsAction extends StatelessWidget {
         ? contrastForeground(palette.accent)
         : palette.primaryText;
     return TvFocusable(
-      autofocus: autofocus,
       onPressed: onPressed,
       borderRadius: BorderRadius.circular(8),
       child: Container(

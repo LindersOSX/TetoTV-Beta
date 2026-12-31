@@ -2,7 +2,13 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:anime_tv/core/localization/app_language.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
+import 'package:anime_tv/features/aniyomi/application/aniyomi_controller.dart';
+import 'package:anime_tv/features/aniyomi/data/aniyomi_gateway.dart';
+import 'package:anime_tv/features/aniyomi/domain/aniyomi_repository_models.dart';
+import 'package:anime_tv/features/manga/data/aniyomi_manga_backend.dart';
+import 'package:anime_tv/features/manga/data/manga_extension_backend.dart';
 import 'package:anime_tv/features/auth/application/pairing_controller.dart';
 import 'package:anime_tv/features/manga/application/manga_feature_availability.dart';
 import 'package:anime_tv/features/manga/application/manga_hub_controller.dart';
@@ -10,12 +16,16 @@ import 'package:anime_tv/features/manga/data/manga_store.dart';
 import 'package:anime_tv/features/manga/data/manga_acquisition_service.dart';
 import 'package:anime_tv/features/manga/data/manga_uri_policy.dart';
 import 'package:anime_tv/features/manga/domain/manga_extension_models.dart';
+import 'package:anime_tv/features/manga/domain/manga_search_group.dart';
+import 'package:anime_tv/features/manga/domain/manga_search_language.dart';
+import 'package:dio/dio.dart';
 import 'package:anime_tv/features/manga/domain/manga_reader_models.dart';
 import 'package:anime_tv/features/marketplace/application/marketplace_controller.dart';
 import 'package:anime_tv/features/marketplace/data/addon_store.dart';
 import 'package:anime_tv/features/marketplace/data/seanime_javascript_provider.dart';
 import 'package:anime_tv/features/marketplace/domain/addon_models.dart';
 import 'package:crypto/crypto.dart';
+import 'package:anime_tv/features/settings/application/settings_preferences_controller.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -23,6 +33,28 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 const int maximumMangaExtensionSearchResults = 480;
 const int maximumConcurrentMangaExtensionProviders = 3;
 const int maximumMangaLibraryUpdateBatch = 100;
+
+MangaSearchSourceStatus mangaSearchFailureStatus(Object error) {
+  if (error is DioException &&
+      [401, 403, 451].contains(error.response?.statusCode)) {
+    return MangaSearchSourceStatus.accessBlocked;
+  }
+  if (error is AniyomiFailure &&
+      (error.cause == 'http_access_denied' ||
+          error.code == 'cloudflare_challenge' ||
+          error.code == 'manga_browser_verification_required')) {
+    return MangaSearchSourceStatus.accessBlocked;
+  }
+  // Runtime error text is inspected locally, never shown or persisted. Only
+  // explicit access-denial evidence earns the blocked label (not every 4xx).
+  if (RegExp(
+    r'http(?:[_ ]?(?:error|status))?[ :=_]*(?:401|403|451)\b|status[=: ]+(?:401|403|451)\b|http_forbidden|cloudflare|access denied',
+    caseSensitive: false,
+  ).hasMatch(error.toString())) {
+    return MangaSearchSourceStatus.accessBlocked;
+  }
+  return MangaSearchSourceStatus.unavailable;
+}
 
 typedef MangaLibraryUpdateSummary = ({
   int checked,
@@ -71,6 +103,13 @@ final mangaExtensionControllerProvider =
         ownerKey: () => owner,
         updateCursorStorage: ref.watch(secureStorageProvider),
         featureAvailable: featureAvailable,
+        searchLanguage: ref.read(settingsPreferencesProvider).interfaceLanguage,
+        ensureNativeSources: () async {
+          if (!ref.read(aniyomiMangaEnabledProvider)) return;
+          // Do not call an inventory empty while cold-start discovery is still
+          // enumerating the user's approved APKs. This does not fetch catalogs.
+          await ref.read(aniyomiControllerProvider.notifier).initialize();
+        },
       );
       if (featureAvailable) {
         controller.syncInstalled(
@@ -80,14 +119,50 @@ final mangaExtensionControllerProvider =
       ref.listen<MarketplaceState>(marketplaceControllerProvider, (_, next) {
         controller.syncInstalled(next.installed);
       });
+      void syncNative() {
+        final enabled = ref.read(aniyomiMangaEnabledProvider);
+        final gateway = ref.read(aniyomiGatewayProvider);
+        final native = ref.read(aniyomiControllerProvider.notifier);
+        controller.syncNativeSources(
+          enabled
+              ? [
+                  for (final source in native.sources.where(
+                    (s) => s.kind == AniyomiMediaKind.manga,
+                  ))
+                    AniyomiMangaBackend(
+                      source: source,
+                      gateway: gateway,
+                      isAvailable: () =>
+                          ref.read(aniyomiMangaEnabledProvider) &&
+                          native.mounted &&
+                          native.sources.any(
+                            (current) => current.key == source.key,
+                          ),
+                    ),
+                ]
+              : const [],
+        );
+      }
+
+      ref.listen<AniyomiState>(
+        aniyomiControllerProvider,
+        (_, _) => syncNative(),
+        fireImmediately: true,
+      );
+      ref.listen<bool>(aniyomiMangaEnabledProvider, (_, _) => syncNative());
       ref.listen<bool>(mangaFeatureAvailableProvider, (_, available) {
         controller.setFeatureAvailable(available);
         if (available) {
           controller.syncInstalled(
             ref.read(marketplaceControllerProvider).installed,
           );
+          syncNative();
         }
       });
+      ref.listen<AppLanguage>(
+        settingsPreferencesProvider.select((value) => value.interfaceLanguage),
+        (_, language) => controller.setSearchLanguage(language),
+      );
       return controller;
     });
 
@@ -96,48 +171,76 @@ class MangaExtensionState {
   MangaExtensionState({
     Iterable<InstalledStreamingAddon> providers =
         const <InstalledStreamingAddon>[],
+    Iterable<MangaExtensionBackend> nativeProviders = const [],
     Iterable<MangaExtensionTitle> results = const <MangaExtensionTitle>[],
     Map<String, String> failures = const <String, String>{},
+    Map<String, MangaSearchSourceStatus> sourceStatuses = const {},
     this.query = '',
     this.selectedProviderId,
     this.searching = false,
     this.error,
+    this.searchLanguage = AppLanguage.english,
   }) : providers = List<InstalledStreamingAddon>.unmodifiable(providers),
+       nativeProviders = List<MangaExtensionBackend>.unmodifiable(
+         nativeProviders,
+       ),
        results = List<MangaExtensionTitle>.unmodifiable(results),
-       failures = Map<String, String>.unmodifiable(failures);
+       failures = Map<String, String>.unmodifiable(failures),
+       sourceStatuses = Map.unmodifiable(sourceStatuses);
 
   final List<InstalledStreamingAddon> providers;
+  final List<MangaExtensionBackend> nativeProviders;
   final List<MangaExtensionTitle> results;
   final Map<String, String> failures;
+  final Map<String, MangaSearchSourceStatus> sourceStatuses;
   final String query;
   final String? selectedProviderId;
   final bool searching;
   final String? error;
+  final AppLanguage searchLanguage;
 
   List<InstalledStreamingAddon> get enabledProviders => providers
       .where((addon) => addon.enabled && addon.manifest.isMangaProvider)
       .toList(growable: false);
+  List<MangaExtensionBackend> get enabledSources =>
+      [...enabledProviders.map(SeanimeMangaBackend.new), ...nativeProviders]
+        ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+
+  List<MangaExtensionBackend> get searchSources => enabledSources
+      .where(
+        (source) =>
+            mangaSearchLanguageMatches(source.language, searchLanguage.code),
+      )
+      .toList(growable: false);
 
   MangaExtensionState copyWith({
     Iterable<InstalledStreamingAddon>? providers,
+    Iterable<MangaExtensionBackend>? nativeProviders,
     Iterable<MangaExtensionTitle>? results,
     Map<String, String>? failures,
+    Map<String, MangaSearchSourceStatus>? sourceStatuses,
     String? query,
     String? selectedProviderId,
     bool clearSelectedProvider = false,
     bool? searching,
     String? error,
     bool clearError = false,
+    AppLanguage? searchLanguage,
   }) => MangaExtensionState(
     providers: providers ?? this.providers,
+    nativeProviders: nativeProviders ?? this.nativeProviders,
     results: results ?? this.results,
     failures: failures ?? this.failures,
+    sourceStatuses:
+        sourceStatuses ??
+        (results != null && results.isEmpty ? const {} : this.sourceStatuses),
     query: query ?? this.query,
     selectedProviderId: clearSelectedProvider
         ? null
         : selectedProviderId ?? this.selectedProviderId,
     searching: searching ?? this.searching,
     error: clearError ? null : error ?? this.error,
+    searchLanguage: searchLanguage ?? this.searchLanguage,
   );
 }
 
@@ -224,6 +327,8 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
     required Future<String> Function() ownerKey,
     FlutterSecureStorage? updateCursorStorage,
     bool featureAvailable = true,
+    Future<void> Function()? ensureNativeSources,
+    AppLanguage searchLanguage = AppLanguage.english,
   }) : this._(
          addonStore,
          mangaStore,
@@ -231,6 +336,8 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
          ownerKey,
          updateCursorStorage ?? const FlutterSecureStorage(),
          featureAvailable,
+         ensureNativeSources,
+         searchLanguage,
        );
 
   MangaExtensionController._(
@@ -240,11 +347,14 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
     this._ownerKey,
     this._updateCursorStorage,
     this._featureAvailable,
-  ) : super(MangaExtensionState());
+    this.ensureNativeSources,
+    AppLanguage searchLanguage,
+  ) : super(MangaExtensionState(searchLanguage: searchLanguage));
 
   final AddonStore _addonStore;
   final MangaStore _mangaStore;
   final MangaExtensionIdentityStore _identityStore;
+  final Future<void> Function()? ensureNativeSources;
   final Future<String> Function() _ownerKey;
   final FlutterSecureStorage _updateCursorStorage;
   Future<MangaLibraryUpdateSummary>? _libraryUpdateInFlight;
@@ -270,7 +380,34 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
     _searchCancellation = null;
     _libraryUpdateCancellation = null;
     _libraryUpdateInFlight = null;
-    if (!available) state = MangaExtensionState();
+    if (!available) {
+      state = MangaExtensionState(searchLanguage: state.searchLanguage);
+    }
+  }
+
+  void setSearchLanguage(AppLanguage language) {
+    if (!mounted || state.searchLanguage == language) return;
+    _searchCancellation?.cancel();
+    _searchCancellation = null;
+    _generation++;
+    final query = state.query;
+    final selected = state.selectedProviderId;
+    final next = state.copyWith(searchLanguage: language);
+    state = next.copyWith(
+      clearSelectedProvider:
+          selected != null &&
+          !next.searchSources.any(
+            (source) => marketplaceAddonIdsMatch(source.id, selected),
+          ),
+      results: const [],
+      failures: const {},
+      sourceStatuses: const {},
+      searching: false,
+      clearError: true,
+    );
+    // Language changes invalidate old results immediately; a late response
+    // cannot repopulate them. Retain the query and refresh only eligible sources.
+    if (_featureAvailable && query.trim().length >= 2) unawaited(search(query));
   }
 
   int _beginFeatureOperation() {
@@ -298,6 +435,47 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
       _isCurrentFeature(featureGeneration) &&
       generation == _generation &&
       !cancellation.isCancelled;
+
+  void syncNativeSources(Iterable<MangaExtensionBackend> sources) {
+    if (!_featureAvailable || !mounted) return;
+    final next = sources.toList()..sort((a, b) => a.id.compareTo(b.id));
+    final current = state.nativeProviders;
+    if (current.length == next.length &&
+        List.generate(
+          next.length,
+          (i) =>
+              current[i].id == next[i].id &&
+              current[i].revision == next[i].revision &&
+              current[i].name == next[i].name &&
+              current[i].language == next[i].language,
+        ).every((v) => v)) {
+      return;
+    }
+    final invalidates = current.any(
+      (source) => !next.any(
+        (other) => source.id == other.id && source.revision == other.revision,
+      ),
+    );
+    if (invalidates) {
+      _searchCancellation?.cancel();
+      _searchCancellation = null;
+      _generation++;
+    }
+    final selected = state.selectedProviderId;
+    state = state.copyWith(
+      nativeProviders: next,
+      clearSelectedProvider:
+          selected != null &&
+          !state.enabledProviders.any(
+            (a) => marketplaceAddonIdsMatch(a.manifest.id, selected),
+          ) &&
+          !next.any((a) => a.id == selected),
+      results: invalidates ? const [] : null,
+      failures: invalidates ? const {} : null,
+      searching: invalidates ? false : null,
+      clearError: invalidates,
+    );
+  }
 
   void syncInstalled(Iterable<InstalledStreamingAddon> installed) {
     if (!_featureAvailable) return;
@@ -327,6 +505,7 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
     final selected = state.selectedProviderId;
     final retainsSelection =
         selected == null ||
+        state.nativeProviders.any((source) => source.id == selected) ||
         providers.any(
           (addon) => marketplaceAddonIdsMatch(addon.manifest.id, selected),
         );
@@ -346,10 +525,8 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
     if (!_featureAvailable) return;
     final normalized = providerId?.trim();
     if (normalized != null &&
-        !state.providers.any(
-          (addon) =>
-              addon.enabled &&
-              marketplaceAddonIdsMatch(addon.manifest.id, normalized),
+        !state.searchSources.any(
+          (source) => marketplaceAddonIdsMatch(source.id, normalized),
         )) {
       return;
     }
@@ -381,13 +558,28 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
       );
       return false;
     }
+    if (ensureNativeSources != null && state.nativeProviders.isEmpty) {
+      state = state.copyWith(
+        query: value.trim(),
+        searching: true,
+        clearError: true,
+      );
+      try {
+        await ensureNativeSources!();
+      } catch (_) {
+        /* Keep Seanime usable if native startup fails. */
+      }
+      if (!_isCurrentFeature(featureGeneration) || generation != _generation) {
+        return false;
+      }
+    }
     final cancellation = WebProviderCancellation();
     _searchCancellation = cancellation;
     final selected = state.selectedProviderId;
-    var providers = state.enabledProviders
+    var providers = state.searchSources
         .where((addon) {
           return selected == null ||
-              marketplaceAddonIdsMatch(addon.manifest.id, selected);
+              marketplaceAddonIdsMatch(addon.id, selected);
         })
         .toList(growable: false);
     if (providers.isEmpty) {
@@ -395,7 +587,9 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
         query: query,
         results: const <MangaExtensionTitle>[],
         failures: const <String, String>{},
-        error: 'Install and enable a manga extension first.',
+        error: state.enabledSources.isEmpty
+            ? 'Install and enable a manga extension first.'
+            : 'No enabled manga sources match your app language. Add a matching source in Manage sources or change App language in Settings.',
         searching: false,
       );
       if (identical(_searchCancellation, cancellation)) {
@@ -420,6 +614,10 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
       query: query,
       results: const <MangaExtensionTitle>[],
       failures: const <String, String>{},
+      sourceStatuses: {
+        for (final provider in providers)
+          provider.id: MangaSearchSourceStatus.queued,
+      },
       searching: true,
       clearError: true,
     );
@@ -430,7 +628,13 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
       while (_isCurrentSearch(generation, featureGeneration, cancellation) &&
           next < providers.length) {
         final addon = providers[next++];
-        final provider = SeanimeJavascriptMangaProvider(addon);
+        final provider = addon;
+        state = state.copyWith(
+          sourceStatuses: {
+            ...state.sourceStatuses,
+            addon.id: MangaSearchSourceStatus.searching,
+          },
+        );
         try {
           final results = await provider.search(
             query,
@@ -439,7 +643,7 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
           if (!_isCurrentSearch(generation, featureGeneration, cancellation)) {
             return;
           }
-          await _recordHealthyResponse(_mangaHealthId(addon.manifest.id));
+          await _recordHealthyResponse(_mangaHealthId(addon.id));
           if (!_isCurrentSearch(generation, featureGeneration, cancellation)) {
             return;
           }
@@ -449,22 +653,33 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
             final key = _digest('${item.providerId}\n${item.id}');
             if (seen.add(key)) merged.add(item);
           }
-          state = state.copyWith(results: merged);
+          state = state.copyWith(
+            results: merged,
+            sourceStatuses: {
+              ...state.sourceStatuses,
+              addon.id: results.isEmpty
+                  ? MangaSearchSourceStatus.noMatches
+                  : MangaSearchSourceStatus.matches,
+            },
+          );
         } on WebProviderSearchCancelled {
           return;
-        } catch (_) {
+        } catch (error) {
           if (!_isCurrentSearch(generation, featureGeneration, cancellation)) {
             return;
           }
-          await _recordFailure(addon, stage: 'search');
+          await _recordFailure(addon.id, stage: 'search');
           if (!_isCurrentSearch(generation, featureGeneration, cancellation)) {
             return;
           }
           state = state.copyWith(
+            sourceStatuses: {
+              ...state.sourceStatuses,
+              addon.id: mangaSearchFailureStatus(error),
+            },
             failures: <String, String>{
               ...state.failures,
-              addon.manifest.id:
-                  '${addon.manifest.name} could not complete this search.',
+              addon.id: '${addon.name} could not complete this search.',
             },
           );
         }
@@ -487,11 +702,22 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
     state = state.copyWith(
       searching: false,
       error: state.results.isEmpty && state.failures.isNotEmpty
-          ? 'No installed manga source completed that search.'
+          ? state.sourceStatuses.values.any(
+                  (status) => status == MangaSearchSourceStatus.noMatches,
+                )
+                ? 'No matches from the available sources. Some sources could not complete this search.'
+                : 'No installed manga source completed that search.'
           : null,
       clearError: state.results.isNotEmpty || state.failures.isEmpty,
     );
     return state.results.isNotEmpty;
+  }
+
+  MangaExtensionMetadata? metadataFor(MangaExtensionTitle title) {
+    final provider = _enabledProvider(title.providerId);
+    return provider is MangaMetadataBackend
+        ? (provider as MangaMetadataBackend).metadataFor(title)
+        : title.metadata;
   }
 
   Future<List<MangaExtensionChapter>> chapters(
@@ -512,9 +738,7 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
     }
     try {
       final chapters = orderedMangaChapters(
-        await SeanimeJavascriptMangaProvider(
-          addon,
-        ).findChapters(title.id, cancellation: operationCancellation),
+        await addon.chapters(title, cancellation: operationCancellation),
       );
       operationCancellation.throwIfCancelled();
       await _requireUpdateOwner(owner, featureGeneration: featureGeneration);
@@ -550,7 +774,7 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
         );
         await _requireUpdateOwner(owner, featureGeneration: featureGeneration);
       }
-      await _recordHealthyResponse(_mangaHealthId(addon.manifest.id));
+      await _recordHealthyResponse(_mangaHealthId(addon.id));
       await _requireUpdateOwner(owner, featureGeneration: featureGeneration);
       return chapters;
     } on WebProviderSearchCancelled {
@@ -558,7 +782,7 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
       rethrow;
     } catch (error) {
       _requireFeature(featureGeneration);
-      await _recordFailure(addon, stage: 'chapter_lookup');
+      await _recordFailure(addon.id, stage: 'chapter_lookup');
       _requireFeature(featureGeneration);
       if (error is StateError &&
           error.message == 'Manga reader is disabled in Settings.') {
@@ -584,15 +808,17 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
       throw StateError('That manga source is not installed or enabled.');
     }
     try {
-      final pages = await SeanimeJavascriptMangaProvider(
-        addon,
-      ).findChapterPages(chapter.id, cancellation: cancellation);
+      final pages = await addon.pages(
+        title,
+        chapter,
+        cancellation: cancellation,
+      );
       cancellation.throwIfCancelled();
       _requireFeature(featureGeneration);
       if (pages.isEmpty) {
         throw StateError('This chapter did not return any readable pages.');
       }
-      final sourceId = mangaExtensionSourceId(addon.manifest.id);
+      final sourceId = mangaExtensionSourceId(addon.id);
       final entryId = mangaExtensionEntryId(title.providerId, title.id);
       final chapterKey = mangaExtensionChapterId(
         title.providerId,
@@ -615,20 +841,56 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
               progress.pageIndex < pages.length
           ? progress.pageIndex
           : 0;
-      await _recordSuccess(_mangaHealthId(addon.manifest.id));
+      await _recordSuccess(_mangaHealthId(addon.id));
       _requireFeature(featureGeneration);
       final ordered = chapterList == null
           ? null
           : orderedMangaChapters(chapterList);
       final chapterIndex =
           ordered?.indexWhere((item) => item.id == chapter.id) ?? -1;
+      Future<MangaReaderRequest> loadBound(
+        MangaExtensionChapter selected,
+      ) async {
+        await _requireUpdateOwner(owner, featureGeneration: featureGeneration);
+        final result = await buildReaderRequest(
+          title,
+          selected,
+          chapterList: ordered,
+        );
+        await _requireUpdateOwner(owner, featureGeneration: featureGeneration);
+        return result;
+      }
+
       return MangaReaderRequest(
+        refreshChapter: () => loadBound(chapter),
+        chapters: [
+          for (final c in ordered ?? <MangaExtensionChapter>[])
+            MangaReaderChapter(
+              id: mangaExtensionChapterId(title.providerId, title.id, c.id),
+              title: c.title,
+            ),
+        ],
+        resolveChapter: ordered == null
+            ? null
+            : (id) => loadBound(
+                ordered.firstWhere(
+                  (c) =>
+                      mangaExtensionChapterId(
+                        title.providerId,
+                        title.id,
+                        c.id,
+                      ) ==
+                      id,
+                ),
+              ),
+        origin: addon.origin,
         ownerKey: owner,
         sourceId: sourceId,
         publicationId: entryId,
         chapterId: chapterKey,
         seriesTitle: title.title,
         coverUri: _persistableExtensionCover(title),
+        resolveDiscordArtwork: title.resolveDiscordArtwork,
         chapterTitle: chapter.title,
         chapterNumber: chapter.chapterNumber,
         initialPageIndex: initialPage,
@@ -636,31 +898,20 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
             ? progress!.pageOffset
             : 0,
         resolvePreviousChapter: ordered != null && chapterIndex > 0
-            ? () => buildReaderRequest(
-                title,
-                ordered[chapterIndex - 1],
-                chapterList: ordered,
-              )
+            ? () => loadBound(ordered[chapterIndex - 1])
             : null,
         resolveNextChapter:
             ordered != null &&
                 chapterIndex >= 0 &&
                 chapterIndex + 1 < ordered.length
-            ? () => buildReaderRequest(
-                title,
-                ordered[chapterIndex + 1],
-                chapterList: ordered,
-              )
+            ? () => loadBound(ordered[chapterIndex + 1])
             : null,
         pages: <MangaReaderPage>[
           for (var index = 0; index < pages.length; index++)
             MangaReaderPage(
-              id: 'page.${_digest('${pages[index].uri}\n$index').substring(0, 32)}',
+              id: 'page.${_digest('${chapter.id}\n$index').substring(0, 32)}',
               index: index,
-              resource: MangaRemotePageResource(
-                uri: pages[index].uri,
-                headers: pages[index].headers,
-              ),
+              resource: pages[index].pageResource,
             ),
         ],
       );
@@ -669,7 +920,7 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
       rethrow;
     } catch (error) {
       _requireFeature(featureGeneration);
-      await _recordFailure(addon, stage: 'page_resolution');
+      await _recordFailure(addon.id, stage: 'page_resolution');
       _requireFeature(featureGeneration);
       if (error is StateError) rethrow;
       throw StateError('That manga source could not load this chapter.');
@@ -739,7 +990,9 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
           title: title.title,
           coverUri: _persistableExtensionCover(title),
           metadata: <String, Object?>{
-            'kind': 'seanime-manga-extension',
+            'kind': title.providerId.startsWith('aniyomi-manga.')
+                ? 'aniyomi-manga-extension'
+                : 'seanime-manga-extension',
             'providerId': title.providerId,
             'providerName': title.providerName,
             'language': title.language,
@@ -767,8 +1020,10 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
     return true;
   }
 
-  bool isExtensionLibraryEntry(MangaLibraryEntry entry) =>
-      entry.metadata['kind'] == 'seanime-manga-extension';
+  bool isExtensionLibraryEntry(MangaLibraryEntry entry) => const {
+    'seanime-manga-extension',
+    'aniyomi-manga-extension',
+  }.contains(entry.metadata['kind']);
 
   /// Removing a saved title never requires a working or installed source.
   Future<void> removeLibraryEntry(MangaLibraryEntry entry) async {
@@ -1044,13 +1299,21 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
       initialPageIndex: reader.initialPageIndex,
       acquisition: MangaReadingOrderAcquisition([
         for (final page in reader.pages)
-          MangaReadingOrderPage(
-            uri: (page.resource as MangaRemotePageResource).uri,
-            headers: (page.resource as MangaRemotePageResource).headers,
-            pixelWidth: page.pixelWidth,
-            pixelHeight: page.pixelHeight,
-            isCover: page.isCover,
-          ),
+          if (page.resource is MangaOpaquePageResource)
+            MangaReadingOrderPage.opaque(
+              resource: page.resource as MangaOpaquePageResource,
+              pixelWidth: page.pixelWidth,
+              pixelHeight: page.pixelHeight,
+              isCover: page.isCover,
+            )
+          else
+            MangaReadingOrderPage(
+              uri: (page.resource as MangaRemotePageResource).uri,
+              headers: (page.resource as MangaRemotePageResource).headers,
+              pixelWidth: page.pixelWidth,
+              pixelHeight: page.pixelHeight,
+              isCover: page.isCover,
+            ),
       ]),
     );
   }
@@ -1120,9 +1383,9 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
     );
   }
 
-  InstalledStreamingAddon? _enabledProvider(String id) {
-    for (final addon in state.providers) {
-      if (addon.enabled && marketplaceAddonIdsMatch(addon.manifest.id, id)) {
+  MangaExtensionBackend? _enabledProvider(String id) {
+    for (final addon in state.enabledSources) {
+      if (marketplaceAddonIdsMatch(addon.id, id)) {
         return addon;
       }
     }
@@ -1130,12 +1393,12 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
   }
 
   Future<void> _recordFailure(
-    InstalledStreamingAddon addon, {
+    String providerId, {
     required String stage,
   }) async {
     try {
       await _addonStore.recordProviderFailure(
-        _mangaHealthId(addon.manifest.id),
+        _mangaHealthId(providerId),
         'Manga provider failed',
         stage: stage,
         reason: 'provider_error',
@@ -1164,6 +1427,9 @@ class MangaExtensionController extends StateNotifier<MangaExtensionState> {
 
   @override
   void dispose() {
+    for (final cancellation in _activeRemoteCancellations.toList()) {
+      cancellation.cancel();
+    }
     _libraryUpdateCancellation?.cancel();
     _searchCancellation?.cancel();
     _searchCancellation = null;
@@ -1192,16 +1458,16 @@ bool _sameMangaProviderInventory(
   return true;
 }
 
-List<InstalledStreamingAddon> _orderMangaProviders(
-  List<InstalledStreamingAddon> providers,
+List<MangaExtensionBackend> _orderMangaProviders(
+  List<MangaExtensionBackend> providers,
   Map<String, ProviderHealth> health,
 ) {
   final indexed = providers.indexed
       .map((entry) => (index: entry.$1, addon: entry.$2))
       .toList();
   indexed.sort((left, right) {
-    final leftHealth = health[_mangaHealthId(left.addon.manifest.id)];
-    final rightHealth = health[_mangaHealthId(right.addon.manifest.id)];
+    final leftHealth = health[_mangaHealthId(left.addon.id)];
+    final rightHealth = health[_mangaHealthId(right.addon.id)];
     final leftGood = leftHealth?.lastSuccessAt;
     final rightGood = rightHealth?.lastSuccessAt;
     if (leftGood != null || rightGood != null) {

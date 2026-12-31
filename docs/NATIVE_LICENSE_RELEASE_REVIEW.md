@@ -137,12 +137,15 @@ stricter: it must be empty, complete, signed as part of the same statement, and
 no more than 24 hours old. GitHub's personal-account API does not expose this
 complete inventory to a normal `gh` OAuth token, so the qualified reviewer must
 open **Repository settings > Integrations > GitHub Apps** and confirm that no
-  App is installed for `LindersOSX/TetoTV-Beta`. Reviewed publication fails
+  App is installed for the release repository (`LindersOSX/TetoTV-Beta` or
+  `LindersOSX/TetoTV-Public`). Reviewed publication fails
   closed if that confirmation is absent or stale.
 
 ## Reviewed draft-first publication
 
-Pass the attestation when publishing:
+For Public, specify `-PublicVersion` when creating the attestation and follow
+the [local preflight and draft checks](PUBLIC_LAUNCH_CHECKLIST.md#verify-the-combined-draft).
+For Beta, pass the attestation to the Beta publisher:
 
 ```powershell
 .\tool\release\publish_beta_release.ps1 `

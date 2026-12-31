@@ -1,0 +1,38 @@
+name: Prepare legacy Windows update metadata
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing draft release tag, for example v1.0.89
+        required: true
+        type: string
+
+# This manual action only adds the compatibility JSON to a draft. It does not
+# approve/publish a release and must run from the trusted main branch.
+permissions:
+  contents: read
+
+jobs:
+  prepare-metadata:
+    if: github.ref == 'refs/heads/main' && (github.repository == 'LindersOSX/TetoTV-Beta' || github.repository == 'LindersOSX/TetoTV-Public')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: windows-legacy-metadata-${{ github.repository }}-${{ inputs.release_tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Prepare and attach compatibility JSON to draft
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP ([Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $output | Out-Null
+          ./tool/release/prepare_windows_update.ps1 -Repository $env:GITHUB_REPOSITORY -ReleaseTag $env:RELEASE_TAG -OutputDirectory $output -Upload

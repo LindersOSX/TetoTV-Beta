@@ -1,6 +1,8 @@
+import 'package:anime_tv/core/config/feature_availability.dart';
 import 'package:anime_tv/core/preferences/playback_audio_preference.dart';
 import 'package:anime_tv/core/preferences/title_language_preference.dart';
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
+import 'package:anime_tv/features/aniyomi/application/aniyomi_controller.dart';
 import 'package:anime_tv/features/auth/domain/tracking_provider.dart';
 import 'package:anime_tv/features/discord/application/discord_presence_controller.dart';
 import 'package:anime_tv/features/marketplace/application/marketplace_controller.dart';
@@ -25,6 +27,7 @@ class PhoneSetupApplyResult {
     required this.preferenceCount,
     required this.repositoriesAdded,
     required this.manifestsAdded,
+    this.aniyomiRepositoriesAdded = 0,
     this.trackerConnected = false,
     this.debridConnected = false,
     this.discordConnected = false,
@@ -36,6 +39,7 @@ class PhoneSetupApplyResult {
   final int preferenceCount;
   final int repositoriesAdded;
   final int manifestsAdded;
+  final int aniyomiRepositoriesAdded;
   final bool trackerConnected;
   final bool debridConnected;
   final bool discordConnected;
@@ -47,6 +51,10 @@ final phoneSetupBundleImporterProvider = Provider<PhoneSetupBundleImporter>((
   ref,
 ) {
   final tracking = ref.read(trackingAccountsControllerProvider.notifier);
+  final aniyomi =
+      FeatureAvailability.aniyomi && ref.read(aniyomiEnabledProvider)
+      ? ref.read(aniyomiControllerProvider.notifier)
+      : null;
   final marketplace = ref.read(marketplaceControllerProvider.notifier);
   final torrentSources = ref.read(
     userTorrentSourcesControllerProvider.notifier,
@@ -112,17 +120,20 @@ final phoneSetupBundleImporterProvider = Provider<PhoneSetupBundleImporter>((
       final snapshot = await snapshotPairedSources(
         marketplace: marketplace,
         torrentSources: torrentSources,
+        aniyomi: aniyomi,
       );
       return () => restorePairedSources(
         snapshot,
         marketplace: marketplace,
         torrentSources: torrentSources,
+        aniyomi: aniyomi,
       );
     },
     importSources: (payload) => importPairedSources(
       payload,
       marketplace: marketplace,
       torrentSources: torrentSources,
+      aniyomi: aniyomi,
       refreshRepositoriesAfterImport: false,
     ),
     commitSources: (summary) =>
@@ -313,15 +324,26 @@ class PhoneSetupBundleImporter {
         await importDiscord!(discordCredentials);
       }
 
-      if (bundle.repositoryUrls.isNotEmpty || bundle.manifestUrls.isNotEmpty) {
+      final sources = SourcePairingPayload(
+        repositoryUrls: FeatureAvailability.seanimeSources
+            ? bundle.repositoryUrls
+            : const [],
+        manifestUrls: bundle.manifestUrls,
+        aniyomiAnimeRepositoryUrls:
+            FeatureAvailability.aniyomi && FeatureAvailability.webStreams
+            ? bundle.aniyomiAnimeRepositoryUrls
+            : const [],
+        aniyomiMangaRepositoryUrls: FeatureAvailability.manga
+            ? bundle.aniyomiMangaRepositoryUrls
+            : const [],
+      );
+      if (sources.repositoryUrls.isNotEmpty ||
+          sources.manifestUrls.isNotEmpty ||
+          sources.aniyomiAnimeRepositoryUrls.isNotEmpty ||
+          sources.aniyomiMangaRepositoryUrls.isNotEmpty) {
         rollbacks.add(await prepareSourceRollback());
       }
-      final sourceSummary = await importSources(
-        SourcePairingPayload(
-          repositoryUrls: bundle.repositoryUrls,
-          manifestUrls: bundle.manifestUrls,
-        ),
-      );
+      final sourceSummary = await importSources(sources);
       final settingsSnapshot = await settings.snapshotForImport();
       final titleLanguageSnapshot = await titleLanguage.snapshotForImport();
       rollbacks
@@ -363,6 +385,7 @@ class PhoneSetupBundleImporter {
         preferenceCount: preferences.choiceCount,
         repositoriesAdded: sourceSummary.repositoriesAdded,
         manifestsAdded: sourceSummary.manifestsAdded,
+        aniyomiRepositoriesAdded: sourceSummary.aniyomiRepositoriesAdded,
         trackerConnected: trackingToken != null,
         debridConnected: debridCredential != null,
         discordConnected: discordCredentials != null,

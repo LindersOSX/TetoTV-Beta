@@ -14,11 +14,13 @@ class CapabilityCheck {
     required this.label,
     required this.supported,
     required this.detail,
+    this.verified = true,
   });
 
   final String label;
   final bool supported;
   final String detail;
+  final bool verified;
 }
 
 class DeviceCalibrationReport {
@@ -31,6 +33,7 @@ class DeviceCalibrationReport {
   final TvDeviceProfile profile;
   final List<CapabilityCheck> checks;
   final String recommendation;
+  bool get canSave => profile.calibrationAvailable;
 }
 
 DeviceCalibrationReport buildDeviceCalibrationReport(TvDeviceProfile profile) {
@@ -46,49 +49,90 @@ DeviceCalibrationReport buildDeviceCalibrationReport(TvDeviceProfile profile) {
     return output['hdmi'] == true || channels.any((count) => count > 2);
   });
   String codecDetail(List<TvCodecCapability> matches) {
+    if (profile.isWindows &&
+        profile.videoProbeStatus != 'available' &&
+        matches.isEmpty) {
+      return 'Windows could not check decoder support';
+    }
     if (matches.isEmpty) return 'No hardware decoder reported';
     final bestWidth = matches
         .map((item) => item.maxWidth)
         .fold<int>(0, (best, width) => width > best ? width : best);
+    if (profile.isWindows && bestWidth >= 3840) {
+      return '4K hardware configuration reported';
+    }
     return bestWidth >= 3840
         ? 'Hardware decoder reported, up to 4K+'
         : 'Hardware decoder reported';
   }
+
+  bool videoVerified(bool supported) =>
+      !profile.isWindows ||
+      supported ||
+      profile.videoProbeStatus == 'available';
+  final displayVerified =
+      !profile.isWindows || profile.displayProbeStatus == 'available';
+  final audioVerified =
+      !profile.isWindows || profile.audioProbeStatus == 'available';
 
   final checks = <CapabilityCheck>[
     CapabilityCheck(
       label: 'H.264 / AVC',
       supported: avc.isNotEmpty,
       detail: codecDetail(avc),
+      verified: videoVerified(avc.isNotEmpty),
     ),
     CapabilityCheck(
       label: 'H.265 / HEVC',
       supported: hevc.isNotEmpty,
       detail: codecDetail(hevc),
+      verified: videoVerified(hevc.isNotEmpty),
     ),
     CapabilityCheck(
       label: 'AV1',
       supported: av1.isNotEmpty,
       detail: codecDetail(av1),
+      verified: videoVerified(av1.isNotEmpty),
     ),
     CapabilityCheck(
       label: '10-bit video',
       supported: tenBit,
-      detail: tenBit
+      verified: videoVerified(tenBit),
+      detail: profile.isWindows
+          ? !videoVerified(tenBit)
+                ? 'Windows could not check decoder support'
+                : tenBit
+                ? '10-bit hardware configuration reported'
+                : 'No 10-bit hardware configuration reported'
+          : tenBit
           ? 'A hardware Main10 decoder was reported'
           : 'Compatibility player may be used for 10-bit video',
     ),
     CapabilityCheck(
       label: 'HDR output',
       supported: profile.hasHdr,
-      detail: profile.hasHdr
+      verified: displayVerified,
+      detail: profile.isWindows
+          ? !displayVerified
+                ? 'Windows could not check the current display'
+                : profile.hasHdr
+                ? 'Windows reports HDR on the current display'
+                : 'HDR is off or the current display is SDR'
+          : profile.hasHdr
           ? '${profile.hdrTypes.length} HDR format(s) reported by the display'
           : 'The connected display did not report HDR',
     ),
     CapabilityCheck(
       label: 'Surround audio',
       supported: surround,
-      detail: surround
+      verified: audioVerified,
+      detail: profile.isWindows
+          ? !audioVerified
+                ? 'Windows could not check the default audio output'
+                : surround
+                ? 'Windows reports multichannel audio output'
+                : 'Windows reports one or two audio channels'
+          : surround
           ? 'HDMI or multichannel output detected'
           : 'Stereo-safe audio will be preferred',
     ),
@@ -98,7 +142,9 @@ DeviceCalibrationReport buildDeviceCalibrationReport(TvDeviceProfile profile) {
       detail: 'MPV/libass subtitle rendering is installed',
     ),
   ];
-  final recommendation = avc.isEmpty
+  final recommendation = profile.isWindows
+      ? 'Use MPV with automatic hardware decoding; support varies by stream and active GPU.'
+      : avc.isEmpty
       ? 'Prefer MPV compatibility playback and 1080p H.264 releases.'
       : av1.isNotEmpty && tenBit && profile.hasHdr
       ? 'This device can prefer modern AV1/HEVC releases, including HDR.'
@@ -149,13 +195,16 @@ class DeviceSetupController extends StateNotifier<DeviceSetupState> {
   DeviceSetupController(
     this._storage, {
     Future<TvDeviceProfile> Function()? loadProfile,
+    Future<void> Function(String deviceKey, String player)? savePlayer,
   }) : _loadProfile =
            loadProfile ??
            (() => AndroidTvBridge.instance.getDeviceProfile(refresh: true)),
+       _savePlayer = savePlayer ?? TetoTvDatabase.instance.setPreferredPlayer,
        super(const DeviceSetupState());
 
   final FlutterSecureStorage _storage;
   final Future<TvDeviceProfile> Function() _loadProfile;
+  final Future<void> Function(String deviceKey, String player) _savePlayer;
   bool _persistWhenReady = false;
   Future<void>? _scheduledPersistence;
 
@@ -166,7 +215,7 @@ class DeviceSetupController extends StateNotifier<DeviceSetupState> {
       final values = await Future.wait([
         _loadProfile(),
         _storage.read(key: _calibratedDeviceKey),
-      ]);
+      ]).timeout(const Duration(seconds: 15));
       final profile = values[0] as TvDeviceProfile;
       if (!mounted) return;
       state = DeviceSetupState(
@@ -195,7 +244,7 @@ class DeviceSetupController extends StateNotifier<DeviceSetupState> {
         report == null ||
         state.previouslyCompleted ||
         _scheduledPersistence != null ||
-        !_isKnownProfile(report.profile)) {
+        !report.canSave) {
       return;
     }
     final persistence = _persistRequestedReport();
@@ -217,25 +266,19 @@ class DeviceSetupController extends StateNotifier<DeviceSetupState> {
   Future<void> markCompleted() async {
     final report = state.report;
     if (report == null) return;
-    // An unknown profile is returned outside Android and when the platform
-    // bridge cannot identify the device, so do not persist calibration data
-    // from that fallback value.
-    if (!_isKnownProfile(report.profile)) {
+    // Windows has no Android SDK number. Persist only actual probe results,
+    // using its technical platform key rather than unknown/unknown/sdk0.
+    if (!report.canSave) {
       return;
     }
-    await Future.wait([
-      _storage.write(key: _calibratedDeviceKey, value: report.profile.key),
-      _storage.write(
-        key: _calibratedAtKey,
-        value: DateTime.now().toUtc().toIso8601String(),
-      ),
-      TetoTvDatabase.instance.setPreferredPlayer(report.profile.key, 'mpv'),
-    ]);
+    await _savePlayer(report.profile.key, 'mpv');
+    await _storage.write(
+      key: _calibratedAtKey,
+      value: DateTime.now().toUtc().toIso8601String(),
+    );
+    // Write the completion marker last; a failed preference/date save must
+    // never look completed when the next scan reads encrypted storage.
+    await _storage.write(key: _calibratedDeviceKey, value: report.profile.key);
     if (mounted) state = state.copyWith(previouslyCompleted: true);
   }
 }
-
-bool _isKnownProfile(TvDeviceProfile profile) =>
-    profile.sdk > 0 &&
-    profile.manufacturer != 'Unknown' &&
-    profile.model != 'Unknown';

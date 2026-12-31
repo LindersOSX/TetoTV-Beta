@@ -21,9 +21,6 @@ dev_dependencies:
 flutter:
   plugin:
     platforms:
-      android:
-        package: io.abner.flutter_js
-        pluginClass: FlutterJsPlugin
       ios:
         pluginClass: FlutterJsPlugin
       linux:
@@ -33,8 +30,4 @@ flutter:
         pluginClass: FlutterJsPlugin
       # windows:
       #   default_package: flutter_js_linux_windows
-      windows:
-        pluginClass: FlutterJsPlugin
 
-  assets:
-    - assets/js/

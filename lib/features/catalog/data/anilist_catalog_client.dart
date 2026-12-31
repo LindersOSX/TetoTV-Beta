@@ -1,9 +1,16 @@
 import 'dart:collection';
 import 'dart:convert';
+import 'package:anime_tv/core/diagnostics/diagnostic_incident_bus.dart';
+import 'package:anime_tv/core/network/service_health_interceptor.dart'
+    show isAniListCatalogTransportFailure, serviceRequestOperationKey;
 
+import 'package:anime_tv/core/network/anilist_request_gate.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:anime_tv/features/catalog/data/kitsu_catalog_fallback.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
+import 'package:anime_tv/features/catalog/domain/latest_release.dart';
+import 'package:anime_tv/features/catalog/domain/catalog_freshness_policy.dart';
+import 'package:anime_tv/features/catalog/domain/catalog_credit_details.dart';
 import 'package:anime_tv/features/catalog/domain/anime_trailer.dart';
 import 'package:anime_tv/features/catalog/domain/catalog_episode_metadata.dart';
 import 'package:anime_tv/features/catalog/domain/catalog_availability_exception.dart';
@@ -12,11 +19,21 @@ import 'package:dio/dio.dart';
 
 /// A catalog failure whose retryability is known without exposing the request
 /// URL, GraphQL variables, account state, or response payload.
-class AniListCatalogException implements Exception {
-  const AniListCatalogException(this.message, {required this.retryable});
+class AniListCatalogException implements RecoverableCatalogFailure {
+  const AniListCatalogException(
+    this.message, {
+    required this.retryable,
+    this.httpStatus,
+    this.publicAccessDenied = false,
+  });
 
   final String message;
   final bool retryable;
+  final int? httpStatus;
+  final bool publicAccessDenied;
+
+  @override
+  bool get isExpectedServiceFailure => retryable || publicAccessDenied;
 
   @override
   String toString() => message;
@@ -34,21 +51,28 @@ class AniListCatalogClient {
 
   AniListCatalogClient({
     Dio? dio,
+    AniListRequestGate? requestGate,
     Dio? kitsuDio,
     Dio? jikanDio,
     Dio? aniZipDio,
     Dio? episodeMetadataDio,
-  }) : _dio =
-           dio ??
-           Dio(
-             BaseOptions(
-               baseUrl: 'https://graphql.anilist.co',
-               connectTimeout: const Duration(seconds: 10),
-               sendTimeout: const Duration(seconds: 10),
-               receiveTimeout: const Duration(seconds: 15),
-               headers: const {'Accept': 'application/json'},
+    DateTime Function()? now,
+  }) : _dio = withAniListRequestGate(
+         dio ??
+             Dio(
+               BaseOptions(
+                 baseUrl: 'https://graphql.anilist.co',
+                 connectTimeout: const Duration(seconds: 10),
+                 sendTimeout: const Duration(seconds: 10),
+                 receiveTimeout: const Duration(seconds: 15),
+                 headers: const {'Accept': 'application/json'},
+               ),
              ),
-           ),
+         gate:
+             requestGate ??
+             (dio == null ? AniListRequestGate.shared : AniListRequestGate()),
+       ),
+       _now = now ?? DateTime.now,
        _kitsu = KitsuCatalogFallback(dio: kitsuDio),
        _jikanDio =
            jikanDio ??
@@ -89,6 +113,8 @@ class AniListCatalogClient {
   final Dio _jikanDio;
   final Dio _aniZipDio;
   final Dio _episodeMetadataDio;
+  final DateTime Function() _now;
+  final Map<int, DateTime> _episodeMetadataLoadedAt = {};
   final Map<int, String> _knownStudioNames = <int, String>{};
   final Map<int, String> _knownStaffNames = <int, String>{};
   final Map<int, int> _knownAniListIdByMalId = <int, int>{};
@@ -109,7 +135,11 @@ class AniListCatalogClient {
   ) async {
     if (aniListId <= 0) return const <int, CatalogEpisodeMetadata>{};
     final cached = _episodeMetadataCache.remove(aniListId);
-    if (cached != null) {
+    final loadedAt = _episodeMetadataLoadedAt[aniListId];
+    if (cached != null &&
+        loadedAt != null &&
+        !_now().isBefore(loadedAt) &&
+        _now().difference(loadedAt) < catalogRefreshInterval) {
       _episodeMetadataCache[aniListId] = cached;
       return cached;
     }
@@ -119,10 +149,16 @@ class AniListCatalogClient {
     final request = _fetchEpisodeMetadataSafely(aniListId);
     _episodeMetadataInFlight[aniListId] = request;
     try {
-      final result = await request;
+      final refreshed = await request;
+      final result = refreshed.isEmpty && cached?.isNotEmpty == true
+          ? cached!
+          : refreshed;
       _episodeMetadataCache[aniListId] = result;
+      _episodeMetadataLoadedAt[aniListId] = _now();
       while (_episodeMetadataCache.length > _episodeMetadataCacheLimit) {
-        _episodeMetadataCache.remove(_episodeMetadataCache.keys.first);
+        final oldest = _episodeMetadataCache.keys.first;
+        _episodeMetadataCache.remove(oldest);
+        _episodeMetadataLoadedAt.remove(oldest);
       }
       return result;
     } finally {
@@ -204,9 +240,30 @@ class AniListCatalogClient {
         durationMinutes: duration != null && duration > 0 && duration <= 360
             ? duration
             : null,
+        tvdbShowId: _positiveEpisodeMappingNumber(
+          raw['tvdbShowId'],
+          maximum: 100000000,
+        ),
+        tvdbSeasonNumber: _positiveEpisodeMappingNumber(
+          raw['seasonNumber'],
+          maximum: 1000,
+        ),
+        tvdbEpisodeNumber: _positiveEpisodeMappingNumber(raw['episodeNumber']),
+        absoluteEpisodeNumber: _positiveEpisodeMappingNumber(
+          raw['absoluteEpisodeNumber'],
+        ),
       );
     }
     return Map<int, CatalogEpisodeMetadata>.unmodifiable(result);
+  }
+
+  int? _positiveEpisodeMappingNumber(Object? value, {int maximum = 100000}) {
+    final number = value is int
+        ? value
+        : value is String
+        ? int.tryParse(value)
+        : null;
+    return number != null && number > 0 && number <= maximum ? number : null;
   }
 
   String? _boundedEpisodeText(Object? value, int maximumLength) {
@@ -248,6 +305,10 @@ class AniListCatalogClient {
             averageScore
             genres
             coverImage { extraLarge }
+            countryOfOrigin
+            originalVoiceCast: characters(perPage: 3, sort: ROLE) {
+              edges { voiceActors(language: JAPANESE) { id } }
+            }
             bannerImage
             format
             status
@@ -269,7 +330,6 @@ class AniListCatalogClient {
       if (!_isRetryableAniListFailure(error)) rethrow;
       return _fallbackCatalogList(
         operation: 'trending',
-        unavailableMessage: 'Trending anime',
         preferJikan: true,
         kitsuRequest: () => _kitsu.trending(page: page),
         jikanRequest: () => _jikanCatalogFallback(
@@ -281,7 +341,7 @@ class AniListCatalogClient {
             'sfw': true,
           },
           diagnosticMode: 'jikan-trending',
-          unavailableMessage: 'Trending anime',
+          surface: CatalogCollectionSurface.trending,
         ),
       );
     }
@@ -317,6 +377,10 @@ class AniListCatalogClient {
             averageScore
             genres
             coverImage { extraLarge }
+            countryOfOrigin
+            originalVoiceCast: characters(perPage: 3, sort: ROLE) {
+              edges { voiceActors(language: JAPANESE) { id } }
+            }
             bannerImage
             format
             status
@@ -341,14 +405,13 @@ class AniListCatalogClient {
       if (!_isRetryableAniListFailure(error)) rethrow;
       return _fallbackCatalogList(
         operation: 'seasonal',
-        unavailableMessage: 'Seasonal anime',
         preferJikan: true,
         kitsuRequest: () => _kitsu.seasonal(date, page: page),
         jikanRequest: () => _jikanCatalogFallback(
           path: 'seasons/${date.year}/${season.toLowerCase()}',
           queryParameters: {'page': page, 'limit': 20, 'sfw': true},
           diagnosticMode: 'jikan-seasonal',
-          unavailableMessage: 'Seasonal anime',
+          surface: CatalogCollectionSurface.seasonal,
         ),
       );
     }
@@ -372,6 +435,10 @@ class AniListCatalogClient {
             averageScore
             genres
             coverImage { extraLarge }
+            countryOfOrigin
+            originalVoiceCast: characters(perPage: 3, sort: ROLE) {
+              edges { voiceActors(language: JAPANESE) { id } }
+            }
             bannerImage
             format
             status
@@ -392,13 +459,12 @@ class AniListCatalogClient {
       if (!_isRetryableAniListFailure(error)) rethrow;
       return _fallbackCatalogList(
         operation: 'search',
-        unavailableMessage: 'Anime search',
         kitsuRequest: () => _kitsu.search(term, page: page),
         jikanRequest: () => _jikanCatalogFallback(
           path: 'anime',
           queryParameters: {'q': term, 'page': page, 'limit': 20, 'sfw': true},
           diagnosticMode: 'jikan-search',
-          unavailableMessage: 'Anime search',
+          surface: CatalogCollectionSurface.search,
           allowKitsuIdentityBridge: false,
         ),
       );
@@ -417,6 +483,10 @@ class AniListCatalogClient {
           averageScore
           genres
           coverImage { extraLarge }
+          countryOfOrigin
+          originalVoiceCast: characters(perPage: 3, sort: ROLE) {
+            edges { voiceActors(language: JAPANESE) { id } }
+          }
           bannerImage
           trailer { id site thumbnail }
           format
@@ -454,6 +524,10 @@ class AniListCatalogClient {
                 averageScore
                 genres
                 coverImage { extraLarge }
+                countryOfOrigin
+                originalVoiceCast: characters(perPage: 3, sort: ROLE) {
+                  edges { voiceActors(language: JAPANESE) { id } }
+                }
                 bannerImage
                 format
                 status
@@ -471,7 +545,7 @@ class AniListCatalogClient {
       }
     ''';
     try {
-      final data = await _graphQl(query, {'id': id});
+      final data = await _graphQl(query, {'id': id}, hasBackup: true);
       final media = data['Media'] as Map<String, dynamic>?;
       if (media == null) {
         throw const AniListCatalogException(
@@ -492,14 +566,21 @@ class AniListCatalogClient {
           source: CatalogMetadataSource.kitsu,
         );
         return fallback;
-      } catch (_) {
+      } catch (kitsuError) {
         try {
           return await _jikanDetailsFallback(id);
-        } catch (_) {
-          throw StateError(
-            'Anime details and both read-only backups are temporarily '
-            'unavailable. Please try again shortly.',
+        } catch (jikanError) {
+          await _recordCatalogAvailabilityFailure(
+            surface: 'details',
+            backup: CatalogMetadataSource.kitsu,
+            secondBackup: CatalogMetadataSource.jikan,
+            outcomes: {
+              'primary_outcome': _safeCatalogFailureKind(error),
+              'backup_outcome': _safeCatalogFailureKind(kitsuError),
+              'second_backup_outcome': _safeCatalogFailureKind(jikanError),
+            },
           );
+          throw const AnimeDetailsUnavailableException();
         }
       }
     }
@@ -526,6 +607,10 @@ class AniListCatalogClient {
             id idMal title { userPreferred english romaji native }
             description(asHtml: false) episodes averageScore genres
             coverImage { extraLarge } bannerImage format status season
+            countryOfOrigin
+            originalVoiceCast: characters(perPage: 3, sort: ROLE) {
+              edges { voiceActors(language: JAPANESE) { id } }
+            }
             seasonYear duration synonyms isAdult startDate { year month day }
             nextAiringEpisode { episode airingAt }
           }
@@ -619,6 +704,10 @@ class AniListCatalogClient {
               id idMal title { userPreferred english romaji native }
               description(asHtml: false) episodes averageScore genres
               coverImage { extraLarge } bannerImage format status season
+              countryOfOrigin
+              originalVoiceCast: characters(perPage: 3, sort: ROLE) {
+                edges { voiceActors(language: JAPANESE) { id } }
+              }
               seasonYear duration synonyms isAdult startDate { year month day }
               nextAiringEpisode { episode airingAt }
             }
@@ -638,7 +727,7 @@ class AniListCatalogClient {
           'page': pageNumber,
           'from': from.millisecondsSinceEpoch ~/ 1000,
           'to': to.millisecondsSinceEpoch ~/ 1000,
-        });
+        }, hasBackup: true);
         final page = data['Page'] as Map<String, dynamic>?;
         final schedules =
             page?['airingSchedules'] as List<dynamic>? ?? const [];
@@ -672,71 +761,348 @@ class AniListCatalogClient {
     }
   }
 
-  Future<List<AnimeSummary>> studioAnime(int studioId) async {
+  /// Public, newest-first episode airings plus dated movie/special premieres.
+  /// No source execution, stream probe or tracker token enters this query.
+  Future<LatestReleasePage> latestReleases({
+    int page = 1,
+    DateTime? asOf,
+    LatestReleaseKind kind = LatestReleaseKind.all,
+    Set<int>? mediaIds,
+  }) async {
+    if (page < 1 || page > 20) throw ArgumentError.value(page, 'page');
+    final snapshot = (asOf ?? _now()).toUtc();
+    if (mediaIds != null && mediaIds.isEmpty) {
+      return LatestReleasePage(
+        items: const [],
+        hasNextPage: false,
+        asOf: snapshot,
+      );
+    }
+    if (mediaIds != null &&
+        (mediaIds.length > 10000 || mediaIds.any((id) => id <= 0))) {
+      throw const FormatException('Invalid release list identities.');
+    }
     const query = r'''
-      query StudioAnime($id: Int!) {
-        Studio(id: $id) {
-          media(page: 1, perPage: 30, sort: POPULARITY_DESC, isMain: true) {
-            nodes {
-              id idMal title { userPreferred english romaji native }
-              description(asHtml: false) episodes averageScore genres
-              coverImage { extraLarge } bannerImage format status season
-              seasonYear duration synonyms isAdult startDate { year month day }
-              nextAiringEpisode { episode airingAt }
-            }
+      query LatestReleases($page: Int!, $from: Int!, $to: Int!,
+        $dateFrom: FuzzyDateInt!, $dateTo: FuzzyDateInt!, $ids: [Int],
+        $formats: [MediaFormat], $airings: Boolean!, $premieres: Boolean!) {
+        episodes: Page(page: $page, perPage: 50) @include(if: $airings) {
+          pageInfo { hasNextPage }
+          airingSchedules(airingAt_greater: $from, airingAt_lesser: $to,
+            mediaId_in: $ids, sort: TIME_DESC) {
+            episode airingAt media { ...ReleaseAnime }
           }
+        }
+        premieres: Page(page: $page, perPage: 50) @include(if: $premieres) {
+          pageInfo { hasNextPage }
+          media(type: ANIME, isAdult: false, id_in: $ids,
+            format_in: $formats, status_not: NOT_YET_RELEASED,
+            startDate_greater: $dateFrom, startDate_lesser: $dateTo,
+            sort: START_DATE_DESC) { ...ReleaseAnime }
+        }
+      }
+      fragment ReleaseAnime on Media {
+        id idMal title { userPreferred english romaji native }
+        description(asHtml: false) episodes averageScore genres
+        coverImage { extraLarge } bannerImage format status season seasonYear
+        countryOfOrigin duration synonyms isAdult startDate { year month day }
+        nextAiringEpisode { episode airingAt }
+      }
+    ''';
+    int dateInt(DateTime value) =>
+        value.year * 10000 + value.month * 100 + value.day;
+    final oldest = snapshot.subtract(latestReleaseWindow);
+    final ids = mediaIds == null ? null : (mediaIds.toList()..sort());
+    final data = await _graphQl(query, {
+      'page': page,
+      'from': oldest.millisecondsSinceEpoch ~/ 1000 - 1,
+      'to': snapshot.millisecondsSinceEpoch ~/ 1000 + 1,
+      'dateFrom': dateInt(oldest.subtract(const Duration(days: 1))),
+      'dateTo': dateInt(snapshot.add(const Duration(days: 1))),
+      // AniList's list-filter resolvers fail on explicit null. Omit the
+      // variable for All shows so GraphQL treats the filter as absent.
+      'ids': ?ids,
+      'formats': switch (kind) {
+        LatestReleaseKind.movies => ['MOVIE'],
+        LatestReleaseKind.specials => ['SPECIAL', 'OVA'],
+        _ => ['MOVIE', 'SPECIAL', 'OVA'],
+      },
+      'airings': kind != LatestReleaseKind.movies,
+      'premieres': kind != LatestReleaseKind.episodes,
+    }, useStaleOnError: false);
+    final episodes = data['episodes'] as Map<String, dynamic>?;
+    final premieres = data['premieres'] as Map<String, dynamic>?;
+    final entries = <LatestRelease>[];
+    for (final item in (episodes?['airingSchedules'] as List? ?? const [])) {
+      if (item is! Map ||
+          item['media'] is! Map<String, dynamic> ||
+          item['episode'] is! int ||
+          item['airingAt'] is! int) {
+        continue;
+      }
+      final seconds = item['airingAt'] as int;
+      if (seconds <= 0 || seconds > 9999999999) continue;
+      final anime = _mapAnime(item['media'] as Map<String, dynamic>);
+      if (mediaIds != null && !mediaIds.contains(anime.id)) continue;
+      entries.add(
+        LatestRelease(
+          anime: anime,
+          releasedAt: DateTime.fromMillisecondsSinceEpoch(
+            seconds * 1000,
+            isUtc: true,
+          ),
+          episode: item['episode'] as int,
+          kind: LatestRelease.kindFor(anime),
+        ),
+      );
+    }
+    for (final item in (premieres?['media'] as List? ?? const [])) {
+      if (item is! Map<String, dynamic>) continue;
+      final date = item['startDate'];
+      if (date is! Map ||
+          date['year'] is! int ||
+          date['month'] is! int ||
+          date['day'] is! int) {
+        continue;
+      }
+      final year = date['year'] as int,
+          month = date['month'] as int,
+          day = date['day'] as int;
+      if (year < 1900 ||
+          year > 2200 ||
+          month < 1 ||
+          month > 12 ||
+          day < 1 ||
+          day > 31) {
+        continue;
+      }
+      final releaseDate = DateTime.utc(year, month, day);
+      if (releaseDate.month != month || releaseDate.day != day) continue;
+      final anime = _mapAnime(item);
+      if (mediaIds != null && !mediaIds.contains(anime.id)) continue;
+      entries.add(
+        LatestRelease(
+          anime: anime,
+          releasedAt: releaseDate,
+          dateOnly: true,
+          kind: LatestRelease.kindFor(anime),
+        ),
+      );
+    }
+    _rememberCatalogIdentities(entries.map((entry) => entry.anime));
+    return LatestReleasePage(
+      items: mergeLatestReleases(entries, asOf: snapshot, kind: kind),
+      hasNextPage:
+          (episodes?['pageInfo'] as Map?)?['hasNextPage'] == true ||
+          (premieres?['pageInfo'] as Map?)?['hasNextPage'] == true,
+      asOf: snapshot,
+    );
+  }
+
+  /// Resolve MAL-only tracker entries in bounded batches, not fuzzy titles or
+  /// Home's capped Watching shelf. Used only after choosing the My List filter.
+  Future<Set<int>> releaseIdsForMalIds(Set<int> malIds) async {
+    if (malIds.length > 10000 || malIds.any((id) => id <= 0)) {
+      throw const FormatException('Invalid release list identities.');
+    }
+    final result = <int>{};
+    final missing = <int>[];
+    for (final id in malIds) {
+      final known = _knownAniListIdByMalId[id];
+      if (known == null) {
+        missing.add(id);
+      } else {
+        result.add(known);
+      }
+    }
+    missing.sort();
+    const query = r'''
+      query LatestReleaseListIds($ids: [Int]!) {
+        Page(page: 1, perPage: 50) {
+          media(type: ANIME, idMal_in: $ids, isAdult: false) { id idMal }
         }
       }
     ''';
+    for (var offset = 0; offset < missing.length; offset += 50) {
+      final batch = missing.skip(offset).take(50).toList(growable: false);
+      final data = await _graphQl(query, {'ids': batch});
+      final page = data['Page'] as Map?;
+      for (final item in page?['media'] as List? ?? const []) {
+        if (item is! Map || item['id'] is! int || item['idMal'] is! int) {
+          continue;
+        }
+        final id = item['id'] as int, malId = item['idMal'] as int;
+        if (id <= 0 || !batch.contains(malId)) continue;
+        _knownAniListIdByMalId[malId] = id;
+        _knownMalIdByAniListId[id] = malId;
+        result.add(id);
+      }
+    }
+    return Set.unmodifiable(result);
+  }
+
+  // Keep collection cards shallow: AniList's nested voiceActors resolver fails
+  // inside Studio/Staff media connections. Full cast still loads in details.
+  static const _creditAnimeFragment = r'''
+    fragment CreditAnime on Media {
+      id idMal type title { userPreferred english romaji native }
+      description(asHtml: false) episodes averageScore genres
+      coverImage { extraLarge } bannerImage format status season
+      countryOfOrigin
+      seasonYear duration synonyms isAdult startDate { year month day }
+      nextAiringEpisode { episode airingAt }
+    }
+  ''';
+
+  Future<List<AnimeSummary>> studioAnime(int studioId) async =>
+      (await studioAnimePage(studioId)).items;
+
+  Future<CatalogCreditsPage> studioAnimePage(
+    int studioId, {
+    int page = 1,
+  }) async {
+    if (studioId <= 0 || page <= 0) throw ArgumentError('Invalid studio page.');
+    const query =
+        r'''
+      query StudioAnime($id: Int!, $page: Int!) {
+        Studio(id: $id) {
+          media(page: $page, perPage: 25, sort: POPULARITY_DESC, isMain: true) {
+            pageInfo { hasNextPage }
+            nodes { ...CreditAnime }
+          }
+        }
+      }
+    ''' +
+        _creditAnimeFragment;
     try {
-      final data = await _graphQl(query, {'id': studioId});
+      final data = await _graphQl(query, {
+        'id': studioId,
+        'page': page,
+      }, hasBackup: page == 1);
       final studio = data['Studio'] as Map<String, dynamic>?;
       final media = studio?['media'] as Map<String, dynamic>?;
-      return (media?['nodes'] as List<dynamic>? ?? const [])
-          .whereType<Map<String, dynamic>>()
-          .map(_mapAnime)
-          .where((anime) => !anime.isAdult)
-          .toList(growable: false);
+      return _creditPage([media]);
     } catch (error) {
-      if (!_isRetryableAniListFailure(error)) rethrow;
-      return _jikanStudioFallback(studioId);
+      if (page != 1 || !_isRetryableAniListFailure(error)) rethrow;
+      return CatalogCreditsPage(
+        items: await _jikanStudioFallback(studioId, primaryError: error),
+      );
     }
   }
 
-  Future<List<AnimeSummary>> staffAnime(int staffId) async {
-    const query = r'''
-      query StaffAnime($id: Int!) {
+  Future<List<AnimeSummary>> staffAnime(int staffId) async =>
+      (await staffAnimePage(staffId)).items;
+
+  Future<CatalogCreditsPage> staffAnimePage(int staffId, {int page = 1}) async {
+    if (staffId <= 0 || page <= 0) throw ArgumentError('Invalid staff page.');
+    const query =
+        r'''
+      query StaffAnime($id: Int!, $page: Int!) {
         Staff(id: $id) {
-          staffMedia(page: 1, perPage: 30, type: ANIME, sort: POPULARITY_DESC) {
-            nodes {
-              id idMal title { userPreferred english romaji native }
-              description(asHtml: false) episodes averageScore genres
-              coverImage { extraLarge } bannerImage format status season
-              seasonYear duration synonyms isAdult startDate { year month day }
-              nextAiringEpisode { episode airingAt }
-            }
+          staffMedia(page: $page, perPage: 25, type: ANIME, sort: POPULARITY_DESC) {
+            pageInfo { hasNextPage }
+            nodes { ...CreditAnime }
+          }
+          characterMedia(page: $page, perPage: 25, sort: POPULARITY_DESC) {
+            pageInfo { hasNextPage }
+            nodes { ...CreditAnime }
           }
         }
       }
-    ''';
+    ''' +
+        _creditAnimeFragment;
     try {
-      final data = await _graphQl(query, {'id': staffId});
+      final data = await _graphQl(query, {
+        'id': staffId,
+        'page': page,
+      }, hasBackup: page == 1);
       final staff = data['Staff'] as Map<String, dynamic>?;
-      final media = staff?['staffMedia'] as Map<String, dynamic>?;
-      return (media?['nodes'] as List<dynamic>? ?? const [])
-          .whereType<Map<String, dynamic>>()
-          .map(_mapAnime)
-          .where((anime) => !anime.isAdult)
-          .toList(growable: false);
+      return _creditPage([
+        staff?['characterMedia'] as Map<String, dynamic>?,
+        staff?['staffMedia'] as Map<String, dynamic>?,
+      ]);
     } catch (error) {
-      if (!_isRetryableAniListFailure(error)) rethrow;
-      return _jikanStaffFallback(staffId);
+      if (page != 1 || !_isRetryableAniListFailure(error)) rethrow;
+      return CatalogCreditsPage(
+        items: await _jikanStaffFallback(staffId, primaryError: error),
+      );
     }
+  }
+
+  CatalogCreditsPage _creditPage(List<Map<String, dynamic>?> connections) {
+    final unique = <int, AnimeSummary>{};
+    for (final media in connections) {
+      for (final node
+          in (media?['nodes'] as List? ?? const [])
+              .whereType<Map<String, dynamic>>()) {
+        // characterMedia has no type filter. Never route a manga ID to anime.
+        if (node['type'] != null && node['type'] != 'ANIME') continue;
+        final anime = _mapAnime(node);
+        if (!anime.isAdult) unique.putIfAbsent(anime.id, () => anime);
+      }
+    }
+    final items = List<AnimeSummary>.unmodifiable(unique.values);
+    _rememberCatalogIdentities(items);
+    return CatalogCreditsPage(
+      items: items,
+      hasNextPage: connections.any(
+        (media) => (media?['pageInfo'] as Map?)?['hasNextPage'] == true,
+      ),
+    );
+  }
+
+  Future<CatalogCharacterDetails> characterDetails(int characterId) async {
+    if (characterId <= 0) throw ArgumentError('Invalid character.');
+    const query = r'''
+      query CharacterDetails($id: Int!) {
+        Character(id: $id) {
+          id name { full native } image { large }
+          description(asHtml: false) age gender bloodType
+          dateOfBirth { month day }
+        }
+      }
+    ''';
+    final data = await _graphQl(query, {'id': characterId});
+    final character = data['Character'];
+    if (character is! Map<String, dynamic> || character['id'] != characterId) {
+      throw const AniListCatalogException(
+        'Character information is not available.',
+        retryable: false,
+      );
+    }
+    final name = character['name'] as Map?;
+    final birth = character['dateOfBirth'] as Map?;
+    String? optionalText(Object? value) {
+      final text = value?.toString().trim();
+      return text == null || text.isEmpty ? null : text;
+    }
+
+    final month = _integer(birth?['month']);
+    final day = _integer(birth?['day']);
+    final validBirthday =
+        month != null &&
+        month >= 1 &&
+        month <= 12 &&
+        day != null &&
+        day >= 1 &&
+        day <= 31 &&
+        DateTime(2000, month, day).month == month;
+    return CatalogCharacterDetails(
+      id: characterId,
+      name: optionalText(name?['full']) ?? 'Unknown',
+      nativeName: optionalText(name?['native']),
+      imageUrl: optionalText((character['image'] as Map?)?['large']),
+      description: character['description'] as String? ?? '',
+      age: optionalText(character['age']),
+      gender: optionalText(character['gender']),
+      bloodType: optionalText(character['bloodType']),
+      birthMonth: validBirthday ? month : null,
+      birthDay: validBirthday ? day : null,
+    );
   }
 
   Future<List<AnimeSummary>> _fallbackCatalogList({
     required String operation,
-    required String unavailableMessage,
     required Future<List<AnimeSummary>> Function() kitsuRequest,
     required Future<List<AnimeSummary>> Function() jikanRequest,
     bool preferJikan = false,
@@ -744,7 +1110,8 @@ class AniListCatalogClient {
     if (preferJikan) {
       try {
         return _uniqueCatalogResults(await jikanRequest());
-      } catch (_) {
+      } catch (error) {
+        if (!_isExpectedBackupFailure(error)) rethrow;
         // The independent Kitsu backup gets the next bounded attempt.
       }
       try {
@@ -755,11 +1122,9 @@ class AniListCatalogClient {
           source: CatalogMetadataSource.kitsu,
         );
         return results;
-      } catch (_) {
-        throw StateError(
-          '$unavailableMessage and both read-only backups are temporarily '
-          'unavailable. Please try again shortly.',
-        );
+      } catch (error) {
+        if (!_isExpectedBackupFailure(error)) rethrow;
+        return _collectionUnavailable(operation, error);
       }
     }
     try {
@@ -770,7 +1135,8 @@ class AniListCatalogClient {
         source: CatalogMetadataSource.kitsu,
       );
       return results;
-    } catch (_) {
+    } catch (error) {
+      if (!_isExpectedBackupFailure(error)) rethrow;
       // The independent Jikan backup gets the next bounded attempt.
     }
 
@@ -778,11 +1144,9 @@ class AniListCatalogClient {
       final results = _uniqueCatalogResults(await jikanRequest());
       _rememberCatalogIdentities(results);
       return results;
-    } catch (_) {
-      throw StateError(
-        '$unavailableMessage and both read-only backups are temporarily '
-        'unavailable. Please try again shortly.',
-      );
+    } catch (error) {
+      if (!_isExpectedBackupFailure(error)) rethrow;
+      return _collectionUnavailable(operation, error);
     }
   }
 
@@ -791,7 +1155,6 @@ class AniListCatalogClient {
     required int page,
   }) => _fallbackCatalogList(
     operation: 'discover',
-    unavailableMessage: 'Discover',
     preferJikan: true,
     kitsuRequest: () => _kitsu.discover(filters, page: page),
     jikanRequest: () => _jikanDiscoverFallback(filters, page: page),
@@ -835,7 +1198,7 @@ class AniListCatalogClient {
     required String path,
     required Map<String, dynamic> queryParameters,
     required String diagnosticMode,
-    required String unavailableMessage,
+    required CatalogCollectionSurface surface,
     bool allowKitsuIdentityBridge = true,
   }) async {
     try {
@@ -850,11 +1213,9 @@ class AniListCatalogClient {
         source: CatalogMetadataSource.jikan,
       );
       return results;
-    } catch (_) {
-      throw StateError(
-        '$unavailableMessage and its read-only backup are temporarily '
-        'unavailable. Please try again shortly.',
-      );
+    } on DioException catch (error) {
+      if (!_isExpectedBackupTransportFailure(error)) rethrow;
+      throw CatalogCollectionUnavailableException(surface);
     }
   }
 
@@ -930,10 +1291,10 @@ class AniListCatalogClient {
       _rememberCatalogIdentities(results);
       await _recordCatalogFallback('jikan-discover');
       return results;
-    } catch (_) {
-      throw StateError(
-        'Discover and its read-only backup are temporarily unavailable. '
-        'Please try again shortly.',
+    } on DioException catch (error) {
+      if (!_isExpectedBackupTransportFailure(error)) rethrow;
+      throw const CatalogCollectionUnavailableException(
+        CatalogCollectionSurface.discover,
       );
     }
   }
@@ -1008,7 +1369,10 @@ class AniListCatalogClient {
     }
   }
 
-  Future<List<AnimeSummary>> _jikanStudioFallback(int studioId) async {
+  Future<List<AnimeSummary>> _jikanStudioFallback(
+    int studioId, {
+    required Object primaryError,
+  }) async {
     final name = _knownStudioNames[studioId];
     if (name == null || name.isEmpty) {
       // AniList and MAL/Jikan do not share studio IDs. Without a previously
@@ -1044,15 +1408,26 @@ class AniListCatalogClient {
       _rememberCatalogIdentities(results);
       await _recordCatalogFallback('jikan-studio');
       return results;
-    } catch (_) {
-      throw StateError(
-        'Studio titles and their read-only backup are temporarily unavailable. '
-        'Please try again shortly.',
+    } on DioException catch (error) {
+      if (!_isExpectedBackupTransportFailure(error)) rethrow;
+      await _recordCatalogAvailabilityFailure(
+        surface: 'studio',
+        backup: CatalogMetadataSource.jikan,
+        outcomes: {
+          'primary_outcome': _safeCatalogFailureKind(primaryError),
+          'backup_outcome': _safeCatalogFailureKind(error),
+        },
+      );
+      throw const CatalogCollectionUnavailableException(
+        CatalogCollectionSurface.studio,
       );
     }
   }
 
-  Future<List<AnimeSummary>> _jikanStaffFallback(int staffId) async {
+  Future<List<AnimeSummary>> _jikanStaffFallback(
+    int staffId, {
+    required Object primaryError,
+  }) async {
     final name = _knownStaffNames[staffId];
     if (name == null || name.isEmpty) {
       await _recordCatalogFallback('jikan-staff-safe-empty');
@@ -1087,10 +1462,18 @@ class AniListCatalogClient {
       _rememberCatalogIdentities(results);
       await _recordCatalogFallback('jikan-staff');
       return results;
-    } catch (_) {
-      throw StateError(
-        'Staff titles and their read-only backup are temporarily unavailable. '
-        'Please try again shortly.',
+    } on DioException catch (error) {
+      if (!_isExpectedBackupTransportFailure(error)) rethrow;
+      await _recordCatalogAvailabilityFailure(
+        surface: 'staff',
+        backup: CatalogMetadataSource.jikan,
+        outcomes: {
+          'primary_outcome': _safeCatalogFailureKind(primaryError),
+          'backup_outcome': _safeCatalogFailureKind(error),
+        },
+      );
+      throw const CatalogCollectionUnavailableException(
+        CatalogCollectionSurface.staff,
       );
     }
   }
@@ -1103,7 +1486,10 @@ class AniListCatalogClient {
     final cacheKey =
         'jikan-catalog:${Uri(path: path, queryParameters: query.map((key, value) => MapEntry(key, '$value')))}';
     try {
-      final cached = await TetoTvDatabase.instance.cachedJson(cacheKey);
+      final cached = await TetoTvDatabase.instance.cachedJson(
+        cacheKey,
+        maxStaleAge: catalogRefreshInterval,
+      );
       if (cached != null) return cached;
     } catch (_) {
       // Unit tests and unsupported platforms may not provide sqflite.
@@ -1115,7 +1501,11 @@ class AniListCatalogClient {
       );
       final body = response.data ?? const <String, dynamic>{};
       try {
-        await TetoTvDatabase.instance.cacheJson(cacheKey, body);
+        await TetoTvDatabase.instance.cacheJson(
+          cacheKey,
+          body,
+          maxAge: catalogRefreshInterval,
+        );
       } catch (_) {
         // Read-only fallback caching is best effort.
       }
@@ -1215,6 +1605,15 @@ class AniListCatalogClient {
     );
     return _mergeJikanAnime(identity, resource);
   }
+
+  /// Resolves only an explicit catalog ID mapping, never a title guess.
+  Future<int?> anilistIdForMal(int malId) => malId <= 0
+      ? Future.value(null)
+      : _resolveAniListIdForMal(
+          malId,
+          title: '',
+          allowKitsuIdentityBridge: false,
+        );
 
   Future<int?> _resolveAniListIdForMal(
     int malId, {
@@ -1366,6 +1765,8 @@ class AniListCatalogClient {
       studios: mapped.studios,
       staff: mapped.staff,
       characters: mapped.characters,
+      hasJapaneseVoiceCast: mapped.hasJapaneseVoiceCast,
+      countryOfOrigin: mapped.countryOfOrigin,
       metadataSource: CatalogMetadataSource.jikan,
     );
   }
@@ -1683,6 +2084,7 @@ class AniListCatalogClient {
       query,
       variables,
       useStaleOnError: useStaleOnError,
+      hasBackup: true,
     );
     final pageData = data['Page'] as Map<String, dynamic>?;
     final media = pageData?['media'] as List<dynamic>? ?? const [];
@@ -1698,12 +2100,19 @@ class AniListCatalogClient {
     String query,
     Map<String, dynamic> variables, {
     bool useStaleOnError = true,
+    bool hasBackup = false,
   }) async {
     final cacheKey =
         'anilist:${jsonEncode({'query': query, 'variables': variables})}';
     try {
-      final cached = await TetoTvDatabase.instance.cachedJson(cacheKey);
-      if (cached != null) return cached;
+      final cached = await TetoTvDatabase.instance.cachedJson(
+        cacheKey,
+        maxStaleAge: catalogRefreshInterval,
+      );
+      if (cached != null &&
+          catalogResponseCacheAge(cached, _now()) > Duration.zero) {
+        return cached;
+      }
     } catch (_) {
       // Unit tests and unsupported platforms may not provide sqflite.
     }
@@ -1712,18 +2121,40 @@ class AniListCatalogClient {
       final response = await _dio.post<Map<String, dynamic>>(
         '',
         data: {'query': query, 'variables': variables},
+        options: Options(
+          extra: {
+            serviceRequestOperationKey: variables.containsKey('id')
+                ? 'catalog_lookup'
+                : variables.containsKey('search')
+                ? 'catalog_search'
+                : 'catalog_list',
+          },
+        ),
       );
       body = response.data ?? const {};
     } on DioException catch (error, stackTrace) {
       final failure = _aniListFailureFromDio(error);
+      final deferred = isAniListCatalogTransportFailure(error);
+      await _recordAniListRequestFailure(failure, reportIncident: !deferred);
       if (useStaleOnError && failure.retryable) {
         final stale = await _staleGraphQlData(cacheKey, 'saved-network');
         if (stale != null) return stale;
+      }
+      // Calls with a backup report only at _recordCatalogAvailabilityFailure.
+      if (deferred && !hasBackup) {
+        publishDiagnosticIncident(
+          DiagnosticIncident(
+            component: 'service-request',
+            severity: 'warning',
+            message: 'AniList request failed (${error.type.name})',
+          ),
+        );
       }
       Error.throwWithStackTrace(failure, stackTrace);
     }
     if (body['errors'] case final List<dynamic> errors when errors.isNotEmpty) {
       final failure = _aniListFailureFromGraphQl(errors);
+      await _recordAniListRequestFailure(failure);
       if (useStaleOnError && failure.retryable) {
         final stale = await _staleGraphQlData(cacheKey, 'saved-graphql');
         if (stale != null) return stale;
@@ -1732,7 +2163,11 @@ class AniListCatalogClient {
     }
     final data = body['data'] as Map<String, dynamic>? ?? const {};
     try {
-      await TetoTvDatabase.instance.cacheJson(cacheKey, data);
+      await TetoTvDatabase.instance.cacheJson(
+        cacheKey,
+        data,
+        maxAge: catalogResponseCacheAge(data, _now()),
+      );
     } catch (_) {
       // Catalog caching is a best-effort performance optimization.
     }
@@ -1741,9 +2176,8 @@ class AniListCatalogClient {
 
   AniListCatalogException _aniListFailureFromDio(DioException error) {
     final status = error.response?.statusCode;
-    final message =
-        _graphQlErrorMessage(error.response?.data) ??
-        _safeAniListFailureMessage(status);
+    final responseMessage = _graphQlErrorMessage(error.response?.data);
+    final message = responseMessage ?? _safeAniListFailureMessage(status);
     final retryableTransport = switch (error.type) {
       DioExceptionType.connectionTimeout ||
       DioExceptionType.sendTimeout ||
@@ -1751,7 +2185,8 @@ class AniListCatalogClient {
       DioExceptionType.connectionError => true,
       _ => false,
     };
-    final retryableMessage = _isRetryableAniListMessage(message);
+    final retryableMessage =
+        responseMessage != null && _isRetryableAniListMessage(responseMessage);
     final clientFailure =
         status != null &&
         status >= 400 &&
@@ -1759,6 +2194,13 @@ class AniListCatalogClient {
         !_isRetryableStatus(status);
     return AniListCatalogException(
       message,
+      httpStatus: status,
+      // This client makes public catalog requests, never authenticated tracker
+      // writes. A bare HTTP denial is an operational availability failure;
+      // structured GraphQL/query errors must still remain reportable.
+      publicAccessDenied:
+          (status == 401 || status == 403) &&
+          _graphQlErrorMessage(error.response?.data) == null,
       retryable:
           retryableMessage ||
           _isRetryableStatus(status) ||
@@ -1782,6 +2224,7 @@ class AniListCatalogClient {
         !_isRetryableStatus(status);
     return AniListCatalogException(
       safeMessage,
+      httpStatus: status,
       retryable:
           retryableMessage || (_isRetryableStatus(status) && !clientFailure),
     );
@@ -1854,25 +2297,128 @@ class AniListCatalogClient {
   Future<void> _recordCatalogAvailabilityFailure({
     required String surface,
     required CatalogMetadataSource backup,
+    CatalogMetadataSource? secondBackup,
+    Map<String, String> outcomes = const {},
   }) async {
     // Keep the outage visible in an exported diagnostic report without
     // retaining the provider exception, request URL, query, media ID, account
     // state, or response payload that caused it.
+    final message = secondBackup == null
+        ? 'Primary catalog and read-only backup unavailable'
+        : 'Primary catalog and both read-only backups unavailable';
+    final details = {
+      'surface': surface,
+      'primary': CatalogMetadataSource.aniList.name,
+      'backup': backup.name,
+      if (secondBackup != null) 'second_backup': secondBackup.name,
+      ...outcomes,
+      'retryable': true,
+    };
+    publishDiagnosticIncident(
+      DiagnosticIncident(
+        component: 'catalog-availability',
+        severity: 'warning',
+        message: message,
+        context: details,
+      ),
+    );
     try {
       await TetoTvDatabase.instance.recordDiagnosticEvent(
         category: 'catalog-availability',
         severity: 'warning',
-        message: 'Primary catalog and read-only backup unavailable',
-        details: {
-          'surface': surface,
-          'primary': CatalogMetadataSource.aniList.name,
-          'backup': backup.name,
-          'retryable': true,
-        },
+        message: message,
+        details: details,
+        reportIncident: false,
       );
     } catch (_) {
       // Diagnostics must never replace the safe user-facing outage error.
     }
+  }
+
+  Future<void> _recordAniListRequestFailure(
+    AniListCatalogException failure, {
+    bool reportIncident = true,
+  }) async {
+    try {
+      await TetoTvDatabase.instance.recordDiagnosticEvent(
+        category: 'catalog-availability',
+        severity: 'warning',
+        message: 'Public catalog request failed',
+        reportIncident: reportIncident,
+        details: {
+          'service': 'aniList',
+          'outcome': _safeCatalogFailureKind(failure),
+          if (failure.httpStatus != null) 'http_status': failure.httpStatus,
+          'retryable': failure.retryable,
+        },
+      );
+    } catch (_) {
+      // Optional diagnostics must not replace the original catalog failure.
+    }
+  }
+
+  bool _isExpectedBackupTransportFailure(DioException error) =>
+      switch (error.type) {
+        DioExceptionType.connectionTimeout ||
+        DioExceptionType.sendTimeout ||
+        DioExceptionType.receiveTimeout ||
+        DioExceptionType.connectionError ||
+        DioExceptionType.cancel => true,
+        DioExceptionType.badResponse =>
+          const {401, 403, 404}.contains(error.response?.statusCode) ||
+              _isRetryableStatus(error.response?.statusCode),
+        _ => false,
+      };
+
+  bool _isExpectedBackupFailure(Object error) =>
+      (error is RecoverableCatalogFailure && error.isExpectedServiceFailure) ||
+      (error is DioException && _isExpectedBackupTransportFailure(error));
+
+  Future<List<AnimeSummary>> _collectionUnavailable(
+    String operation,
+    Object error,
+  ) async {
+    await _recordCatalogAvailabilityFailure(
+      surface: operation,
+      backup: CatalogMetadataSource.jikan,
+      secondBackup: CatalogMetadataSource.kitsu,
+      outcomes: {'backup_outcome': _safeCatalogFailureKind(error)},
+    );
+    throw CatalogCollectionUnavailableException(
+      CatalogCollectionSurface.values.byName(operation),
+    );
+  }
+
+  String _safeCatalogFailureKind(Object error) {
+    if (error is DioException) {
+      return switch (error.type) {
+        DioExceptionType.connectionTimeout ||
+        DioExceptionType.sendTimeout ||
+        DioExceptionType.receiveTimeout => 'timeout',
+        DioExceptionType.connectionError => 'connection',
+        DioExceptionType.cancel => 'cancelled',
+        DioExceptionType.badResponse when error.response?.statusCode == 429 =>
+          'rate_limited',
+        DioExceptionType.badResponse
+            when (error.response?.statusCode ?? 0) >= 500 =>
+          'service_unavailable',
+        DioExceptionType.badResponse => 'http_error',
+        _ => 'unavailable',
+      };
+    }
+    if (error is AniListCatalogException) {
+      final message = error.message.toLowerCase();
+      if (message.contains('rate limit') || message.contains('rate-limit')) {
+        return 'rate_limited';
+      }
+      if (message.contains('timeout') || message.contains('timed out')) {
+        return 'timeout';
+      }
+      return error.retryable ? 'service_unavailable' : 'request_rejected';
+    }
+    // A backup may be unreachable or unable to identity-map this title. Do not
+    // infer a network cause from its free-form message or retain that message.
+    return 'unavailable';
   }
 
   CatalogMetadataSource _fallbackSourceForMode(String mode) {
@@ -1893,11 +2439,16 @@ class AniListCatalogClient {
     final userPreferred = title?['userPreferred'] as String?;
     final studios = _mapStudios(item['studios']);
     final staff = _mapStaff(item['staff']);
+    final characters = _mapCharacters(item['characters']);
     for (final studio in studios) {
       _knownStudioNames[studio.id] = studio.name;
     }
     for (final person in staff) {
       _knownStaffNames[person.id] = person.name;
+    }
+    for (final character in characters) {
+      final voice = character.voiceActor;
+      if (voice != null) _knownStaffNames[voice.id] = voice.name;
     }
     return AnimeSummary(
       id: item['id'] as int,
@@ -1939,8 +2490,22 @@ class AniListCatalogClient {
       relatedAnime: _mapRelations(item['relations']),
       studios: studios,
       staff: staff,
-      characters: _mapCharacters(item['characters']),
+      characters: characters,
+      hasJapaneseVoiceCast: _hasJapaneseVoiceCast(item['originalVoiceCast']),
+      countryOfOrigin: item['countryOfOrigin'] as String?,
     );
+  }
+
+  bool _hasJapaneseVoiceCast(dynamic data) {
+    if (data is! Map || data['edges'] is! List) return false;
+    return (data['edges'] as List).whereType<Map>().any((edge) {
+      final cast = edge['voiceActors'];
+      return cast is List &&
+          cast.whereType<Map>().any((actor) {
+            final id = actor['id'];
+            return id is int && id > 0;
+          });
+    });
   }
 
   List<AnimeStudio> _mapStudios(dynamic data) {

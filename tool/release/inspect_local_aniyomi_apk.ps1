@@ -44,6 +44,10 @@ function Get-SourceApiSymbols([string]$Listing) {
         $symbol = $match.Groups[2].Value
         # R8/D8 implementation artifacts are not source API contracts.
         if ($symbol -match '\$\$ExternalSynthetic|\$r8\$|write\$Self\$aniyomi_compat_(debug|release)\(') { continue }
+        # Kotlin renumbers these private implementation objects when another
+        # lambda is added to the builder. Verify DNS denial independently below;
+        # an anonymous class ordinal is not an extension-facing ABI contract.
+        if ($symbol -match '^eu\.kanade\.tachiyomi\.network\.NetworkHelper\$client\$\d+(?:\s|$)') { continue }
         [void]$symbols.Add($match.Groups[1].Value + ' ' + $symbol)
     }
     return ,$symbols
@@ -128,6 +132,27 @@ if (!$videoCode.Contains('<init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/
 $realCallCode = Read-DexType 'okhttp3.internal.connection.RealCall'
 if (!$realCallCode.Contains('getClient()Lokhttp3/OkHttpClient;')) { throw 'Pinned broker RealCall.client ABI missing' }
 
+$networkHelperCode = Read-DexType 'eu.kanade.tachiyomi.network.NetworkHelper'
+$networkAnonymousTypes = [regex]::Matches($inspectionMapping,
+    '(?m)^eu\.kanade\.tachiyomi\.network\.NetworkHelper\$client\$\d+ -> ([^:\r\n]+):\r?$')
+$deniedDnsCount = 0
+foreach ($networkAnonymousType in $networkAnonymousTypes) {
+    $mappedDnsType = $networkAnonymousType.Groups[1].Value
+    $dnsCode = Read-DexType $mappedDnsType
+    if (!$dnsCode.Contains('.implements Lokhttp3/Dns;')) { continue }
+    $dnsLookup = [regex]::Match($dnsCode,
+        '(?s)\.method public lookup\(Ljava/lang/String;\)Ljava/util/List;.*?\.end method').Value
+    if (!$dnsLookup.Contains('Direct DNS is unavailable in this runtime') -or
+        !$dnsLookup.Contains('Ljava/io/IOException;') -or $dnsLookup -notmatch '\bthrow\b' -or
+        $dnsLookup -match '\breturn-object\b' -or
+        !$networkHelperCode.Contains('L' + $mappedDnsType.Replace('.', '/') + ';-><init>()V') -or
+        !$networkHelperCode.Contains('->dns(Lokhttp3/Dns;)Lokhttp3/OkHttpClient$Builder;')) {
+        throw 'Isolated NetworkHelper DNS-denial contract missing'
+    }
+    $deniedDnsCount++
+}
+if ($deniedDnsCount -ne 1) { throw 'Expected exactly one isolated NetworkHelper DNS-denial implementation' }
+
 $report = [ordered]@{
     mode = $(if ($DexOnly) { 'DEX contracts only; not release verification' } else { 'Local unpublished release supplemental inspection' })
     apk = $inspectionApk
@@ -142,6 +167,7 @@ $report = [ordered]@{
     missingSourceApiContracts = 0
     legacyVideoAndDefaultImpls = 'retained'
     brokerRealCallClient = 'retained'
+    isolatedDirectDnsDenial = 'retained'
 }
 if ($DexOnly) { $report | ConvertTo-Json -Depth 6; return }
 
@@ -157,6 +183,10 @@ foreach ($flag in @('debuggable', 'testOnly')) {
 }
 if ($application.GetAttribute('allowBackup', $androidNs) -ne 'false') { throw 'Release backup restriction missing' }
 if ($manifest.SelectNodes('/manifest/instrumentation').Count -ne 0) { throw 'Release contains instrumentation' }
+if ($manifestXml -match 'Media3FixtureActivity') { throw 'Release contains the test-only Media3 activity' }
+if ($inspectionMapping -match '(?m)^(dev\.animetv\.anime_tv\.player\.(Media3FixtureActivity|Media3PlaybackInstrumentation)|io\.flutter\.plugin\.platform\.Media3FixtureViewAccess)[.$ ]') {
+    throw 'Release mapping contains test-only Media3 playback fixture classes'
+}
 $workers = @($manifest.SelectNodes('/manifest/application/service') | Where-Object {
     $_.GetAttribute('name', $androidNs) -in @('.aniyomi.AniyomiIsolatedService', 'dev.animetv.anime_tv.aniyomi.AniyomiIsolatedService')
 })
@@ -188,14 +218,14 @@ $archive = [IO.Compression.ZipFile]::OpenRead($inspectionApk)
 $changedOwned = @()
 $pinnedCount = 0
 try {
-    if (@($archive.Entries | Where-Object { $_.FullName -match '(?i)\.apk$|aniyomi-fixture|authorized-animegg' }).Count -ne 0) {
+    if (@($archive.Entries | Where-Object { $_.FullName -match '(?i)\.apk$|aniyomi-fixture|media3-fixture|authorized-animegg' }).Count -ne 0) {
         throw 'Release contains an embedded APK or named test fixture asset'
     }
     $native = @($archive.Entries | Where-Object { $_.FullName -match '^lib/[^/]+/[^/]+\.so$' })
     $expectedNative = @($bom.apkNativeLibraries)
-    if ($native.Count -ne 20 -or $expectedNative.Count -ne 20 -or
+    if ($native.Count -ne 22 -or $expectedNative.Count -ne 22 -or
         @(Compare-Object @($expectedNative | ForEach-Object path) @($native | ForEach-Object FullName)).Count -ne 0) {
-        throw 'Native APK entries differ from the 20-entry ARM universal BOM'
+        throw 'Native APK entries differ from the 22-entry ARM universal BOM'
     }
     foreach ($expected in $expectedNative) {
         $entry = $native | Where-Object FullName -CEQ $expected.path | Select-Object -First 1
@@ -212,12 +242,12 @@ try {
         }
     }
 } finally { $archive.Dispose() }
-if ($pinnedCount -ne 16 -or $changedOwned.Count -ne $ExpectedAppOwnedChanges) { throw 'Unexpected pinned/app-owned native change counts' }
+if ($pinnedCount -ne 18 -or $changedOwned.Count -ne $ExpectedAppOwnedChanges) { throw 'Unexpected pinned/app-owned native change counts' }
 $report.version = $version.Groups[1].Value + ' (' + $version.Groups[2].Value + ')'
 $report.isolatedNonexportedWorker = $true
 $report.releaseFlagsAndFixtureExclusion = 'passed'
 $report.productionSigner = $certificates[0].Groups[1].Value
-$report.nativeEntries = 20
+$report.nativeEntries = 22
 $report.pinnedNativeUnchanged = $pinnedCount
 $report.appOwnedNativeChanges = $changedOwned
 $report.publicationEligibility = 'Not established: original published-BOM verifier remains unchanged and intentionally fails for changed app-owned local binaries'

@@ -5,6 +5,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class Media3BridgePolicyTest {
+    @Test fun hlsMimeAliasesSelectTheSameMedia3Source() {
+        for (mime in listOf("application/vnd.apple.mpegurl", "application/x-mpegURL",
+            "APPLICATION/VND.APPLE.MPEGURL; charset=utf-8", " application/x-mpegurl ")) {
+            assertEquals(androidx.media3.common.MimeTypes.APPLICATION_M3U8, Media3BridgePolicy.playbackMime(mime))
+            assertEquals(androidx.media3.common.MimeTypes.APPLICATION_M3U8, Media3BridgePolicy.normalizedExternalAudioMime(mime))
+        }
+        assertNull(Media3BridgePolicy.playbackMime(null))
+        assertEquals("video/mp4", Media3BridgePolicy.playbackMime("video/mp4; charset=binary"))
+        for (invalid in listOf("", "text/html", "application/javascript", "video/mp4\r\nX: invalid")) {
+            assertThrows(IllegalArgumentException::class.java) { Media3BridgePolicy.playbackMime(invalid) }
+        }
+    }
+
+    @Test fun nativeFailureClassificationsNeverCopyExceptionMessages() {
+        val privateMessage = "https://private.example/token?secret=value"
+        assertEquals("illegal_state", Media3BridgePolicy.exceptionKind(IllegalStateException(privateMessage)))
+        assertEquals("concurrent_modification", Media3BridgePolicy.exceptionKind(java.util.ConcurrentModificationException(privateMessage)))
+        assertEquals("other", Media3BridgePolicy.exceptionKind(Exception(privateMessage)))
+    }
     @Test
     fun `release poll requires the owned playback thread to terminate`() {
         assertEquals(
@@ -225,9 +244,18 @@ class Media3BridgePolicyTest {
         assertNull(Media3BridgePolicy.number(Double.NaN, 0.0, 4.0))
     }
 
-    @Test fun unsupportedTimingOffsetsAreExplicitRatherThanIgnored() {
+    @Test fun implementedTimingOptionsAreAllowedButUnknownOptionsAreNot() {
         assertEquals(emptyList<String>(), Media3BridgePolicy.unsupportedOptions(mapOf("audioDelayMs" to 0, "subtitleDelayMs" to 0.0, "fit" to "contain")))
-        assertEquals(listOf("audioDelayMs", "subtitleDelayMs", "rawMpvOptions"), Media3BridgePolicy.unsupportedOptions(mapOf("audioDelayMs" to 100, "subtitleDelayMs" to -500, "rawMpvOptions" to "secret")))
+        assertEquals(listOf("rawMpvOptions"), Media3BridgePolicy.unsupportedOptions(mapOf("audioDelayMs" to 100, "subtitleDelayMs" to -500, "rawMpvOptions" to "secret")))
+    }
+
+    @Test fun captionStudioOverridesAreAnExplicitSupportedOption() {
+        assertEquals(emptyList<String>(), Media3BridgePolicy.unsupportedOptions(mapOf(
+            "subtitleOverrideStyles" to true, "subtitleSize" to 12,
+            "subtitleOutlineWidth" to 4.5, "subtitleOutlineColor" to 0xFF2979FF,
+            "subtitleOverridePosition" to true, "subtitleVerticalAnchor" to "top",
+            "subtitlePosition" to 5,
+        )))
     }
 
     @Test fun eventErrorsAndTrackIdsCannotEchoPrivateSources() {

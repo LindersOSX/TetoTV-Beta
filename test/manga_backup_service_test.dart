@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:anime_tv/features/manga/domain/manga_page_bookmark.dart';
 
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:anime_tv/features/manga/data/manga_backup_service.dart';
@@ -116,6 +117,18 @@ void main() {
 
   Future<void> seed() async {
     await store.upsertLibraryEntry(library());
+    await store.togglePageBookmark(
+      ownerKey: 'profile',
+      sourceId: source,
+      entryId: entryId,
+      bookmark: MangaPageBookmark(
+        chapterId: chapterId,
+        chapterTitle: 'Chapter 1',
+        pageIndex: 7,
+        pageCount: 24,
+        pageOffset: .375,
+      ),
+    );
     identities[identityKey('profile', source, entryId)] = protectedIdentity;
     await store.upsertProgress(
       MangaReadingProgress(
@@ -259,6 +272,36 @@ void main() {
     await database.close();
   });
   setUp(initialize);
+
+  test(
+    'encrypted manga transfer includes profile-bound exact-page bookmarks',
+    () async {
+      final preview = await service.previewImport(
+        encrypted: encrypted,
+        passphrase: passphrase,
+        ownerKey: 'imported',
+        availableProviderIds: {provider},
+      );
+      expect(preview.pageBookmarkCount, 1);
+      await service.confirmImport(preview, confirmed: true);
+      final saved = await store.pageBookmarks(
+        ownerKey: 'imported',
+        sourceId: source,
+        entryId: entryId,
+      );
+      expect(saved.single.pageIndex, 7);
+      expect(saved.single.pageOffset, .375);
+      expect(
+        await store.pageBookmarks(
+          ownerKey: 'profile',
+          sourceId: source,
+          entryId: entryId,
+        ),
+        isEmpty,
+      );
+    },
+  );
+
   tearDown(() async {
     await database.close();
     FlutterSecureStorage.setMockInitialValues({});

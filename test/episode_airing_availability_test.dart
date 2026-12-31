@@ -5,6 +5,48 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   final now = DateTime.utc(2026, 9, 2, 12);
 
+  test('panel countdown uses the local date, including partial days', () {
+    final reference = DateTime(2026, 10, 3, 23, 50);
+    expect(
+      episodeAiringCalendarDaysUntil(DateTime(2026, 10, 9), now: reference),
+      6,
+    );
+    expect(
+      episodeAiringCalendarDaysUntil(
+        DateTime(2026, 10, 4, 0, 10),
+        now: reference,
+      ),
+      1,
+    );
+    expect(
+      episodeAiringCalendarDaysUntil(DateTime(2026, 10, 3), now: reference),
+      0,
+      reason: 'A premiere date does not imply a midnight broadcast time.',
+    );
+    expect(episodeAiringCalendarDaysUntil(null, now: reference), isNull);
+    expect(
+      episodeAiringCalendarDaysUntil(DateTime(2026, 10, 2), now: reference),
+      isNull,
+    );
+  });
+
+  test('panel countdown handles DST, year and leap-day boundaries', () {
+    for (final dates in [
+      (DateTime(2026, 3, 7, 23, 50), DateTime(2026, 3, 9, 0, 10), 2),
+      (DateTime(2026, 10, 31, 23, 50), DateTime(2026, 11, 2, 0, 10), 2),
+      (DateTime(2026, 12, 31, 23, 50), DateTime(2027, 1, 1, 0, 10), 1),
+      (DateTime(2028, 2, 28, 23, 50), DateTime(2028, 3, 1, 0, 10), 2),
+    ]) {
+      expect(episodeAiringCalendarDaysUntil(dates.$2, now: dates.$1), dates.$3);
+      expect(
+        episodeAiringCalendarDaysUntil(dates.$2.toUtc(), now: dates.$1.toUtc()),
+        dates.$3,
+        reason:
+            'UTC provider timestamps describe the same displayed local day.',
+      );
+    }
+  });
+
   test('describes a known next episode without estimating a schedule', () {
     final anime = AnimeSummary(
       id: 6,

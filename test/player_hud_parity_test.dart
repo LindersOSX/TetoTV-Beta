@@ -27,8 +27,24 @@ void main() {
         RegExp(
           r'widget\.launch\.episode\.displayTitle\(',
         ).allMatches(player).length,
-        greaterThanOrEqualTo(2),
+        greaterThanOrEqualTo(1),
       );
+      // Android/Discord metadata now uses the shared catalog/download title
+      // resolver rather than duplicating a second direct displayTitle call.
+      final mediaSession = player.substring(
+        player.indexOf('Future<void> _updateMediaSession('),
+        player.indexOf('void _handleMediaAction('),
+      );
+      expect(
+        mediaSession,
+        contains('final metadata = playbackPresenceMetadata('),
+      );
+      expect(mediaSession, contains('catalogEpisode: widget.launch.episode'));
+      expect(
+        mediaSession,
+        contains('titlePreference: ref.read(titleLanguagePreferenceProvider)'),
+      );
+      expect(mediaSession, contains('title: metadata.title'));
       expect(player, isNot(contains('title: widget.launch.episode.title,')));
     },
   );
@@ -49,14 +65,20 @@ void main() {
     expect(player, contains('playbackSpeed: playbackRate'));
   });
 
+  test('HUD has no diagnostic engine badge but retains decoder options', () {
+    expect(chrome, isNot(contains('engine-badge')));
+    expect(chrome, isNot(contains('engineLabel')));
+    expect(chrome, contains("ValueKey('\$engineKey-source-badge')"));
+    expect(player, contains("_usesMedia3 ? 'Media3 (Built in)' : 'MPV'"));
+    expect(player, contains('selected: decoderMode == mode'));
+  });
+
   test('MPV HUD exposes the existing safe next-episode handoff', () {
     expect(chrome, contains('icon: Icons.skip_previous_rounded'));
     expect(chrome, contains("label: 'Previous Episode'"));
-    expect(
-      RegExp(r'icon: Icons\.forward_rounded,').allMatches(chrome).length,
-      greaterThanOrEqualTo(2),
-    );
-    expect(chrome, contains('mirrorIconHorizontally: true'));
+    expect(chrome, contains('icon: Icons.fast_rewind_rounded'));
+    expect(chrome, contains('icon: Icons.fast_forward_rounded'));
+    expect(chrome, isNot(contains('icon: Icons.forward_rounded')));
     expect(chrome, contains('icon: Icons.skip_next_rounded'));
     expect(chrome, contains("label: 'Next Episode'"));
     expect(player, contains('onNextEpisode: _hasNextEpisodeControl'));
@@ -138,11 +160,15 @@ void main() {
       subtitlePicker,
     );
     final subtitleDiscovery = player.indexOf(
-      'waitForStableTrackSnapshot<List<SubtitleTrack>>',
+      'showPlayerCaptionPicker(',
       subtitlePicker,
     );
     expect(subtitleTimerCancel, greaterThan(subtitlePicker));
     expect(subtitleTimerCancel, lessThan(subtitleDiscovery));
+    expect(
+      player,
+      isNot(contains('waitForStableTrackSnapshot<List<SubtitleTrack>>')),
+    );
   });
 
   test('skip actions retain focus priority when the HUD hides', () {

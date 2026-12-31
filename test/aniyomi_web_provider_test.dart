@@ -66,6 +66,7 @@ class _Runtime {
     AniyomiRuntimeRequestStarter? starter,
     Future<void> Function(Uri)? validate,
     Duration runtimeLimit = const Duration(seconds: 1),
+    bool requiresLocalProxy = false,
     String preferred = 'eng',
     PlaybackAudioPreference preferredAudio = PlaybackAudioPreference.dub,
     String preferredAudioLanguage = 'auto',
@@ -78,6 +79,7 @@ class _Runtime {
     startRequest: starter,
     validateResultTarget: validate ?? (_) async {},
     runtimeLimit: runtimeLimit,
+    requiresLocalProxy: requiresLocalProxy,
     preferredSubtitleLanguage: preferred,
     preferredAudio: preferredAudio,
     preferredAudioLanguage: preferredAudioLanguage,
@@ -86,6 +88,197 @@ class _Runtime {
 }
 
 void main() {
+  test(
+    'transient catalog timeout retries the same lookup once and preserves episode matching',
+    () async {
+      final runtime = _Runtime();
+      final requests = <Map<String, dynamic>>[];
+      final diagnostics = <Map<String, Object?>>[];
+      var searches = 0;
+      final streams = await runtime
+          .provider(
+            runtimeLimit: const Duration(seconds: 40),
+            onDiagnostic: diagnostics.add,
+            callback: (request) async {
+              requests.add(request);
+              if (request['operation'] == 'search' && searches++ == 0) {
+                throw const AniyomiFailure('request_deadline_exceeded');
+              }
+              return runtime.request(request);
+            },
+          )
+          .streams(_episode);
+      expect(streams.single.matchedEpisodeNumber, 2);
+      expect(requests.map((r) => r['operation']), [
+        'search',
+        'search',
+        'details',
+        'episodes',
+        'videos',
+      ]);
+      expect(requests[0]['query'], requests[1]['query']);
+      expect(requests.first['timeoutMs'], 15000);
+      expect(requests.last['timeoutMs'], 10000);
+      expect(diagnostics.single['transient_retry_count'], 1);
+      expect(diagnostics.single['outcome'], 'success');
+      expect(diagnostics.single.containsKey('native_code'), isFalse);
+    },
+  );
+
+  test(
+    'only one automatic retry across all operations, even after recovery',
+    () async {
+      final runtime = _Runtime();
+      var searchCalls = 0;
+      var episodeCalls = 0;
+      final provider = runtime.provider(
+        runtimeLimit: const Duration(seconds: 40),
+        callback: (request) async {
+          if (request['operation'] == 'search' && searchCalls++ == 0) {
+            throw const AniyomiFailure(
+              'extension_execution_failed',
+              brokerFailure: 'network',
+              brokerReason: 'network_connect',
+            );
+          }
+          if (request['operation'] == 'episodes') {
+            episodeCalls++;
+            throw const AniyomiFailure('request_deadline_exceeded');
+          }
+          return runtime.request(request);
+        },
+      );
+      await expectLater(
+        provider.streams(_episode),
+        throwsA(
+          isA<AniyomiWebProviderFailure>().having(
+            (e) => e.toString(),
+            'message',
+            contains('title was found'),
+          ),
+        ),
+      );
+      expect(searchCalls, 2);
+      expect(episodeCalls, 1);
+    },
+  );
+
+  test(
+    'cancel during retry backoff does not dispatch a second request',
+    () async {
+      final runtime = _Runtime();
+      final cancellation = WebProviderCancellation();
+      var requests = 0;
+      final provider = runtime.provider(
+        runtimeLimit: const Duration(seconds: 40),
+        callback: (_) async {
+          requests++;
+          Timer(const Duration(milliseconds: 10), cancellation.cancel);
+          throw const AniyomiFailure('request_deadline_exceeded');
+        },
+      );
+      await expectLater(
+        provider.streams(_episode, cancellation: cancellation),
+        throwsA(isA<WebProviderSearchCancelled>()),
+      );
+      expect(requests, 1);
+    },
+  );
+
+  test(
+    'known local server APK is reported without starting a catalog request',
+    () async {
+      final runtime = _Runtime();
+      final diagnostics = <Map<String, Object?>>[];
+      await expectLater(
+        runtime
+            .provider(requiresLocalProxy: true, onDiagnostic: diagnostics.add)
+            .streams(_episode),
+        throwsA(
+          isA<AniyomiWebProviderFailure>().having(
+            (e) => e.requiresLocalProxy,
+            'local proxy',
+            true,
+          ),
+        ),
+      );
+      expect(runtime.calls, isEmpty);
+      expect(diagnostics.single['capability_code'], 'local_streaming_proxy');
+    },
+  );
+
+  test(
+    'HTTP refusals stop alias searching instead of repeating rejected requests',
+    () async {
+      for (final status in [403, 429]) {
+        final attempts = <Map<String, Object?>>[];
+        var requests = 0;
+        final runtime = _Runtime();
+        final provider = runtime.provider(
+          onDiagnostic: attempts.add,
+          callback: (_) async {
+            requests++;
+            throw AniyomiFailure.fromNative({
+              'error': 'extension_execution_failed',
+              'stage': 'source_search',
+              'cause': 'io',
+              'broker_status_class': '4xx',
+              'broker_status_code': status,
+              'broker_redirect_count': 0,
+              'broker_response_size_bucket': 'lt64k',
+              'message': 'PRIVATE_RESPONSE_TOKEN',
+            });
+          },
+        );
+        await expectLater(
+          provider.streams(_episode),
+          throwsA(isA<AniyomiWebProviderFailure>()),
+        );
+        expect(requests, 1);
+        expect(attempts, hasLength(1));
+        expect(attempts.single['broker_status_code'], status);
+        expect(attempts.toString(), isNot(contains('PRIVATE_RESPONSE_TOKEN')));
+      }
+    },
+  );
+
+  test(
+    'catalog-only video failure retains its capability and never retries extraction',
+    () async {
+      final attempts = <Map<String, Object?>>[];
+      final runtime = _Runtime();
+      var extractions = 0;
+      final provider = runtime.provider(
+        onDiagnostic: attempts.add,
+        callback: (request) async {
+          if (request['operation'] == 'videos') {
+            extractions++;
+            throw AniyomiFailure.fromNative({
+              'error': 'unsupported_extension_capability',
+              'stage': 'source_hosters',
+              'cause': 'unsupported_capability',
+              'capability_code': 'catalog_only',
+            });
+          }
+          return runtime.request(request);
+        },
+      );
+      await expectLater(
+        provider.streams(_episode),
+        throwsA(
+          isA<AniyomiWebProviderFailure>().having(
+            (error) => error.toString(),
+            'actionable explanation',
+            contains('not playable streams'),
+          ),
+        ),
+      );
+      expect(extractions, 1);
+      expect(attempts, hasLength(1));
+      expect(attempts.single['capability_code'], 'catalog_only');
+    },
+  );
+
   test(
     'accepts nested generic maps returned by Android StandardMessageCodec',
     () async {
@@ -1163,6 +1356,16 @@ void main() {
     },
   );
 
+  test('prefers a real episode number to a legacy label-only match', () async {
+    final runtime = _Runtime()
+      ..chapters = [
+        {'url': '/label-only', 'name': 'Episode 2', 'number': -1.0},
+        {'url': '/numbered', 'name': 'The actual title', 'number': 2.0},
+      ];
+    expect(await runtime.provider().streams(_episode), hasLength(1));
+    expect(runtime.calls.last['url'], '/numbered');
+  });
+
   test(
     'skips unsafe stream URLs and failed public-address validation',
     () async {
@@ -1337,6 +1540,7 @@ void main() {
         'stage': 'complete',
         'reason_code': 'streams_returned',
         'title_alias_count': 2,
+        'transient_retry_count': 0,
         'search_query_count': 1,
         'search_result_count': 1,
         'exact_title_match_count': 1,

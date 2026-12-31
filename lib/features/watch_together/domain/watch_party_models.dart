@@ -2,6 +2,7 @@ import 'package:anime_tv/core/preferences/title_language_preference.dart';
 import 'package:flutter/foundation.dart';
 import 'package:anime_tv/features/watch_together/domain/watch_party_source_descriptor.dart';
 import 'package:anime_tv/features/watch_together/domain/watch_party_timeline.dart';
+import 'watch_party_public_artwork.dart';
 
 enum WatchPartyRole { host, guest }
 
@@ -21,6 +22,8 @@ const _watchPartyAvatarHosts = <String>{
   'img.anili.st',
   'cdn.myanimelist.net',
   'api-cdn.myanimelist.net',
+  'media.kitsu.io',
+  'simkl.in',
 };
 
 @immutable
@@ -208,6 +211,7 @@ class WatchPartyMedia {
     required this.title,
     this.anilistId,
     this.episode,
+    this.format,
     this.titleEnglish,
     this.titleRomaji,
     this.titleNative,
@@ -222,6 +226,10 @@ class WatchPartyMedia {
   final String title;
   final int? anilistId;
   final int? episode;
+
+  /// Only the catalog movie discriminator is shared. Other formats retain
+  /// the legacy wire shape for older room services.
+  final String? format;
   final String? titleEnglish;
   final String? titleRomaji;
   final String? titleNative;
@@ -233,6 +241,30 @@ class WatchPartyMedia {
 
   bool get isCatalogEpisode =>
       kind == 'anilist' && anilistId != null && episode != null;
+
+  bool get isCatalogShow => kind == 'anilist' && anilistId != null;
+
+  /// A browsing preview cannot carry an episode, source, or timeline command.
+  WatchPartyMedia? asCatalogPreview() {
+    final publicTitle = watchPartyPublicTitle(title);
+    if (!isCatalogShow ||
+        anilistId! <= 0 ||
+        anilistId! > 20000000 ||
+        publicTitle == null) {
+      return null;
+    }
+    return WatchPartyMedia(
+      kind: 'anilist',
+      title: publicTitle,
+      anilistId: anilistId,
+      titleEnglish: watchPartyPublicTitle(titleEnglish),
+      titleRomaji: watchPartyPublicTitle(titleRomaji),
+      titleNative: watchPartyPublicTitle(titleNative),
+      format: format == 'MOVIE' ? 'MOVIE' : null,
+      year: year != null && year! > 0 && year! <= 3000 ? year : null,
+      coverUrl: watchPartyPublicCover(coverUrl),
+    );
+  }
 
   /// Watch Party identity stays canonical on the wire while each participant
   /// renders it with their own independent Title Language preference.
@@ -252,6 +284,7 @@ class WatchPartyMedia {
 
     add('anilist_id', anilistId);
     add('episode', episode);
+    add('format', format);
     add('title_english', titleEnglish);
     add('title_romaji', titleRomaji);
     add('title_native', titleNative);
@@ -271,6 +304,7 @@ class WatchPartyMedia {
       title: value['title'] as String? ?? 'Watch Party',
       anilistId: (value['anilist_id'] as num?)?.toInt(),
       episode: (value['episode'] as num?)?.toInt(),
+      format: value['format'] == 'MOVIE' ? 'MOVIE' : null,
       titleEnglish: value['title_english'] as String?,
       titleRomaji: value['title_romaji'] as String?,
       titleNative: value['title_native'] as String?,
@@ -299,6 +333,7 @@ class WatchPartyMedia {
     title: title,
     anilistId: anilistId,
     episode: episode,
+    format: format,
     titleEnglish: titleEnglish,
     titleRomaji: titleRomaji,
     titleNative: titleNative,
@@ -313,6 +348,7 @@ class WatchPartyMedia {
     title: title,
     anilistId: anilistId,
     episode: episode,
+    format: format,
     titleEnglish: titleEnglish,
     titleRomaji: titleRomaji,
     titleNative: titleNative,
@@ -322,10 +358,44 @@ class WatchPartyMedia {
     sourceDescriptor: sourceDescriptor,
   );
 
+  /// Older brokers do not allow the optional native title field. Dropping it
+  /// preserves the canonical catalog target and source fingerprint.
+  WatchPartyMedia withoutNativeTitle() => WatchPartyMedia(
+    kind: kind,
+    title: title,
+    anilistId: anilistId,
+    episode: episode,
+    format: format,
+    titleEnglish: titleEnglish,
+    titleRomaji: titleRomaji,
+    year: year,
+    coverUrl: coverUrl,
+    timelineFingerprint: timelineFingerprint,
+    timelineProfile: timelineProfile,
+    sourceDescriptor: sourceDescriptor,
+  );
+
+  /// A legacy room service may not know the optional movie discriminator.
+  WatchPartyMedia withoutFormat() => WatchPartyMedia(
+    kind: kind,
+    title: title,
+    anilistId: anilistId,
+    episode: episode,
+    titleEnglish: titleEnglish,
+    titleRomaji: titleRomaji,
+    titleNative: titleNative,
+    year: year,
+    coverUrl: coverUrl,
+    timelineFingerprint: timelineFingerprint,
+    timelineProfile: timelineProfile,
+    sourceDescriptor: sourceDescriptor,
+  );
+
   bool sameTimeline(WatchPartyMedia other) =>
       kind == other.kind &&
       anilistId == other.anilistId &&
       episode == other.episode &&
+      format == other.format &&
       (timelineFingerprint == null ||
           other.timelineFingerprint == null ||
           timelineFingerprint == other.timelineFingerprint);
@@ -337,6 +407,7 @@ class WatchPartyMedia {
       title == other.title &&
       anilistId == other.anilistId &&
       episode == other.episode &&
+      format == other.format &&
       titleEnglish == other.titleEnglish &&
       titleRomaji == other.titleRomaji &&
       titleNative == other.titleNative &&
@@ -352,6 +423,7 @@ class WatchPartyMedia {
     title,
     anilistId,
     episode,
+    format,
     titleEnglish,
     titleRomaji,
     titleNative,
@@ -382,6 +454,8 @@ class WatchPartySnapshot {
     this.participants = const <WatchPartyParticipant>[],
     this.events = const <WatchPartyEvent>[],
     this.media,
+    this.previewMedia,
+    this.previewRevision = 0,
   });
 
   final String roomCode;
@@ -389,6 +463,8 @@ class WatchPartySnapshot {
   final int revision;
   final int resyncRevision;
   final WatchPartyMedia? media;
+  final WatchPartyMedia? previewMedia;
+  final int previewRevision;
   final bool playing;
   final Duration position;
   final DateTime effectiveAt;
@@ -420,6 +496,7 @@ class WatchPartySnapshot {
     DateTime? receivedAt,
   }) {
     final media = value['media'];
+    final preview = value['preview_media'];
     final participantCount =
         ((value['participant_count'] as num?)?.toInt() ?? 0).clamp(
           0,
@@ -465,6 +542,13 @@ class WatchPartySnapshot {
               media.map((key, value) => MapEntry(key.toString(), value)),
             )
           : null,
+      previewMedia: preview is Map
+          ? WatchPartyMedia.fromJson(
+              preview.map((key, value) => MapEntry(key.toString(), value)),
+            ).asCatalogPreview()
+          : null,
+      previewRevision: ((value['preview_revision'] as num?)?.toInt() ?? 0)
+          .clamp(0, 1 << 53),
       playing: value['playing'] as bool? ?? false,
       position: Duration(
         milliseconds: (value['position_ms'] as num?)?.toInt() ?? 0,

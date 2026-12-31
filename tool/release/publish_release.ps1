@@ -13,6 +13,10 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$ChecksumsPath,
 
+    [string]$WindowsInstallerPath = "",
+
+    [string]$AppSourcePath = "",
+
     [string]$ReleaseNotesPath = "",
 
     [string]$NativeLicenseReviewPath = "",
@@ -25,31 +29,37 @@ param(
 
     [string]$UnreviewedBetaAcknowledgement = "",
 
+    [switch]$KeepBetaBridgeLatest,
+
     [switch]$Publish
 )
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot "release_version_policy.ps1")
 
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $pubspecText = Get-Content -LiteralPath (Join-Path $repositoryRoot "pubspec.yaml") -Raw
 $versionMatch = [regex]::Match(
     $pubspecText,
-    '(?m)^version:\s*((?<major>[12])\.\d+\.\d+)\+(?<code>\d+)\s*$'
+    '(?m)^version:\s*((?<major>[12])\.\d+(?:\.\d+)?)\+(?<code>\d+)\s*$'
 )
 if (-not $versionMatch.Success) {
-    throw "pubspec.yaml does not contain a supported Public 1.x or Beta 2.x version and Android build code."
+    throw "pubspec.yaml does not contain a supported Public 1.x or Beta 1.x.x/legacy 2.x.x version and Android build code."
 }
 
 $versionName = $versionMatch.Groups[1].Value
-$versionMajor = [int]$versionMatch.Groups['major'].Value
 $buildCode = $versionMatch.Groups['code'].Value
-$expectedMajor = 2
-if ($versionMajor -ne $expectedMajor) {
-    throw "$Channel releases require a $expectedMajor.x version; pubspec.yaml contains $versionName."
+if ($versionName -notmatch '^[12]\.\d+\.\d+$') {
+    throw "$Channel releases require a 1.x.x or transitional 2.x.x version; pubspec.yaml contains $versionName."
 }
 
 $releaseTag = "v$versionName"
+if ($KeepBetaBridgeLatest -and $versionName -cnotmatch '^1\.\d+\.\d+$') {
+    throw 'Keeping the temporary Beta bridge Latest requires a renumbered 1.x.x candidate.'
+}
+$expectedLatestTag = if ($KeepBetaBridgeLatest) { 'v2.0.80' } else { $releaseTag }
+$latestSelectionArgument = if ($KeepBetaBridgeLatest) { '--latest=false' } else { "--latest" }
 $repository = "LindersOSX/TetoTV-Beta"
 $releaseTitle = "TetoTV $versionName Beta - Android TV / Google TV / Fire TV"
 $unreviewedBetaAcknowledgementText = "PUBLISH UNREVIEWED BETA"
@@ -95,6 +105,12 @@ $resolvedNativeSource = (Resolve-Path -LiteralPath $NativeSourcePath).Path
 $resolvedChecksums = (Resolve-Path -LiteralPath $ChecksumsPath).Path
 $resolvedNotes = (Resolve-Path -LiteralPath $ReleaseNotesPath).Path
 $sourceNotesText = [IO.File]::ReadAllText($resolvedNotes)
+$retainedBridgeMarker = '<!-- tetotv-retained-beta-bridge-latest: v2.0.80 -->'
+$retainedBridgeMarkerCount = @([regex]::Matches($sourceNotesText, [regex]::Escape($retainedBridgeMarker))).Count
+if (($KeepBetaBridgeLatest -and $retainedBridgeMarkerCount -ne 1) -or
+    (-not $KeepBetaBridgeLatest -and $sourceNotesText -match 'tetotv-retained-beta-bridge-latest')) {
+    throw 'Temporary bridge notes require -KeepBetaBridgeLatest and its exact retained-bridge marker once; ordinary Latest releases must omit the marker.'
+}
 $normalizedSourceNotesText = $sourceNotesText.Replace("`r`n", "`n")
 if ($sourceNotesText -match '(?im)<!--\s*tetotv-(?:native-license-review-(?:sha256|attestation-base64|signature-base64|status)|unreviewed-beta-declaration-(?:sha256|base64)):') {
     throw "The source release-notes file must not contain publisher-added native-license evidence markers."
@@ -126,6 +142,22 @@ elseif ($sourceDisclosureCount -ne 0) {
     -ReleaseNotesPath $resolvedNotes
 
 $assetPaths = @($resolvedApk, $resolvedNativeSource, $resolvedChecksums)
+$hasWindowsInstaller = -not [string]::IsNullOrWhiteSpace($WindowsInstallerPath)
+$hasAppSource = -not [string]::IsNullOrWhiteSpace($AppSourcePath)
+if ($hasWindowsInstaller -ne $hasAppSource) {
+    throw "Combined Beta publication requires both the Windows installer and application source ZIP."
+}
+if ($hasWindowsInstaller) {
+    $resolvedWindowsInstaller = (Resolve-Path -LiteralPath $WindowsInstallerPath).Path
+    $resolvedAppSource = (Resolve-Path -LiteralPath $AppSourcePath).Path
+    $windowsVerification = @{
+        InstallerPath = $resolvedWindowsInstaller
+        AppSourcePath = $resolvedAppSource
+    }
+    & (Join-Path $PSScriptRoot "verify_windows_release_payload.ps1") @windowsVerification
+    $assetPaths += @($resolvedWindowsInstaller, $resolvedAppSource)
+    $releaseTitle = "TetoTV $versionName Beta - Android and Windows"
+}
 $expectedAssets = @($assetPaths | ForEach-Object {
     $item = Get-Item -LiteralPath $_
     [pscustomobject]@{
@@ -415,7 +447,8 @@ function Assert-GitHubRelease {
         [string]$BuildCode,
         [string]$NativeLicenseReviewSha256 = "",
         [string]$UnreviewedBetaDeclarationSha256 = "",
-        [bool]$ExpectedDraft
+        [bool]$ExpectedDraft,
+        [string]$ExpectedLatestTag = $Tag
     )
 
     # GitHub may briefly omit a newly created draft (or retain its old draft
@@ -590,6 +623,10 @@ function Assert-GitHubRelease {
             throw "Release is missing the unique asset '$($expected.Name)'."
         }
         $hosted = $matches[0]
+        if ($expected.Name -like "*-windows-x64-release-setup.exe" -and
+            ($hosted.state -cne "uploaded" -or $hosted.digest -cne "sha256:$($expected.Sha256)")) {
+            throw "The hosted Windows installer must be uploaded with its verified GitHub SHA-256 digest."
+        }
         if ([long]$hosted.size -ne [long]$expected.Size) {
             throw "Hosted asset size mismatch: $($expected.Name)."
         }
@@ -721,13 +758,22 @@ function Assert-GitHubRelease {
         $latest = $null
         for ($attempt = 1; $attempt -le $maxSnapshotAttempts; $attempt++) {
             $latest = Get-LatestGitHubRelease $Repository
-            if ($null -ne $latest -and $latest.tag_name -ceq $Tag) { break }
+            if ($null -ne $latest -and $latest.tag_name -ceq $ExpectedLatestTag) { break }
             if ($attempt -lt $maxSnapshotAttempts) {
                 Start-Sleep -Milliseconds 1500
             }
         }
-        if ($null -eq $latest -or $latest.tag_name -cne $Tag) {
-            throw "$Repository does not expose published $Tag through /releases/latest."
+        if ($null -eq $latest -or $latest.tag_name -cne $ExpectedLatestTag) {
+            throw "$Repository does not expose expected $ExpectedLatestTag through /releases/latest after publishing $Tag."
+        }
+        if ($ExpectedLatestTag -cne $Tag) {
+            $bridgeMarkers = [regex]::Matches([string]$latest.body,
+                '<!--\s*tetotv-android-version-code\s*:\s*([0-9]+)\s*-->')
+            if ($bridgeMarkers.Count -ne 1 -or
+                $bridgeMarkers[0].Groups[1].Value -cne '410060' -or
+                [bool]$latest.draft -or [bool]$latest.prerelease) {
+                throw 'Retained Beta bridge Latest metadata changed during publication.'
+            }
         }
     }
 }
@@ -738,6 +784,7 @@ Write-Host "  Tag:        $releaseTag"
 Write-Host "  Build code: $buildCode"
 Write-Host "  Title:      $releaseTitle"
 Write-Host "  Assets:     $($expectedAssets.Count)"
+Write-Host "  Latest:     $expectedLatestTag"
 foreach ($asset in $expectedAssets) {
     Write-Host "    $($asset.Name) ($($asset.Size) bytes; sha256:$($asset.Sha256))"
 }
@@ -838,6 +885,35 @@ try {
     }
 
     $latest = Get-LatestGitHubRelease $repository
+    if ($KeepBetaBridgeLatest) {
+        if ($null -eq $latest) { throw 'The temporary Beta bridge must already be published as Latest.' }
+        $bridgeMarkers = [regex]::Matches([string]$latest.body,
+            '<!--\s*tetotv-android-version-code\s*:\s*([0-9]+)\s*-->')
+        if ($bridgeMarkers.Count -ne 1 -or [bool]$latest.draft -or [bool]$latest.prerelease -or
+            -not (Test-TetoRetainedBetaBridgeLatest `
+                -LatestTag ([string]$latest.tag_name) `
+                -LatestBuildCode ([long]$bridgeMarkers[0].Groups[1].Value) `
+                -CandidateVersion $versionName -CandidateBuildCode ([long]$buildCode))) {
+            throw 'Keeping the Beta bridge Latest requires exact v2.0.80/410060 and a higher-code 1.0.81-or-newer APK.'
+        }
+        # Latest is intentionally not the newest Android build during this
+        # window. Compare all completed releases, not just the retained bridge.
+        $historyResult = Invoke-GitHubCli -Arguments @(
+            'api', '--paginate', '--slurp', "repos/$repository/releases?per_page=100"
+        )
+        $historyPages = @(($historyResult.Output -join "`n") | ConvertFrom-Json)
+        foreach ($historyRelease in @($historyPages | ForEach-Object { @($_) })) {
+            if ([bool]$historyRelease.draft -or
+                [string]$historyRelease.tag_name -cnotmatch '^v[12]\.\d+\.\d+(?:-r[1-9][0-9]*)?$') { continue }
+            $historyCodes = [regex]::Matches([string]$historyRelease.body,
+                '<!--\s*tetotv-android-version-code\s*:\s*([0-9]+)\s*-->')
+            if ($historyCodes.Count -gt 1) { throw 'Release history contains ambiguous build-code metadata.' }
+            if ($historyCodes.Count -eq 1 -and
+                [long]$buildCode -le [long]$historyCodes[0].Groups[1].Value) {
+                throw 'Android build code must exceed every completed Beta release, not only the retained bridge.'
+            }
+        }
+    }
     if ($null -ne $latest) {
         try {
             $latestVersion = [version]([string]$latest.tag_name).TrimStart('v')
@@ -846,13 +922,20 @@ try {
         catch {
             throw "The latest or candidate $Channel version in $repository is not valid semantic version data."
         }
-        if ($candidateVersion -le $latestVersion) {
-            throw "Candidate $Channel $versionName must be newer than latest $($latest.tag_name) in $repository."
-        }
         $latestBuildMatch = [regex]::Match(
             [string]$latest.body,
             '(?is)tetotv-android-version-code:\s*(?<code>\d+)'
         )
+        $numberingTransition = $Channel -ceq "Beta" -and $latestBuildMatch.Success -and (
+            Test-TetoBetaVersionNumberingTransition `
+                -LatestTag ([string]$latest.tag_name) `
+                -LatestBuildCode ([long]$latestBuildMatch.Groups['code'].Value) `
+                -CandidateVersion $versionName `
+                -CandidateBuildCode ([long]$buildCode)
+        )
+        if ($candidateVersion -le $latestVersion -and -not $numberingTransition) {
+            throw "Candidate $Channel $versionName must be newer than latest $($latest.tag_name) in $repository."
+        }
         if (
             $latestBuildMatch.Success -and
             [long]$buildCode -le [long]$latestBuildMatch.Groups['code'].Value
@@ -912,18 +995,15 @@ try {
     )
 
     try {
-        Invoke-GitHubCli -Arguments @(
-            "release", "create", $releaseTag,
-            $resolvedApk,
-            $resolvedNativeSource,
-            $resolvedChecksums,
+        $createArguments = @("release", "create", $releaseTag) + $assetPaths + @(
             "--repo", $repository,
             "--draft",
             "--latest=false",
             "--title", $releaseTitle,
             "--notes-file", $verifiedNotesPath,
             "--verify-tag"
-        ) | Out-Null
+        )
+        Invoke-GitHubCli -Arguments $createArguments | Out-Null
         # This is the publication boundary: re-download every private draft
         # asset and run the complete APK/native/source/checksum verifier before
         # the release becomes visible. No asset can bypass the draft gate.
@@ -942,7 +1022,7 @@ try {
             "release", "edit", $releaseTag,
             "--repo", $repository,
             "--draft=false",
-            "--latest",
+            $latestSelectionArgument,
             "--verify-tag"
         ) | Out-Null
 
@@ -955,7 +1035,8 @@ try {
             -BuildCode $buildCode `
             -NativeLicenseReviewSha256 $nativeLicenseReviewSha256 `
             -UnreviewedBetaDeclarationSha256 $unreviewedBetaDeclarationSha256 `
-            -ExpectedDraft $false
+            -ExpectedDraft $false `
+            -ExpectedLatestTag $expectedLatestTag
     }
     catch {
         # `gh release create` creates the draft before uploading each asset.

@@ -1,4 +1,5 @@
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
 import 'package:anime_tv/core/widgets/tv_text_input.dart';
 import 'package:anime_tv/features/auth/data/torbox_device_auth_client.dart';
 import 'package:anime_tv/features/auth/presentation/torbox_pairing_screen.dart';
@@ -44,11 +45,21 @@ void main() {
       _customPalette.background,
     );
     expect(_decorationColors(tester), contains(_customPalette.surface));
-    expect(_decorationColors(tester), contains(_customPalette.surfaceRaised));
     expect(
-      tester
-          .widget<Icon>(find.byIcon(Icons.play_circle_outline_rounded).first)
-          .color,
+      _decorationColors(tester),
+      contains(TetoBoxStyle.fill(_customPalette)),
+    );
+    expect(
+      _decorationColors(tester),
+      contains(
+        Color.alphaBlend(
+          _customPalette.accent.withValues(alpha: .08),
+          TetoBoxStyle.fill(_customPalette),
+        ),
+      ),
+    );
+    expect(
+      tester.widget<Icon>(find.byIcon(Icons.cloud_done_outlined).first).color,
       _customPalette.accentBright,
     );
     expect(tester.takeException(), isNull);
@@ -70,7 +81,10 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(_decorationColors(tester), contains(_customPalette.surface));
+    expect(
+      _decorationColors(tester),
+      contains(TetoBoxStyle.fill(_customPalette)),
+    );
     final qr = tester.widget<QrImageView>(find.byType(QrImageView));
     expect(qr.backgroundColor, Colors.white);
     expect(qr.eyeStyle.color, Colors.black);
@@ -104,14 +118,14 @@ void main() {
     final panelDecoration = panel.decoration! as BoxDecoration;
     expect(
       panelDecoration.border!.top.color,
-      _customPalette.accentBright.withValues(alpha: .82),
+      TetoBoxStyle.outline(_customPalette),
     );
     expect(
       _paintedColors(tester),
       contains(
         Color.alphaBlend(
-          Colors.white.withValues(alpha: .075),
-          _customPalette.surface,
+          _customPalette.primaryText.withValues(alpha: .045),
+          TetoBoxStyle.fill(_customPalette),
         ),
       ),
     );

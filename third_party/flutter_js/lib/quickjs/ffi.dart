@@ -9,6 +9,7 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 import 'package:ffi/ffi.dart';
+import 'callback_safety.dart';
 
 extension ListFirstWhere<T> on Iterable<T> {
   T? firstWhereOrNull(bool Function(T) test) {
@@ -202,15 +203,32 @@ class _RuntimeOpaque {
 
 final Map<Pointer<JSRuntime>, _RuntimeOpaque> runtimeOpaques = Map();
 
+// JS_EXCEPTION is an immediate value, independent of any context/runtime.
+// Prepare one wrapper before registering a callback, so failure handling does
+// not allocate or re-enter QuickJS. Its few bytes live for this isolate's life.
+Pointer<JSValue>? _callbackExceptionValue;
+
 Pointer<JSValue> channelDispacher(
   Pointer<JSContext> ctx,
   int type,
   Pointer<JSValue> argv,
 ) {
-  final rt = type == JSChannelType.FREE_OBJECT
-      ? ctx.cast<JSRuntime>()
-      : jsGetRuntime(ctx);
-  return runtimeOpaques[rt]!._channel(ctx, type, argv);
+  return invokeNativePointerCallbackSafely(
+    () {
+      if (ctx.address == 0) throw StateError('JavaScript context unavailable');
+      final rt = type == JSChannelType.FREE_OBJECT
+          ? ctx.cast<JSRuntime>()
+          : jsGetRuntime(ctx);
+      final opaque = runtimeOpaques[rt];
+      if (opaque == null) throw StateError('JavaScript runtime unavailable');
+      return opaque._channel(ctx, type, argv);
+    },
+    // Only method calls dereference their result in the native bridge.
+    // Module loading uses null for failure; notifications/finalizers ignore it.
+    exceptionalReturn: type == JSChannelType.METHON
+        ? (_callbackExceptionValue ?? nullptr)
+        : nullptr,
+  );
 }
 
 Pointer<JSRuntime> jsNewRuntime(
@@ -218,6 +236,7 @@ Pointer<JSRuntime> jsNewRuntime(
   int timeout,
   ReceivePort port,
 ) {
+  _callbackExceptionValue ??= jsEXCEPTION();
   final rt = _jsNewRuntime(Pointer.fromFunction(channelDispacher), timeout);
   runtimeOpaques[rt] = _RuntimeOpaque(callback, port);
   return rt;
@@ -253,23 +272,28 @@ final void Function(Pointer<JSRuntime>) _jsFreeRuntime = _qjsLib
 void jsFreeRuntime(Pointer<JSRuntime> rt) {
   final referenceleak = <String>[];
   final opaque = runtimeOpaques[rt];
-  if (opaque != null) {
-    while (opaque._ref.isNotEmpty) {
-      final ref = opaque._ref.first;
-      ref.destroy();
-      runtimeOpaques[rt]?._ref.remove(ref);
-    }
-    while (opaque._ref.isNotEmpty) {
-      final ref = opaque._ref.first;
-      final objStrs = ref.toString().split('\n');
-      final objStr = objStrs.length > 0 ? objStrs[0] + " ..." : objStrs[0];
-      referenceleak.add(
-        "  ${identityHashCode(ref)}\t${ref._refCount + 1}\t${ref.runtimeType.toString()}\t$objStr",
-      );
-      ref.destroy();
-    }
+  if (opaque == null) return; // Never free an already-released native runtime.
+  while (opaque._ref.isNotEmpty) {
+    final ref = opaque._ref.first;
+    ref.destroy();
+    runtimeOpaques[rt]?._ref.remove(ref);
   }
-  _jsFreeRuntime(rt);
+  while (opaque._ref.isNotEmpty) {
+    final ref = opaque._ref.first;
+    final objStrs = ref.toString().split('\n');
+    final objStr = objStrs.length > 0 ? objStrs[0] + " ..." : objStrs[0];
+    referenceleak.add(
+      "  ${identityHashCode(ref)}\t${ref._refCount + 1}\t${ref.runtimeType.toString()}\t$objStr",
+    );
+    ref.destroy();
+  }
+  try {
+    _jsFreeRuntime(rt);
+  } finally {
+    // Keep the entry alive during native finalizers, then release all Dart
+    // callback/port references and reject late callbacks safely.
+    runtimeOpaques.remove(rt);
+  }
   if (referenceleak.length > 0) {
     throw ('reference leak:\n    ADDR\tREF\tTYPE\tPROP\n' +
         referenceleak.join('\n'));

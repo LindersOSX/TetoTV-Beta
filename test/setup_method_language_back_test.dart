@@ -145,6 +145,12 @@ void main() {
         await tester.ensureVisible(french);
         await tester.tap(french);
         await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('before-start-screen')),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(const ValueKey('before-start-continue')));
+        await tester.pumpAndSettle();
         expect(find.byType(LanguageSelectionScreen), findsNothing);
         expect(
           find.byKey(const ValueKey('setup-method-screen')),
@@ -198,6 +204,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(SetupMethodScreen), findsNothing);
     await tester.tap(find.byKey(const ValueKey('choose-language-hi')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('before-start-screen')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('before-start-continue')));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('setup-method-screen')), findsOneWidget);
     final beforeBack = await _storage.readAll();

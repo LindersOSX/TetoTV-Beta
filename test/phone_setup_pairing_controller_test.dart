@@ -14,6 +14,8 @@ import 'package:anime_tv/features/settings/application/phone_setup_pairing_contr
 import 'package:anime_tv/features/settings/application/premiumize_settings_controller.dart';
 import 'package:anime_tv/features/settings/application/real_debrid_settings_controller.dart';
 import 'package:anime_tv/features/settings/application/settings_preferences_controller.dart';
+import 'package:anime_tv/features/settings/application/setup_extensions_provider.dart';
+import 'package:anime_tv/features/settings/application/setup_progress_controller.dart';
 import 'package:anime_tv/features/settings/application/torbox_settings_controller.dart';
 import 'package:anime_tv/features/settings/application/tracking_accounts_controller.dart';
 import 'package:anime_tv/features/settings/data/phone_setup_crypto.dart';
@@ -34,6 +36,130 @@ void main() {
 
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
   tearDown(() => FlutterSecureStorage.setMockInitialValues({}));
+
+  for (final kind in ['seanime', 'aniyomi-anime', 'aniyomi-manga', 'none']) {
+    test(
+      'phone setup completes without scheduling archived $kind sources',
+      () async {
+        final importer = _ImporterFixture();
+        addTearDown(importer.dispose);
+        const repo = 'https://repo.example/index.json';
+        final bundle = PhoneSetupBundle(
+          preferences: const PhoneSetupPreferences(),
+          repositoryUrls: kind == 'seanime' ? const [repo] : const [],
+          aniyomiAnimeRepositoryUrls: kind == 'aniyomi-anime'
+              ? const [repo]
+              : const [],
+          aniyomiMangaRepositoryUrls: kind == 'aniyomi-manga'
+              ? const [repo]
+              : const [],
+          manifestUrls: const [],
+          credentials: const PhoneSetupCredentials(),
+        );
+        final api = _FakeApi()
+          ..pollResults.add(
+            PhoneSetupPollResult(
+              status: PhoneSetupPairingStatus.submitted,
+              revision: 1,
+              envelope: _envelope(),
+            ),
+          );
+        final container = ProviderContainer(
+          overrides: [
+            secureStorageProvider.overrideWithValue(storage),
+            phoneSetupPairingApiProvider.overrideWithValue(api),
+            phoneSetupCryptographyProvider.overrideWithValue(
+              _FakeCrypto(bundle),
+            ),
+            phoneSetupBundleImporterProvider.overrideWithValue(
+              importer.importer,
+            ),
+            // Simulate the saved repository snapshot changing during import. The
+            // pre-import cached result must not hide the post-approval install step.
+            setupExtensionsAvailableProvider.overrideWith(
+              (ref) async => importer.importedSources.isNotEmpty,
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+        expect(
+          await container.read(setupExtensionsAvailableProvider.future),
+          isFalse,
+        );
+        final controller = container.read(
+          phoneSetupPairingControllerProvider.notifier,
+        );
+        await controller.startOrResume();
+        await _waitFor(
+          () => controller.state.stage == PhoneSetupViewStage.review,
+        );
+        await controller.applyReviewedSetup();
+        expect(controller.state.stage, PhoneSetupViewStage.completed);
+        expect(
+          container.read(setupProgressProvider).extensionInstallPending,
+          isFalse,
+        );
+        expect(
+          await storage.read(key: phoneSetupExtensionsPendingStorageKey),
+          isNull,
+        );
+        expect(await storage.read(key: phoneSetupSessionStorageKey), isNull);
+        expect(importer.importedSources, isEmpty);
+      },
+    );
+  }
+
+  test(
+    'failed final checkpoint retains applied revision for restart without reimport',
+    () async {
+      final importer = _ImporterFixture();
+      addTearDown(importer.dispose);
+      final api = _FakeApi()
+        ..pollResults.add(
+          PhoneSetupPollResult(
+            status: PhoneSetupPairingStatus.submitted,
+            revision: 2,
+            envelope: _envelope(),
+          ),
+        );
+      final controller = PhoneSetupPairingController(
+        storage,
+        api,
+        _FakeCrypto(_emptyBundle()),
+        importer.importer,
+        () async => throw StateError('Checkpoint temporarily unavailable'),
+      );
+      await controller.startOrResume();
+      await _waitFor(
+        () => controller.state.stage == PhoneSetupViewStage.review,
+      );
+      await controller.applyReviewedSetup();
+      final saved =
+          jsonDecode((await storage.read(key: phoneSetupSessionStorageKey))!)
+              as Map;
+      expect(saved['applied_revision'], 2);
+      controller.dispose();
+
+      var finished = false;
+      final resumedCrypto = _FakeCrypto(_emptyBundle());
+      final resumed = PhoneSetupPairingController(
+        storage,
+        api,
+        resumedCrypto,
+        importer.importer,
+        () async => finished = true,
+      );
+      addTearDown(resumed.dispose);
+      await resumed.startOrResume();
+      await _waitFor(
+        () => resumed.state.stage == PhoneSetupViewStage.completed,
+      );
+      expect(finished, isTrue);
+      expect(resumedCrypto.decryptCalls, 0);
+      expect(api.createCalls, 1);
+      expect(await storage.read(key: phoneSetupSessionStorageKey), isNull);
+    },
+  );
 
   group('PhoneSetupPairingController lifecycle', () {
     test(
@@ -501,6 +627,50 @@ void main() {
         expect(setupCompleteCalls, 0);
       },
     );
+
+    test(
+      'phone setup skips both archived Aniyomi repository types',
+      () async {
+        final fixture = _ImporterFixture();
+        addTearDown(fixture.dispose);
+        final result = await fixture.importer.apply(
+          const PhoneSetupBundle(
+            protocolVersion: 4,
+            preferences: PhoneSetupPreferences(),
+            repositoryUrls: [],
+            manifestUrls: [],
+            aniyomiAnimeRepositoryUrls: [
+              'https://anime.example/index.min.json',
+            ],
+            aniyomiMangaRepositoryUrls: ['https://manga.example/index.pb'],
+            credentials: PhoneSetupCredentials(),
+          ),
+        );
+        expect(result.applied, isTrue);
+        expect(result.aniyomiRepositoriesAdded, 0);
+        expect(fixture.importedSources, isEmpty);
+      },
+    );
+
+    test('a failed Aniyomi-only setup restores the previous sources', () async {
+      final fixture = _ImporterFixture(
+        sourceImportFails: true,
+        initialSources: ['existing'],
+      );
+      addTearDown(fixture.dispose);
+      final result = await fixture.importer.apply(
+        const PhoneSetupBundle(
+          protocolVersion: 4,
+          preferences: PhoneSetupPreferences(),
+          repositoryUrls: [],
+          manifestUrls: [],
+          aniyomiMangaRepositoryUrls: ['https://manga.example/index.pb'],
+          credentials: PhoneSetupCredentials(),
+        ),
+      );
+      expect(result.applied, isFalse);
+      expect(fixture.importedSources, ['existing']);
+    });
 
     test('retired Classic Layout phone payload imports as Automatic', () async {
       final importer = _ImporterFixture();
@@ -1145,13 +1315,18 @@ class _ImporterFixture {
       importSources: (payload) async {
         importedSources
           ..addAll(payload.repositoryUrls)
-          ..addAll(payload.manifestUrls);
+          ..addAll(payload.manifestUrls)
+          ..addAll(payload.aniyomiAnimeRepositoryUrls)
+          ..addAll(payload.aniyomiMangaRepositoryUrls);
         if (sourceImportFails) {
           throw StateError('Injected source import failure.');
         }
         return SourceImportSummary(
           repositoriesAdded: payload.repositoryUrls.length,
           manifestsAdded: payload.manifestUrls.length,
+          aniyomiRepositoriesAdded:
+              payload.aniyomiAnimeRepositoryUrls.length +
+              payload.aniyomiMangaRepositoryUrls.length,
         );
       },
       commitSources: (_) {},

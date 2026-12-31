@@ -8,6 +8,7 @@ import 'package:anime_tv/features/downloads/application/offline_download_keep_al
 import 'package:anime_tv/features/downloads/data/dio_download_transfer_client.dart';
 import 'package:anime_tv/features/downloads/data/download_repository.dart';
 import 'package:anime_tv/features/downloads/data/offline_download_storage.dart';
+import 'package:anime_tv/features/downloads/data/offline_download_locations.dart';
 import 'package:anime_tv/features/downloads/domain/download_job.dart';
 import 'package:anime_tv/features/downloads/domain/downloaded_episode_asset.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -80,6 +81,35 @@ void main() {
       isFalse,
     );
   });
+
+  test(
+    'desktop close/sleep pauses active and queued jobs, preserves parts and permits explicit resume',
+    () async {
+      final client = _BlockingFirstTransferClient(totalBytes: 32);
+      final controller = DownloadManagerController(
+        repository: repository,
+        storage: storage,
+        transferClient: client,
+        autoInitialize: false,
+      );
+      addTearDown(controller.dispose);
+      final first = await controller.enqueue(_request());
+      await client.firstStarted.future;
+      final second = await controller.enqueue(_request(episode: 2));
+      await controller.pauseForDesktopSuspend();
+      expect(controller.state.job(first.id)?.status, DownloadJobStatus.paused);
+      expect(controller.state.job(second.id)?.status, DownloadJobStatus.paused);
+      expect(client.calls, 1);
+      expect(await (await storage.partFile(first)).length(), 5);
+      await controller.resume(first.id);
+      await _waitFor(
+        () =>
+            controller.state.job(first.id)?.status ==
+            DownloadJobStatus.completed,
+      );
+      expect(controller.state.job(second.id)?.status, DownloadJobStatus.paused);
+    },
+  );
 
   test('an active transfer owns and releases a background lease', () async {
     final keepAlive = _RecordingKeepAlive();
@@ -413,6 +443,68 @@ void main() {
     },
   );
 
+  test(
+    'a disconnected download drive does not erase completed jobs or hide the queue',
+    () async {
+      final locations = OfflineDownloadLocations(
+        read: () async => null,
+        write: (_) async {},
+      );
+      storage = OfflineDownloadStorage(
+        resolveRoot: () async =>
+            Directory('${temporary.path}/offline_downloads'),
+        locations: locations,
+      );
+      final drive = await Directory('${temporary.path}/usb').create();
+      await storage.chooseDirectory(drive);
+      final first = DownloadManagerController(
+        repository: repository,
+        storage: storage,
+        transferClient: _ImmediateTransferClient(totalBytes: 32),
+        autoInitialize: false,
+      );
+      final custom = await first.enqueue(_request());
+      await _waitFor(
+        () => first.state.job(custom.id)?.status == DownloadJobStatus.completed,
+      );
+      await storage.useDefaultDirectory();
+      final local = await first.enqueue(_request(episode: 2));
+      await _waitFor(
+        () => first.state.job(local.id)?.status == DownloadJobStatus.completed,
+      );
+      await first.pauseForDesktopSuspend();
+      first.dispose();
+      final offlineDrive = await drive.rename('${temporary.path}/unplugged');
+      final restored = DownloadManagerController(
+        repository: repository,
+        storage: storage,
+        transferClient: _ImmediateTransferClient(totalBytes: 32),
+        autoInitialize: false,
+      );
+      addTearDown(restored.dispose);
+      await restored.initialize();
+      expect(restored.state.initialized, isTrue);
+      expect(
+        restored.state.job(custom.id)?.status,
+        DownloadJobStatus.completed,
+      );
+      expect(
+        restored.state.job(custom.id)?.errorCode,
+        'download_location_unavailable',
+      );
+      expect(restored.state.job(local.id)?.status, DownloadJobStatus.completed);
+      await offlineDrive.rename(drive.path);
+      expect(await (await storage.finalFile(custom)).length(), 32);
+      await restored.refreshStorageUsage();
+      expect(restored.state.job(custom.id)?.errorCode, isNull);
+      expect(
+        restored.state.job(custom.id)?.status,
+        DownloadJobStatus.completed,
+      );
+      expect(restored.state.storageUsedBytes, 64);
+    },
+  );
+
   test('process restart never reuses lost private request headers', () async {
     final transfer = _BlockingFirstTransferClient(totalBytes: 20);
     final first = DownloadManagerController(
@@ -519,13 +611,14 @@ void main() {
 }
 
 OfflineDownloadRequest _request({
+  int episode = 1,
   bool direct = false,
   Object? capability,
   Map<String, String> requestHeaders = const {},
 }) {
   return OfflineDownloadRequest(
     anilistMediaId: 10,
-    episode: 1,
+    episode: episode,
     seriesTitle: 'Example',
     sourceLabel: direct ? 'Direct torrent' : 'Debrid',
     transport: direct ? DownloadTransport.directPeer : DownloadTransport.https,

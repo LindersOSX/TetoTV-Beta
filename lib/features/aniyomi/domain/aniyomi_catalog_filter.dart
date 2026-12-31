@@ -1,4 +1,49 @@
 import 'aniyomi_repository_models.dart';
+import 'package:anime_tv/core/preferences/source_audio_support.dart';
+
+enum AniyomiCatalogInstallFilter { all, notInstalled, installed }
+
+SourceAudioSupport aniyomiCatalogAudioSupport(
+  AniyomiRepositoryExtension extension,
+  Map<String, SourceAudioSupport> inspected,
+) => mergeSourceAudioSupport([
+  extension.audioSupport,
+  inspected[extension.identityKey] ?? SourceAudioSupport.notReported,
+]);
+
+/// View filters never change source approvals or execution permissions.
+class AniyomiCatalogFilters {
+  const AniyomiCatalogFilters({
+    this.installState = AniyomiCatalogInstallFilter.all,
+    this.hideAdult = false,
+    this.hideUnavailable = false,
+  });
+
+  final AniyomiCatalogInstallFilter installState;
+  final bool hideAdult;
+  final bool hideUnavailable;
+  int get activeCount =>
+      (installState == AniyomiCatalogInstallFilter.all ? 0 : 1) +
+      (hideAdult ? 1 : 0) +
+      (hideUnavailable ? 1 : 0);
+
+  AniyomiCatalogFilters copyWith({
+    AniyomiCatalogInstallFilter? installState,
+    bool? hideAdult,
+    bool? hideUnavailable,
+  }) => AniyomiCatalogFilters(
+    installState: installState ?? this.installState,
+    hideAdult: hideAdult ?? this.hideAdult,
+    hideUnavailable: hideUnavailable ?? this.hideUnavailable,
+  );
+}
+
+bool aniyomiCatalogEntryAvailable(AniyomiRepositoryExtension extension) =>
+    !extension.isTorrent &&
+    (extension.kind == AniyomiMediaKind.anime
+            ? const {'14', '16', '17'}
+            : const {'1.4', '1.5', '1.6'})
+        .contains(extension.extensionLib);
 
 /// Catalog-only language grouping. Regional tags such as pt-BR/pt-PT share
 /// one picker option; the original repository metadata remains untouched.
@@ -40,24 +85,49 @@ List<AniyomiRepositoryExtension> filterAniyomiCatalog(
   required bool mangaEnabled,
   String? language,
   String query = '',
+  AniyomiCatalogFilters filters = const AniyomiCatalogFilters(),
+  Set<String> installedIds = const {},
+  SourceAudioFilter audioFilter = SourceAudioFilter.all,
+  Map<String, SourceAudioSupport> inspectedAudioSupport = const {},
 }) {
   final selected = language == null
       ? null
       : aniyomiCatalogLanguageCode(language);
-  final search = query.trim().toLowerCase();
+  final searchTerms = query.trim().toLowerCase().split(RegExp(r'\s+'));
   return catalog
       .where((extension) {
+        if (audioFilter != SourceAudioFilter.all &&
+            (extension.kind != AniyomiMediaKind.anime ||
+                !audioFilter.matches(
+                  aniyomiCatalogAudioSupport(extension, inspectedAudioSupport),
+                ))) {
+          return false;
+        }
         if (!mangaEnabled && extension.kind == AniyomiMediaKind.manga) {
+          return false;
+        }
+        final installed = installedIds.contains(extension.identityKey);
+        if (filters.installState == AniyomiCatalogInstallFilter.installed &&
+            !installed) {
+          return false;
+        }
+        if (filters.installState == AniyomiCatalogInstallFilter.notInstalled &&
+            installed) {
+          return false;
+        }
+        if (filters.hideAdult && extension.isNsfw) return false;
+        if (filters.hideUnavailable &&
+            !aniyomiCatalogEntryAvailable(extension)) {
           return false;
         }
         if (selected != null &&
             !aniyomiCatalogExtensionLanguages(extension).contains(selected)) {
           return false;
         }
-        return search.isEmpty ||
-            '${extension.name} ${extension.language} ${extension.sources.map((source) => '${source.name} ${source.language}').join(' ')}'
-                .toLowerCase()
-                .contains(search);
+        final searchable =
+            '${extension.name} ${extension.packageName} ${extension.language} ${extension.sources.map((source) => '${source.name} ${source.language}').join(' ')}'
+                .toLowerCase();
+        return searchTerms.every(searchable.contains);
       })
       .toList(growable: false);
 }

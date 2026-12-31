@@ -2,6 +2,8 @@ import 'package:anime_tv/core/localization/teto_localizations.dart';
 import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
+import 'package:anime_tv/core/widgets/teto_page_header.dart';
+import 'package:anime_tv/core/widgets/teto_browse_status.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -17,7 +19,7 @@ class _ThirdPartyNoticesScreenState extends State<ThirdPartyNoticesScreen> {
   final _scrollController = ScrollController();
   late final FocusNode _backFocusNode;
   late final FocusNode _licensesFocusNode;
-  late final Future<String> _notices = rootBundle.loadString(
+  late Future<String> _notices = rootBundle.loadString(
     'docs/THIRD_PARTY_NOTICES.md',
   );
 
@@ -127,18 +129,21 @@ class _ThirdPartyNoticesScreenState extends State<ThirdPartyNoticesScreen> {
                   future: _notices,
                   builder: (context, snapshot) {
                     if (snapshot.connectionState != ConnectionState.done) {
-                      return Center(
-                        child: CircularProgressIndicator(
-                          color: palette.accentBright,
-                        ),
+                      return const TetoBrowseLoading(
+                        title: 'Loading third-party notices',
                       );
                     }
                     if (snapshot.hasError || snapshot.data == null) {
-                      return Center(
-                        child: LocalizedText(
-                          'Third-party notices could not be loaded.',
-                          style: TextStyle(color: palette.mutedText),
+                      return TetoBrowseError(
+                        title: 'Third-party notices could not be loaded.',
+                        message:
+                            'This document is bundled with TetoTV. Retry, or go back.',
+                        onRetry: () => setState(
+                          () => _notices = rootBundle.loadString(
+                            'docs/THIRD_PARTY_NOTICES.md',
+                          ),
                         ),
+                        autofocus: false,
                       );
                     }
                     return Scrollbar(
@@ -186,57 +191,18 @@ class _NoticesHeader extends StatelessWidget {
   final VoidCallback onOpenLicenses;
 
   @override
-  Widget build(BuildContext context) {
-    final palette = context.appPalette;
-    final back = _NoticeAction(
-      autofocus: true,
-      focusNode: backFocusNode,
-      icon: Icons.arrow_back_rounded,
-      label: 'Back',
-      onPressed: onBack,
-    );
-    final licenses = _NoticeAction(
+  Widget build(BuildContext context) => TetoPageHeader(
+    title: 'Third-party notices',
+    backFocusNode: backFocusNode,
+    autofocusBack: true,
+    onBack: onBack,
+    action: _NoticeAction(
       focusNode: licensesFocusNode,
       icon: Icons.description_outlined,
       label: compact ? 'Package licenses' : 'Flutter package licenses',
       onPressed: onOpenLicenses,
-    );
-    final title = LocalizedText(
-      'Third-party notices',
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: TextStyle(
-        color: palette.primaryText,
-        fontSize: compact ? 22 : 26,
-        fontWeight: FontWeight.w900,
-      ),
-    );
-    if (compact) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              back,
-              const SizedBox(width: 14),
-              Expanded(child: title),
-            ],
-          ),
-          const SizedBox(height: 10),
-          licenses,
-        ],
-      );
-    }
-    return Row(
-      children: [
-        back,
-        const SizedBox(width: 16),
-        Expanded(child: title),
-        const SizedBox(width: 16),
-        licenses,
-      ],
-    );
-  }
+    ),
+  );
 }
 
 class _NoticeAction extends StatelessWidget {
@@ -245,20 +211,17 @@ class _NoticeAction extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.onPressed,
-    this.autofocus = false,
   });
 
   final FocusNode focusNode;
   final IconData icon;
   final String label;
   final VoidCallback onPressed;
-  final bool autofocus;
 
   @override
   Widget build(BuildContext context) {
     final palette = context.appPalette;
     return TvFocusable(
-      autofocus: autofocus,
       focusNode: focusNode,
       borderRadius: BorderRadius.circular(10),
       onPressed: onPressed,
@@ -275,11 +238,13 @@ class _NoticeAction extends StatelessWidget {
             children: [
               Icon(icon, color: palette.primaryText, size: 21),
               const SizedBox(width: 8),
-              LocalizedText(
-                label,
-                style: TextStyle(
-                  color: palette.primaryText,
-                  fontWeight: FontWeight.w800,
+              Flexible(
+                child: LocalizedText(
+                  label,
+                  style: TextStyle(
+                    color: palette.primaryText,
+                    fontWeight: FontWeight.w800,
+                  ),
                 ),
               ),
             ],

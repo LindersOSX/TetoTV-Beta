@@ -1,6 +1,7 @@
 import 'package:anime_tv/features/streaming/data/all_debrid_models.dart';
 import 'package:anime_tv/features/streaming/domain/stream_resolver.dart';
 import 'package:dio/dio.dart';
+import 'package:anime_tv/core/network/service_health_interceptor.dart';
 
 class AllDebridException implements DebridProviderFailure {
   const AllDebridException(this.message, {this.code, this.category});
@@ -24,6 +25,7 @@ class AllDebridClient {
     this.delayedPollInterval = const Duration(seconds: 5),
     this.delayedTimeout = const Duration(minutes: 2),
   }) : _dio = dio ?? Dio(BaseOptions(baseUrl: 'https://api.alldebrid.com')) {
+    withServiceHealthMonitoring(_dio, MonitoredService.allDebrid);
     _dio.options
       ..connectTimeout ??= const Duration(seconds: 15)
       ..receiveTimeout ??= const Duration(seconds: 30)
@@ -83,6 +85,27 @@ class AllDebridClient {
     return AllDebridMagnetStatus.fromJson(Map<String, dynamic>.from(raw));
   }
 
+  Future<List<AllDebridMagnetStatus>> accountMagnets({
+    CancelToken? cancelToken,
+  }) async {
+    final data = await _post(
+      '/v4.1/magnet/status',
+      const {},
+      cancelToken: cancelToken,
+    );
+    final magnets = data['magnets'];
+    if (magnets is! List) {
+      throw const AllDebridException(
+        'AllDebrid returned an invalid magnet list.',
+      );
+    }
+    return List.unmodifiable([
+      for (final value in magnets)
+        if (value is Map)
+          AllDebridMagnetStatus.fromJson(Map<String, dynamic>.from(value)),
+    ]);
+  }
+
   Future<void> deleteMagnet(int id) async {
     await _post('/v4/magnet/delete', {'id': id});
   }
@@ -140,11 +163,13 @@ class AllDebridClient {
 
   Future<Map<String, dynamic>> _post(
     String path,
-    Map<String, dynamic> fields,
-  ) => _request(
+    Map<String, dynamic> fields, {
+    CancelToken? cancelToken,
+  }) => _request(
     () => _dio.post<Map<String, dynamic>>(
       path,
       data: fields,
+      cancelToken: cancelToken,
       options: Options(contentType: Headers.formUrlEncodedContentType),
     ),
   );

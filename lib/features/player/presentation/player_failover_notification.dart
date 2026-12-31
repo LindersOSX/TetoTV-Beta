@@ -17,7 +17,8 @@ String sanitizePlayerFailoverReason(Object? reason, {int maxLength = 112}) {
       lower.contains('playlist') && lower.contains('too large')) {
     return 'The stream playlist was too complex for this player.';
   }
-  if (lower.contains('mediacodec') ||
+  if (lower.contains('error_code_fire_tv_hevc_2160_unsupported') ||
+      lower.contains('mediacodec') ||
       lower.contains('video decoder') ||
       lower.contains('failed to decode') ||
       lower.contains('unsupported codec')) {

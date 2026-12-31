@@ -4,6 +4,7 @@ import 'package:anime_tv/core/widgets/teto_top_level_shell.dart';
 import 'package:anime_tv/features/auth/application/tracking_token_service.dart';
 import 'package:anime_tv/features/auth/domain/tracking_provider.dart';
 import 'package:anime_tv/features/catalog/application/catalog_providers.dart';
+import 'package:anime_tv/features/catalog/application/calendar_tracking_provider.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
 import 'package:anime_tv/features/catalog/presentation/airing_calendar_screen.dart';
 import 'package:anime_tv/features/home/presentation/main_navigation_bar.dart';
@@ -43,7 +44,9 @@ void main() {
         child: MaterialApp(
           theme: AppTheme.darkFor(palette),
           home: TetoTopLevelShell(
-            preferences: const SettingsPreferences(),
+            preferences: const SettingsPreferences(
+              expandNavigationLabelsOnFocus: false,
+            ),
             activeDestination: TopNavigationDestination.discover,
             firstContentFocusNode: firstContentFocus,
             autofocusRail: true,
@@ -302,7 +305,7 @@ void main() {
 
           final expected = homeNavigationRailMetrics(size);
           final railFinder = find.byKey(const ValueKey('main-navigation'));
-          final rail = tester.widget<Container>(railFinder);
+          final rail = tester.widget<AnimatedContainer>(railFinder);
           final decoration = rail.decoration! as BoxDecoration;
           final border = decoration.border! as Border;
           final contentRegion = tester.widget<Positioned>(
@@ -528,6 +531,20 @@ void main() {
       );
       profileDetector.focusNode!.requestFocus();
       await tester.pump();
+      final avatarFocus = tester.widget<TvFocusable>(
+        find.descendant(of: profile, matching: find.byType(TvFocusable)).first,
+      );
+      expect(avatarFocus.focusRingOutside, isTrue);
+      expect(avatarFocus.showFocusContrastKeyline, isFalse);
+      final avatarFocusPaint = tester.widget<AnimatedContainer>(
+        find
+            .descendant(of: profile, matching: find.byType(AnimatedContainer))
+            .first,
+      );
+      final focusBorder =
+          (avatarFocusPaint.foregroundDecoration! as BoxDecoration).border!;
+      expect(focusBorder.top.strokeAlign, BorderSide.strokeAlignOutside);
+      expect(focusBorder.dimensions, EdgeInsets.zero);
 
       scrollController.jumpTo(scrollController.position.maxScrollExtent);
       await tester.pump();
@@ -643,6 +660,7 @@ void main() {
           home: TetoTopLevelShell(
             preferences: const SettingsPreferences(
               settingsEntryPlacement: SettingsEntryPlacement.profileMenu,
+              showSettings: false,
             ),
             activeDestination: TopNavigationDestination.settings,
             firstContentFocusNode: contentFocus,
@@ -727,7 +745,7 @@ void main() {
               ),
             ],
           ),
-          trackingHomeProvider.overrideWith(
+          calendarTrackingProvider.overrideWith(
             (_) async => const TrackingHomeData(
               watching: [
                 HomeTrackedAnime(
@@ -823,7 +841,7 @@ void main() {
                 ),
             ],
           ),
-          trackingHomeProvider.overrideWith(
+          calendarTrackingProvider.overrideWith(
             (_) async => TrackingHomeData(
               watching: [
                 for (final item in anime)

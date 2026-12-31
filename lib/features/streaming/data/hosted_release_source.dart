@@ -1,4 +1,5 @@
 import 'package:anime_tv/features/streaming/domain/stream_resolver.dart';
+import 'package:anime_tv/features/streaming/domain/episode_identity_guard.dart';
 import 'package:dio/dio.dart';
 
 class HostedReleaseSource implements ReleaseSource {
@@ -57,8 +58,18 @@ class HostedReleaseSource implements ReleaseSource {
             isDubbed: item['is_dubbed'] as bool? ?? false,
             hasSubtitles: item['has_subtitles'] as bool? ?? false,
             isHdr: item['is_hdr'] as bool? ?? false,
+            providerEpisodeIdentity: providerEpisodeIdentityFromWire(
+              item['episodeIdentity'],
+            ),
+            episodeFileNameHint: boundedEpisodeFileNameHint(item['filename']),
           );
         })
+        .where(
+          (release) => !assessReleaseCandidateEpisodeIdentity(
+            episode,
+            release,
+          ).isMismatch,
+        )
         .toList(growable: false);
   }
 }

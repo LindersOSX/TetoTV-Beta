@@ -1,12 +1,16 @@
 import 'dart:async';
 
 import 'package:anime_tv/core/config/app_config.dart';
+import 'package:anime_tv/core/config/feature_availability.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
+import 'package:anime_tv/features/aniyomi/application/aniyomi_controller.dart';
+import 'package:anime_tv/features/aniyomi/domain/aniyomi_repository_models.dart';
 import 'package:anime_tv/features/marketplace/application/marketplace_controller.dart';
 import 'package:anime_tv/features/marketplace/data/source_pairing_client.dart';
 import 'package:anime_tv/features/marketplace/domain/addon_models.dart';
 import 'package:anime_tv/features/marketplace/domain/source_pairing.dart';
 import 'package:anime_tv/features/streaming/application/user_torrent_sources_controller.dart';
+import 'package:anime_tv/features/streaming/application/http_stream_addons_controller.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 typedef SourcePairingApiFactory = SourcePairingApi Function(String baseUrl);
@@ -34,11 +38,19 @@ final sourcePairingControllerProvider =
           final origin = AppConfig.sourcePairingBrokerBaseUrl.trim();
           return origin.isEmpty ? null : origin;
         },
-        (baseUrl) => SourcePairingClient(baseUrl: baseUrl),
+        (baseUrl) => SourcePairingClient(
+          baseUrl: baseUrl,
+          aniyomiAnimeEnabled: ref.read(aniyomiEnabledProvider),
+          aniyomiMangaEnabled: ref.read(aniyomiMangaEnabledProvider),
+        ),
         (payload) => importPairedSources(
           payload,
           marketplace: marketplace,
           torrentSources: torrentSources,
+          httpAddons: ref.read(httpStreamAddonsProvider.notifier),
+          aniyomi: FeatureAvailability.aniyomi
+              ? ref.read(aniyomiControllerProvider.notifier)
+              : null,
         ),
         diagnosticRecorder: (details) =>
             TetoTvDatabase.instance.recordDiagnosticEvent(
@@ -436,6 +448,8 @@ Future<SourceImportSummary> importPairedSources(
   SourcePairingPayload payload, {
   required MarketplaceController marketplace,
   required UserTorrentSourcesController torrentSources,
+  AniyomiController? aniyomi,
+  HttpStreamAddonsController? httpAddons,
   Future<void> Function(Uri uri)? repositoryTargetValidator,
   bool refreshRepositoriesAfterImport = true,
 }) => importPairedSourcesWithOperations(
@@ -443,15 +457,27 @@ Future<SourceImportSummary> importPairedSources(
   addRepository: marketplace.addRepository,
   refreshRepositories: () => marketplace.refresh(),
   addManifest: torrentSources.add,
+  addHttpAddon: httpAddons?.addPaired,
+  addAniyomiRepository: aniyomi == null
+      ? null
+      : (url, kind) async {
+          await aniyomi.initialize();
+          await aniyomi.addRepository(url, kind);
+        },
   repositoryTargetValidator: repositoryTargetValidator,
   refreshRepositoriesAfterImport: refreshRepositoriesAfterImport,
 );
 
 final class PairedSourcesImportSnapshot {
-  const PairedSourcesImportSnapshot._(this.marketplace, this.torrentSources);
+  const PairedSourcesImportSnapshot._(
+    this.marketplace,
+    this.torrentSources,
+    this.aniyomi,
+  );
 
   final MarketplaceImportSnapshot marketplace;
   final UserTorrentSourcesImportSnapshot torrentSources;
+  final AniyomiRepositoryImportSnapshot? aniyomi;
 }
 
 final class PairedSourcesRollbackException implements Exception {
@@ -464,24 +490,40 @@ final class PairedSourcesRollbackException implements Exception {
 Future<PairedSourcesImportSnapshot> snapshotPairedSources({
   required MarketplaceController marketplace,
   required UserTorrentSourcesController torrentSources,
+  AniyomiController? aniyomi,
 }) async {
   final marketplaceSnapshot = await marketplace.snapshotForImport();
   final torrentSnapshot = await torrentSources.snapshotForImport();
-  return PairedSourcesImportSnapshot._(marketplaceSnapshot, torrentSnapshot);
+  final aniyomiSnapshot = await aniyomi?.snapshotRepositoriesForImport();
+  return PairedSourcesImportSnapshot._(
+    marketplaceSnapshot,
+    torrentSnapshot,
+    aniyomiSnapshot,
+  );
 }
 
 Future<void> restorePairedSources(
   PairedSourcesImportSnapshot snapshot, {
   required MarketplaceController marketplace,
   required UserTorrentSourcesController torrentSources,
+  AniyomiController? aniyomi,
 }) async {
   Object? firstError;
   StackTrace? firstStackTrace;
+  if (snapshot.aniyomi case final aniyomiSnapshot?) {
+    try {
+      if (aniyomi == null) throw const PairedSourcesRollbackException();
+      await aniyomi.restoreRepositoryImportSnapshot(aniyomiSnapshot);
+    } catch (error, stackTrace) {
+      firstError = error;
+      firstStackTrace = stackTrace;
+    }
+  }
   try {
     await torrentSources.restoreImportSnapshot(snapshot.torrentSources);
   } catch (error, stackTrace) {
-    firstError = error;
-    firstStackTrace = stackTrace;
+    firstError ??= error;
+    firstStackTrace ??= stackTrace;
   }
   try {
     await marketplace.restoreImportSnapshot(snapshot.marketplace);
@@ -513,14 +555,42 @@ Future<SourceImportSummary> importPairedSourcesWithOperations(
   required PairedRepositoryAdder addRepository,
   required Future<void> Function() refreshRepositories,
   required PairedManifestAdder addManifest,
+  PairedManifestAdder? addHttpAddon,
+  Future<void> Function(String url, AniyomiMediaKind kind)?
+  addAniyomiRepository,
   Future<void> Function(Uri uri)? repositoryTargetValidator,
   bool refreshRepositoriesAfterImport = true,
 }) async {
   var repositoriesAdded = 0;
   var manifestsAdded = 0;
+  var aniyomiRepositoriesAdded = 0;
   final errors = <String>[];
+  var httpAddonsAdded = 0;
+  for (var index = 0; index < payload.httpAddonUrls.length; index++) {
+    if (!FeatureAvailability.webStreams) {
+      errors.add(
+        'HTTP add-on ${index + 1}: web streams are temporarily unavailable.',
+      );
+      continue;
+    }
+    try {
+      if (addHttpAddon == null ||
+          await addHttpAddon(payload.httpAddonUrls[index]) != null) {
+        throw StateError('HTTP add-on unavailable');
+      }
+      httpAddonsAdded++;
+    } catch (_) {
+      errors.add('HTTP add-on ${index + 1}: could not be verified or saved.');
+    }
+  }
 
   for (var index = 0; index < payload.repositoryUrls.length; index++) {
+    if (!FeatureAvailability.seanimeSources) {
+      errors.add(
+        'Repository ${index + 1}: Seanime sources are temporarily unavailable.',
+      );
+      continue;
+    }
     final value = payload.repositoryUrls[index];
     final uri = safePublicHttpsUri(value);
     if (uri == null) {
@@ -555,6 +625,33 @@ Future<SourceImportSummary> importPairedSourcesWithOperations(
     }
   }
 
+  for (final kind in AniyomiMediaKind.values) {
+    final urls = kind == AniyomiMediaKind.anime
+        ? payload.aniyomiAnimeRepositoryUrls
+        : payload.aniyomiMangaRepositoryUrls;
+    for (var index = 0; index < urls.length; index++) {
+      try {
+        if (!FeatureAvailability.aniyomi ||
+            (kind == AniyomiMediaKind.anime
+                ? !FeatureAvailability.webStreams
+                : !FeatureAvailability.manga)) {
+          throw StateError('Source type unavailable');
+        }
+        if (addAniyomiRepository == null) {
+          throw StateError('Source type unavailable');
+        }
+        await addAniyomiRepository(urls[index], kind);
+        aniyomiRepositoriesAdded++;
+      } catch (_) {
+        // Validation and the bounded repository fetch run in the same
+        // controller as manual entry. Never download or approve extensions.
+        errors.add(
+          'Aniyomi ${kind.name} repository ${index + 1}: could not be added.',
+        );
+      }
+    }
+  }
+
   if (repositoriesAdded > 0 && refreshRepositoriesAfterImport) {
     // Persistence is complete before any third-party repository is fetched.
     // A slow or broken catalog must not delay torrent-manifest storage, the
@@ -565,6 +662,8 @@ Future<SourceImportSummary> importPairedSourcesWithOperations(
   return SourceImportSummary(
     repositoriesAdded: repositoriesAdded,
     manifestsAdded: manifestsAdded,
+    aniyomiRepositoriesAdded: aniyomiRepositoriesAdded,
+    httpAddonsAdded: httpAddonsAdded,
     errors: List<String>.unmodifiable(errors),
   );
 }

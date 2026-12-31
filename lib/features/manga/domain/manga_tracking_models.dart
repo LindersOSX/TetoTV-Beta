@@ -76,6 +76,26 @@ class MangaTrackingSearchResult {
       );
 }
 
+class MangaTrackerReadingItem {
+  const MangaTrackerReadingItem({
+    required this.record,
+    required this.completedChapters,
+    this.cover,
+  });
+  final MangaTrackingSearchResult record;
+  final int completedChapters;
+  final Uri? cover;
+}
+
+class MangaReadingListPage {
+  MangaReadingListPage(
+    Iterable<MangaTrackerReadingItem> items, {
+    this.hasMore = false,
+  }) : items = List.unmodifiable(items);
+  final List<MangaTrackerReadingItem> items;
+  final bool hasMore;
+}
+
 class MangaTrackingLink {
   MangaTrackingLink({
     required this.titleKey,

@@ -1,7 +1,8 @@
-import 'package:anime_tv/core/localization/teto_localizations.dart';
 import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
-import 'package:anime_tv/core/tv/tv_focusable.dart';
+import 'package:anime_tv/core/theme/teto_ui_tokens.dart';
+import 'package:anime_tv/core/widgets/teto_page_header.dart';
+import 'package:anime_tv/core/widgets/teto_browse_status.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -15,7 +16,7 @@ class PrivacyScreen extends StatefulWidget {
 class _PrivacyScreenState extends State<PrivacyScreen> {
   final _scrollController = ScrollController();
   final _backFocusNode = FocusNode(debugLabel: 'privacy.back');
-  late final Future<String> _policy = rootBundle
+  late Future<String> _policy = rootBundle
       .loadString('docs/PRIVACY.md')
       .then(_plainTextPolicy);
 
@@ -64,70 +65,33 @@ class _PrivacyScreenState extends State<PrivacyScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
-                children: [
-                  TvFocusable(
-                    autofocus: true,
-                    focusNode: _backFocusNode,
-                    borderRadius: BorderRadius.circular(10),
-                    onPressed: Navigator.of(context).pop,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 10,
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.arrow_back_rounded,
-                            color: palette.primaryText,
-                          ),
-                          const SizedBox(width: 8),
-                          LocalizedText(
-                            'Back',
-                            style: TextStyle(
-                              color: palette.primaryText,
-                              fontWeight: FontWeight.w800,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 16),
-                  Expanded(
-                    child: LocalizedText(
-                      'Privacy & data',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: palette.primaryText,
-                        fontSize: 24,
-                        fontWeight: FontWeight.w900,
-                      ),
-                    ),
-                  ),
-                ],
+              TetoPageHeader(
+                title: 'Privacy & data',
+                backFocusNode: _backFocusNode,
+                autofocusBack: true,
+                onBack: Navigator.of(context).pop,
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: TetoUiSpace.section),
               Expanded(
                 child: FutureBuilder<String>(
                   future: _policy,
                   builder: (context, snapshot) {
                     if (snapshot.connectionState != ConnectionState.done) {
-                      return Center(
-                        child: CircularProgressIndicator(
-                          color: palette.accentBright,
-                        ),
+                      return const TetoBrowseLoading(
+                        title: 'Loading privacy information',
                       );
                     }
                     if (snapshot.hasError) {
-                      return Center(
-                        child: LocalizedText(
-                          'The privacy disclosure could not be loaded.',
-                          style: TextStyle(color: palette.mutedText),
+                      return TetoBrowseError(
+                        title: 'The privacy disclosure could not be loaded.',
+                        message:
+                            'This document is bundled with TetoTV. Retry, or go back.',
+                        onRetry: () => setState(
+                          () => _policy = rootBundle
+                              .loadString('docs/PRIVACY.md')
+                              .then(_plainTextPolicy),
                         ),
+                        autofocus: false,
                       );
                     }
                     return Scrollbar(

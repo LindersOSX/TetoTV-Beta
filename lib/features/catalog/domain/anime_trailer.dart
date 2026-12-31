@@ -14,6 +14,15 @@ class AnimeTrailer {
   final AnimeTrailerProvider provider;
   final String videoId;
   final String? thumbnailUrl;
+  Uri get publicPage => switch (provider) {
+    AnimeTrailerProvider.youtube => Uri.https('www.youtube.com', '/watch', {
+      'v': videoId,
+    }),
+    AnimeTrailerProvider.dailymotion => Uri.https(
+      'www.dailymotion.com',
+      '/video/$videoId',
+    ),
+  };
 
   static AnimeTrailer? tryCreate({
     required Object? provider,

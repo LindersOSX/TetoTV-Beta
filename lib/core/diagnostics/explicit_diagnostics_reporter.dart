@@ -1,12 +1,18 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
 import 'package:anime_tv/core/config/app_config.dart';
 import 'package:anime_tv/core/diagnostics/diagnostic_stack.dart';
+import 'package:anime_tv/core/diagnostics/incident_classification.dart';
+import 'package:anime_tv/core/diagnostics/report_operating_system.dart';
+import 'package:anime_tv/core/diagnostics/os_exit_diagnostics.dart';
 import 'package:anime_tv/core/diagnostics/ui_diagnostic_context.dart';
 import 'package:anime_tv/core/diagnostics/playback_performance_diagnostics.dart';
 import 'package:anime_tv/core/diagnostics/playback_session_diagnostics.dart';
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
+import 'package:anime_tv/core/platform/platform_capabilities.dart';
+import 'package:anime_tv/core/platform/windows_desktop_bridge.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:dio/dio.dart';
 
@@ -22,6 +28,7 @@ Map<String, Object?> attachRecentCrashSummaries(
   DateTime? now,
   int sourceDroppedOutsideWindow = 0,
   int sourceDroppedForCapacity = 0,
+  Map<String, Object?> sourceExitHistory = const {},
 }) {
   final end = (now ?? DateTime.now()).toUtc();
   final start = end.subtract(diagnosticHistoryWindow);
@@ -41,6 +48,18 @@ Map<String, Object?> attachRecentCrashSummaries(
       outsideWindow++;
       continue;
     }
+    final kind = switch (summary['kind']?.toString()) {
+      'java' => 'java',
+      'native' => 'native',
+      'anr' => 'anr',
+      'flutter' => 'flutter',
+      _ => 'platform',
+    };
+    final classification = IncidentClassification.fromReport(
+      kind,
+      summary['stack']?.toString() ?? '',
+      message: summary['message']?.toString() ?? '',
+    );
     retained.add({
       'timestamp': timestamp.toIso8601String(),
       'appVersion': _safeVersion(summary['app_version']?.toString() ?? '0.0.0'),
@@ -54,15 +73,19 @@ Map<String, Object?> attachRecentCrashSummaries(
               (summary['build_number']! as num) >= 1
           ? 'recorded'
           : 'unknown',
-      'component': 'native-crash',
-      'severity': 'fatal',
-      'kind': switch (summary['kind']?.toString()) {
-        'java' => 'java',
-        'native' => 'native',
-        'anr' => 'anr',
-        'flutter' => 'flutter',
-        _ => 'platform',
-      },
+      'operatingSystem': ReportOperatingSystem.fromStored(summary).toJson(),
+      'component': classification.type == 'crash'
+          ? 'native-crash'
+          : 'app-error',
+      'severity': classification.type == 'crash'
+          ? 'fatal'
+          : classification.severity == 'low'
+          ? 'warning'
+          : 'error',
+      'reportType': classification.type,
+      'incidentSeverity': classification.severity,
+      'handling': classification.handling,
+      'kind': kind,
       'message': redactDiagnosticValue(
         summary['message']?.toString() ?? 'TetoTV stopped unexpectedly.',
         maximum: 500,
@@ -79,19 +102,21 @@ Map<String, Object?> attachRecentCrashSummaries(
       : retained;
   final playbackDiagnostics = derivePlaybackSessionDiagnostics(
     diagnostics['diagnosticEvents'],
+    performanceSnapshots: diagnostics['playbackPerformance'],
     interruptions: [
       for (final crash in bounded)
-        if (_crashTimestamp(crash) case final DateTime timestamp)
-          PlaybackDiagnosticInterruption(
-            timestamp: timestamp,
-            reasonCode: switch (crash['kind']?.toString()) {
-              'native' => 'native_crash',
-              'java' => 'java_crash',
-              'anr' => 'anr',
-              'flutter' => 'flutter_crash',
-              _ => 'platform_crash',
-            },
-          ),
+        if (crash['handling'] != 'isolated_worker')
+          if (_crashTimestamp(crash) case final DateTime timestamp)
+            PlaybackDiagnosticInterruption(
+              timestamp: timestamp,
+              reasonCode: switch (crash['kind']?.toString()) {
+                'native' => 'native_crash',
+                'java' => 'java_crash',
+                'anr' => 'anr',
+                'flutter' => 'flutter_crash',
+                _ => 'platform_crash',
+              },
+            ),
     ],
   );
   return {
@@ -114,6 +139,10 @@ Map<String, Object?> attachRecentCrashSummaries(
           sourceDroppedForCapacity.clamp(0, 0x7fffffff) + capacityDrop,
     },
     'recentCrashSummaries': bounded,
+    'recentProcessExitHistory': sanitizeProcessExitHistory(
+      sourceExitHistory,
+      now: end,
+    ),
   };
 }
 
@@ -159,6 +188,7 @@ class ExplicitDiagnosticsReport {
     required TvDeviceProfile profile,
     required bool isTelevision,
     required Map<String, Object?> diagnostics,
+    Map<String, Object?>? advancedContext,
     DateTime? submittedAt,
     Random? random,
   }) {
@@ -176,6 +206,7 @@ class ExplicitDiagnosticsReport {
         profile: profile,
         isTelevision: isTelevision,
         diagnostics: diagnostics,
+        advancedContext: advancedContext,
         generatedAt: timestamp,
       ),
     );
@@ -206,10 +237,27 @@ class ExplicitDiagnosticsAcknowledgement {
   final bool duplicate;
 }
 
+enum DiagnosticsShareFailure {
+  unknown,
+  cancelled,
+  timeout,
+  networkUnavailable,
+  rateLimited,
+  reportTooLarge,
+  reportRejected,
+  invalidConfirmation,
+  channelUnavailable,
+  unsafeConfiguration,
+}
+
 class DiagnosticsShareException implements Exception {
-  const DiagnosticsShareException(this.message);
+  const DiagnosticsShareException(
+    this.message, {
+    this.failure = DiagnosticsShareFailure.unknown,
+  });
 
   final String message;
+  final DiagnosticsShareFailure failure;
 
   @override
   String toString() => message;
@@ -228,10 +276,14 @@ class ExplicitDiagnosticsReportClient implements ExplicitDiagnosticsReportApi {
     Dio? dio,
     String? baseUrl,
     DiagnosticsRetryDelay? retryDelay,
-  }) : _origin = _validatedOrigin(
+    this.cancelToken,
+    Duration overallTimeout = const Duration(seconds: 30),
+  }) : assert(overallTimeout > Duration.zero),
+       _origin = _validatedOrigin(
          (baseUrl ?? AppConfig.diagnosticReportBaseUrl).trim(),
        ),
        _retryDelay = retryDelay ?? Future<void>.delayed,
+       _overallTimeout = overallTimeout,
        _dio =
            dio ??
            Dio(
@@ -245,17 +297,78 @@ class ExplicitDiagnosticsReportClient implements ExplicitDiagnosticsReportApi {
   final String _origin;
   final Dio _dio;
   final DiagnosticsRetryDelay _retryDelay;
+  final CancelToken? cancelToken;
+  final Duration _overallTimeout;
+
+  static const _cancelled = DiagnosticsShareException(
+    'Sending was cancelled. Support may have received the report, but delivery was not confirmed.',
+    failure: DiagnosticsShareFailure.cancelled,
+  );
+  static const _timedOut = DiagnosticsShareException(
+    'Sending took too long, so TetoTV stopped waiting. Support may have received the report, but no confirmation arrived. You can try again.',
+    failure: DiagnosticsShareFailure.timeout,
+  );
 
   @override
   Future<ExplicitDiagnosticsAcknowledgement> send(
     ExplicitDiagnosticsReport report,
   ) async {
+    if (cancelToken?.isCancelled ?? false) throw _cancelled;
+    final requestCancel = CancelToken();
+    final result = Completer<ExplicitDiagnosticsAcknowledgement>();
+    final elapsed = Stopwatch()..start();
+    var finished = false;
+
+    void stop(DiagnosticsShareException error) {
+      if (finished) return;
+      finished = true;
+      // Cancel the actual transport as well as resolving the caller. An
+      // interceptor or adapter that ignores cancellation must not keep the
+      // screen busy, and its eventual acknowledgement must not become success.
+      requestCancel.cancel();
+      result.completeError(error);
+    }
+
+    final deadline = Timer(_overallTimeout, () => stop(_timedOut));
+    unawaited(cancelToken?.whenCancel.then((_) => stop(_cancelled)));
+    unawaited(() async {
+      try {
+        final acknowledgement = await _sendWithRetries(report, requestCancel);
+        if (finished) return;
+        if (elapsed.elapsed >= _overallTimeout) {
+          stop(_timedOut);
+          return;
+        }
+        finished = true;
+        result.complete(acknowledgement);
+      } catch (error, stack) {
+        if (finished) return;
+        finished = true;
+        result.completeError(error, stack);
+      }
+    }());
+
+    try {
+      return await result.future;
+    } finally {
+      finished = true;
+      deadline.cancel();
+      elapsed.stop();
+    }
+  }
+
+  Future<ExplicitDiagnosticsAcknowledgement> _sendWithRetries(
+    ExplicitDiagnosticsReport report,
+    CancelToken requestCancel,
+  ) async {
     for (var attempt = 0; attempt < 3; attempt++) {
+      if (requestCancel.isCancelled) throw _cancelled;
       late final Response<Object?> response;
       try {
         response = await _dio.post<Object?>(
           '$_origin/v1/diagnostic-reports',
           data: report.toWireJson(),
+          cancelToken: requestCancel,
           options: Options(
             headers: const {
               'Accept': 'application/json',
@@ -270,15 +383,33 @@ class ExplicitDiagnosticsReportClient implements ExplicitDiagnosticsReportApi {
           ),
         );
       } on DioException catch (error) {
+        if (requestCancel.isCancelled ||
+            error.type == DioExceptionType.cancel) {
+          throw _cancelled;
+        }
+        if (error.error is FormatException) {
+          throw const DiagnosticsShareException(
+            'The diagnostic service returned an invalid confirmation. Try again.',
+            failure: DiagnosticsShareFailure.invalidConfirmation,
+          );
+        }
         if (attempt < 2 && _retryableDioFailure(error)) {
-          await _retryDelay(Duration(milliseconds: 350 * (attempt + 1)));
+          await _waitBeforeRetry(attempt, requestCancel);
           continue;
         }
+        if (error.type == DioExceptionType.connectionTimeout ||
+            error.type == DioExceptionType.sendTimeout ||
+            error.type == DioExceptionType.receiveTimeout ||
+            error.type == DioExceptionType.transformTimeout) {
+          throw _timedOut;
+        }
         throw const DiagnosticsShareException(
-          'The diagnostic service could not be reached. Check the connection and try again.',
+          'Could not confirm that support received this report. Check the connection and try again.',
+          failure: DiagnosticsShareFailure.networkUnavailable,
         );
       }
 
+      if (requestCancel.isCancelled) throw _cancelled;
       final status = response.statusCode ?? 0;
       if (status == 202) {
         final data = response.data;
@@ -296,35 +427,47 @@ class ExplicitDiagnosticsReportClient implements ExplicitDiagnosticsReportApi {
         }
         throw const DiagnosticsShareException(
           'The diagnostic service returned an invalid confirmation. Try again.',
+          failure: DiagnosticsShareFailure.invalidConfirmation,
         );
       }
       if (status == 503 && attempt < 2) {
-        await _retryDelay(Duration(milliseconds: 350 * (attempt + 1)));
+        await _waitBeforeRetry(attempt, requestCancel);
         continue;
       }
       if (status == 429) {
         throw const DiagnosticsShareException(
           'Too many diagnostic reports were sent. Wait one minute and try again.',
+          failure: DiagnosticsShareFailure.rateLimited,
         );
       }
       if (status == 413) {
         throw const DiagnosticsShareException(
           'The diagnostic report was too large to send. Refresh Diagnostics and try again.',
+          failure: DiagnosticsShareFailure.reportTooLarge,
         );
       }
       if (status == 400 || status == 415) {
         throw const DiagnosticsShareException(
           'The diagnostic service rejected this report. Refresh Diagnostics and try again.',
+          failure: DiagnosticsShareFailure.reportRejected,
         );
       }
       throw const DiagnosticsShareException(
         'The Discord diagnostic channel is temporarily unavailable. Try again shortly.',
+        failure: DiagnosticsShareFailure.channelUnavailable,
       );
     }
     throw const DiagnosticsShareException(
       'The Discord diagnostic channel is temporarily unavailable. Try again shortly.',
+      failure: DiagnosticsShareFailure.channelUnavailable,
     );
   }
+
+  Future<void> _waitBeforeRetry(int attempt, CancelToken requestCancel) =>
+      Future.any([
+        _retryDelay(Duration(milliseconds: 350 * (attempt + 1))),
+        requestCancel.whenCancel.then((_) => throw _cancelled),
+      ]);
 
   static String _validatedOrigin(String value) {
     final uri = Uri.tryParse(value);
@@ -337,6 +480,7 @@ class ExplicitDiagnosticsReportClient implements ExplicitDiagnosticsReportApi {
         (uri.path.isNotEmpty && uri.path != '/')) {
       throw const DiagnosticsShareException(
         'The diagnostic service is not configured safely.',
+        failure: DiagnosticsShareFailure.unsafeConfiguration,
       );
     }
     return uri.origin;
@@ -347,6 +491,7 @@ bool _retryableDioFailure(DioException error) => switch (error.type) {
   DioExceptionType.connectionTimeout ||
   DioExceptionType.sendTimeout ||
   DioExceptionType.receiveTimeout ||
+  DioExceptionType.transformTimeout ||
   DioExceptionType.connectionError ||
   DioExceptionType.unknown => true,
   _ => false,
@@ -359,6 +504,8 @@ String buildRedactedDiagnosticsText({
   required Map<String, Object?> diagnostics,
   required DateTime generatedAt,
   UiDiagnosticContext? uiDiagnostics,
+  Map<String, Object?>? advancedContext,
+  Map<String, Object?>? automaticCrashContext,
 }) {
   // This section has a closed numeric/enum schema. Rebuild it separately at
   // this exact export boundary: the generic redactor intentionally considers
@@ -368,16 +515,34 @@ String buildRedactedDiagnosticsText({
     ..remove('playbackPerformance')
     ..remove('playbackPerformanceSchema')
     ..remove('playbackPerformanceWindow');
+  if (genericDiagnostics.containsKey('recentProcessExitHistory')) {
+    genericDiagnostics['recentProcessExitHistory'] = sanitizeProcessExitHistory(
+      genericDiagnostics['recentProcessExitHistory'],
+      now: generatedAt,
+    );
+  }
   final payload = <String, Object?>{
-    'schema': 'tetotv-explicit-diagnostics-v3',
+    'schema': automaticCrashContext == null
+        ? 'tetotv-explicit-diagnostics-v3'
+        : 'tetotv-crash-diagnostics-v1',
+    'crashContext': ?automaticCrashContext,
+    'reportMode': advancedContext == null ? 'standard' : 'advanced',
+    'advanced': ?advancedContext,
     'generatedAt': generatedAt.toUtc().toIso8601String(),
     'app': {
       'name': 'TetoTV',
       'version': _safeVersion(version.name),
       'build': version.code.clamp(1, 999999999),
     },
-    'deviceClass': isTelevision ? 'tv' : 'phone',
-    'deviceCapabilities': profile.toDiagnosticsJson(),
+    'operatingSystem': ReportOperatingSystem.current(profile).toJson(),
+    'deviceClass': PlatformCapabilities.windows
+        ? 'desktop'
+        : isTelevision
+        ? 'tv'
+        : 'phone',
+    'deviceCapabilities': PlatformCapabilities.windows
+        ? WindowsDesktopBridge.deviceDiagnostics()
+        : profile.toDiagnosticsJson(),
     'serviceConfiguration': {
       'oauthPairingConfigured': AppConfig.hasAuthBroker,
       'sourcePairingConfigured': AppConfig.hasSourcePairingBroker,
@@ -396,7 +561,7 @@ String buildRedactedDiagnosticsText({
     // this export is only generated by the user's explicit support action.
     'uiRuntime': (uiDiagnostics ?? UiDiagnosticContext.instance).snapshot(),
     'privacy':
-        'Explicit user share only. Account and tracker identity, credentials, room codes and access capabilities, display names and avatars, direct media source data, URLs, magnets, torrent hashes, local file paths, email addresses, network addresses, and media bytes are redacted.',
+        '${automaticCrashContext == null ? 'Explicit user share only.' : 'Automatic advanced crash report under the crash-reporting preference. Runtime reflects collection time; persisted history may precede the crash.'} Account and tracker identity, credentials, room codes and access capabilities, display names and avatars, direct media source data, URLs, magnets, torrent hashes, local file paths, email addresses, network addresses, and media bytes are redacted.',
   };
   final fullTruncation = _SnapshotTruncation();
   final safe = _sanitizeSnapshot(
@@ -418,6 +583,20 @@ String buildRedactedDiagnosticsText({
   );
   final text = const JsonEncoder.withIndent('  ').convert(fullPayload);
   if (text.length <= maximumExplicitDiagnosticsCharacters) return text;
+
+  // Formatting must not evict evidence. Large real-world reports can exceed
+  // the share bound by indentation alone; preserve the same fully redacted
+  // payload before resorting to the reduced event ring below.
+  final lightlyIndented = const JsonEncoder.withIndent(
+    ' ',
+  ).convert(fullPayload);
+  if (lightlyIndented.length <= maximumExplicitDiagnosticsCharacters) {
+    return lightlyIndented;
+  }
+  final denseText = jsonEncode(fullPayload);
+  if (denseText.length <= maximumExplicitDiagnosticsCharacters) {
+    return denseText;
+  }
 
   // Preserve valid, parseable JSON if an unusual device produces an enormous
   // capability list. The normal path above retains the complete database
@@ -481,6 +660,7 @@ String buildRedactedDiagnosticsText({
   }
   throw const DiagnosticsShareException(
     'The redacted diagnostic snapshot is unexpectedly large. Refresh Diagnostics and try again.',
+    failure: DiagnosticsShareFailure.reportTooLarge,
   );
 }
 
@@ -495,9 +675,42 @@ Map<String, Object?> _attachPlaybackPerformanceForReport(
     payload['diagnostics']! as Map<String, Object?>,
   );
   payload['diagnostics'] = safeDiagnostics;
+  // Preserve this small, closed evidence section even when an unusually large
+  // report must omit other diagnostics. Do not grant arbitrary data an escape
+  // from the normal redaction/size limits.
+  if (rawDiagnostics.containsKey('recentProcessExitHistory')) {
+    safeDiagnostics['recentProcessExitHistory'] = sanitizeProcessExitHistory(
+      rawDiagnostics['recentProcessExitHistory'],
+      now: generatedAt,
+    );
+  }
   final rawEvents = rawDiagnostics['diagnosticEvents'];
   final safeEvents = safeDiagnostics['diagnosticEvents'];
   if (rawEvents is List) {
+    // Keep recent close evidence in a small independent newest-first section.
+    // A support service may reduce the oldest-first general event ring again;
+    // that must not erase the exact teardown stages being investigated.
+    final releaseEvents = rawEvents.reversed
+        .where(
+          (event) =>
+              event is Map &&
+              (event['component'] == 'player-release' ||
+                  event['category'] == 'player-release'),
+        )
+        .take(16)
+        .map(
+          (event) => _sanitizeSnapshot(
+            event,
+            depth: 2,
+            stringMaximum: 500,
+            listMaximum: 16,
+            truncation: truncation,
+          ),
+        )
+        .toList(growable: false);
+    if (releaseEvents.isNotEmpty) {
+      safeDiagnostics['playerReleaseHistory'] = releaseEvents;
+    }
     final exportedCount = safeEvents is List ? safeEvents.length : 0;
     safeDiagnostics['diagnosticEventExport'] = {
       'ordering': 'oldest-first',
@@ -764,6 +977,16 @@ bool _isSensitiveDiagnosticKey(String key) {
     'password',
     'passcode',
     'apikey',
+    'encryptionkey',
+    'privatekey',
+    'signingkey',
+    'sessionkey',
+    'accesskey',
+    'sharedkey',
+    'cryptokey',
+    'keymaterial',
+    'seedphrase',
+    'mnemonic',
     'clientsecret',
     'roomcode',
     'capability',
@@ -886,7 +1109,9 @@ String _newEventId(Random random) {
 String _safeVersion(String value) {
   final normalized = value.trim();
   return normalized.length <= 40 &&
-          RegExp(r'^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$').hasMatch(normalized)
+          RegExp(
+            r'^\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9.-]+)?$',
+          ).hasMatch(normalized)
       ? normalized
       : '0.0.0';
 }

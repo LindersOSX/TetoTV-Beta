@@ -33,14 +33,48 @@ The official `extensions-lib` compile-only stubs are **not** packaged as the
 runtime. The implementation bodies in this module come from full Aniyomi
 `source-api`/`core/common`, plus explicit TetoTV host adaptations.
 
+Manga API 1.6 contracts were reviewed against Keiyoushi `extensions-lib`, commit
+`42255ee5fa96d9425697b7c143587483207308d1` (Apache-2.0). The exact host-owned
+`keiyoushi.source.KeiSource` adapter follows the public/protected ABI in
+Keiyoushi `extensions-source`, commit `63ac848765afc2ac2eb8d4f8f1d65203b2f13022`
+(Apache-2.0). Upstream filter-cache, native-compression and privileged-context
+implementations are not imported. Reviewed paths, blobs and modifications are
+recorded in `PROVENANCE.json`.
+
 ## Implemented subset and modifications
 
-- Anime APIs `14` and `16`: source/factory enumeration, default-filter search,
+- Anime APIs `14`, `16` and `17`: source/factory enumeration, default-filter search,
   details, episodes, legacy direct videos, and API-16 episode -> hoster -> video
   resolution, retaining legacy Video constructors and current model bridges.
-- Manga API `1.4`/`1.5`: enumeration, default-filter search, details, chapters,
+  API 17 uses the base `AnimeSource` catalogue surface and combined
+  `getAnimeEpisodeUpdate` / `getAnimeSeasonUpdate` calls, with explicit fetch
+  flags and the same bounded output policies. These contracts were compared
+  against official `extensions-lib` v17, commit
+  `971ce96e76202bb35432fe71f92553e3ae40d01d`; existing 14/16 paths remain unchanged.
+  API compatibility is not universal provider compatibility: authenticated
+  configuration, private/local servers and unsupported transport helpers still
+  require separately designed capabilities and are not enabled by an API check.
+- Manga API `1.4`/`1.5`/`1.6`: enumeration, default-filter search, details, chapters,
   pages and deferred image-URL resolution. The historical `Source` JVM interface
-  is retained alongside Aniyomi's renamed `MangaSource`.
+  is retained alongside Aniyomi's renamed `MangaSource`. API 1.6 uses base-Source
+  catalogue methods, explicit `getMangaUpdate` fetch flags, and the exact
+  `keiyoushi.source.Generated` entry point. That factory and provider classes still
+  come from the viewer-approved APK, not from a bundled provider.
+  The host-owned KeiSource adapter uses only the existing broker and bounded,
+  invocation-local preferences. Optional remote filters are bounded by time,
+  bytes and item count; no persistent filter cache or background job is created.
+  Independently shrunk APKs can bundle a renamed KeiSource that the exact-name
+  adapter cannot replace. Plain API 1.6 title searches therefore pass empty
+  advanced filters instead of entering that APK's disk-cache/background-fetch
+  path. Name-compatible default-client interceptors support its construction;
+  compression is negotiated by the trusted broker, not APK-native decoders.
+  Brotli/Zstd ABI adapters deny explicit isolated decoding, and the Cloudflare
+  marker does not provide challenge solving or WebView support.
+  Manga/chapter `memo` metadata stays in a native-only, approval-hash/source-scoped
+  cache (16 KiB per entry, 1 MiB aggregate, 512 entries, 30-minute lifetime).
+  It is cleared on cancellation/revocation and stripped before Flutter receives
+  results. No filesystem, real Context, direct transport or extra permission is
+  granted by this compatibility change.
 - Actual model creation, RxJava 1 observables, suspend bridges, source ID
   generation, requests, `HttpSource`, `AnimeHttpSource`, and parsed source
   implementations are compiled into the application. Old `DefaultImpls` bridge
@@ -65,17 +99,46 @@ runtime. The implementation bodies in this module come from full Aniyomi
 - Provider application interceptors execute against a synthetic OkHttp 5.4
   chain. Timeout overrides and inert request metadata are supported, while DNS,
   proxy, TLS, cookie-jar, cache, socket and other transport mutations fail with
-  a fixed unsupported-capability error before the broker is invoked. Network
-  interceptors, WebSocket calls and direct transport remain unavailable. The
+  a fixed unsupported-capability error before the broker is invoked. Subset 9
+  also executes network-interceptor request/response callbacks in that isolated
+  synthetic chain, after application callbacks, for newer rate-limit helpers.
+  They cannot access a connection, change scheme/host/port, or proceed more or
+  less than once (including through timeout copies). They never run in the host's
+  real HTTP client. WebSocket calls and direct transport remain unavailable. The
   terminal interceptor reads redirect preferences from OkHttp 5.4's real call
   and sends only two booleans to the broker. Removing the broker gives no
   privileged fallback: the isolated worker UID has no network permission.
-- Non-HTTPS playback/page/track URLs and native MPV/FFmpeg arguments are rejected.
+- Broker failures include a closed, privacy-safe reason enum to distinguish
+  client configuration, forbidden credentials, request limits, and unsupported
+  callback operations. The host and Flutter independently validate these markers;
+  no request URL, header value, query, token or arbitrary exception is included.
+- Non-HTTPS playback/page/track URLs and native MPV/FFmpeg commands are rejected.
+  The exact advisory demuxer hints `demuxer-lavf-o=force_mpegts=1` and
+  `force_mpegts=1` are discarded without discarding an otherwise valid video.
+  They are never forwarded to any player; combined/unknown options still fail
+  closed. No source-specific exception grants native execution.
   Video extraction returns bounded parser order and API-16 sort hooks are
   honored. Provider preference UI and durable preference state are not supported.
   Only a small playback-header allowlist crosses the JSON boundary. The trusted
   host must independently validate returned hosts/grants/public DNS before any
   image or player consumes them. Syntactic HTTPS checks alone are not SSRF defense.
+
+### Subset 9 storage and packaged resources
+
+Approved immutable APK snapshots live in private `noBackupFilesDir`, not
+Android's update-evictable `codeCacheDir`. Existing cached snapshots are migrated
+with a bounded copy and content-hash check, then the normal signature and full
+approval-identity verification runs before execution. If Android already deleted
+the snapshot, the app offers an explicit reinstall and trust prompt; it never
+silently downloads, upgrades, approves a new signer, or downgrades a version.
+
+The isolated in-memory DEX loader exposes only `assets/` and `res/raw/` resources
+from the same verified APK through read-only in-memory URLs. This supports
+extension-bundled localization helpers used by search filters. No host resources,
+filesystem paths, or network URL handlers are supplied. Names, duplicates, entry
+count (256), entry size (1 MiB), and aggregate size (8 MiB) are bounded. The
+Android fixture harness exercises the actual DEX resource lookup and approved
+snapshot migration as well as private-file/direct-socket denial.
 
 WebView/Cloudflare challenges, extension-supplied native libraries, native
 player commands, arbitrary custom sockets, raw loopback/local HTTP services,

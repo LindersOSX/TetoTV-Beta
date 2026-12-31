@@ -12,7 +12,7 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
 
-  test('runtime order requires only the saved Manga preference', () {
+  test('runtime order requires only the loaded Manga preference', () {
     const loading = SettingsPreferences();
 
     expect(
@@ -30,6 +30,10 @@ void main() {
       const SettingsPreferences(loaded: true, mangaReaderEnabled: false),
     );
     expect(optedOutOrder, isNot(contains(TopNavigationDestination.manga)));
+    expect(
+      runtimeTopNavigationOrder(preferences),
+      contains(TopNavigationDestination.manga),
+    );
     final enabledOrder = runtimeTopNavigationOrder(preferences);
     expect(enabledOrder, contains(TopNavigationDestination.manga));
     expect(
@@ -39,7 +43,7 @@ void main() {
   });
 
   testWidgets(
-    'all shared navigation surfaces expose core Manga without Developer Mode',
+    'all shared navigation surfaces show Manga independently of Experimental options',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 720);
       tester.view.devicePixelRatio = 1;

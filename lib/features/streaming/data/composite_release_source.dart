@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:anime_tv/features/streaming/domain/stream_resolver.dart';
+import 'package:anime_tv/features/streaming/domain/episode_identity_guard.dart';
 
 const defaultReleaseSourceDeadline = Duration(seconds: 20);
 
@@ -87,6 +88,7 @@ Stream<ReleaseSearchProgress> searchReleaseSourcesIncrementally(
     outcomes.add(outcome);
     final candidates = mergeReleaseCandidates(
       outcomes.expand((item) => item.candidates),
+      episode: episode,
     );
     final failures =
         outcomes
@@ -137,15 +139,26 @@ Future<_ReleaseSourceOutcome> _searchReleaseSource(
 }
 
 List<ReleaseCandidate> mergeReleaseCandidates(
-  Iterable<ReleaseCandidate> candidates,
-) {
+  Iterable<ReleaseCandidate> candidates, {
+  EpisodeReference? episode,
+}) {
   final unique = <String, ReleaseCandidate>{};
+  final evidenceByHash = <String, bool>{};
   for (final candidate in candidates) {
+    final assessment = episode == null
+        ? null
+        : assessReleaseCandidateEpisodeIdentity(episode, candidate);
+    if (assessment?.isMismatch == true) continue;
     final hash = candidate.infoHash.toLowerCase();
     final existing = unique[hash];
+    final hasEvidence = assessment?.isExactMatch == true;
+    final existingHasEvidence = evidenceByHash[hash] ?? false;
     if (existing == null ||
-        _compareDuplicateCandidate(candidate, existing) < 0) {
+        (hasEvidence != existingHasEvidence
+            ? hasEvidence
+            : _compareDuplicateCandidate(candidate, existing) < 0)) {
       unique[hash] = candidate;
+      evidenceByHash[hash] = hasEvidence;
     }
   }
 

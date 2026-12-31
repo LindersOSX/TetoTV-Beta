@@ -3,9 +3,11 @@ import 'dart:convert';
 
 import 'package:anime_tv/core/config/app_config.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
+import 'package:anime_tv/features/aniyomi/application/aniyomi_controller.dart';
 import 'package:anime_tv/features/auth/application/pairing_controller.dart';
 import 'package:anime_tv/features/settings/application/phone_setup_bundle_importer.dart';
 import 'package:anime_tv/features/settings/application/setup_progress_controller.dart';
+import 'package:anime_tv/features/settings/application/setup_extensions_provider.dart';
 import 'package:anime_tv/features/settings/data/phone_setup_crypto.dart';
 import 'package:anime_tv/features/settings/data/phone_setup_pairing_client.dart';
 import 'package:anime_tv/features/settings/domain/phone_setup_pairing.dart';
@@ -58,7 +60,11 @@ class PhoneSetupViewState {
 }
 
 final phoneSetupPairingApiProvider = Provider<PhoneSetupPairingApi>((ref) {
-  return PhoneSetupPairingClient(baseUrl: AppConfig.setupPairingBrokerBaseUrl);
+  return PhoneSetupPairingClient(
+    baseUrl: AppConfig.setupPairingBrokerBaseUrl,
+    aniyomiAnimeEnabled: ref.watch(aniyomiEnabledProvider),
+    aniyomiMangaEnabled: ref.watch(aniyomiMangaEnabledProvider),
+  );
 });
 
 final phoneSetupCryptographyProvider = Provider<PhoneSetupCryptography>((ref) {
@@ -74,7 +80,18 @@ final phoneSetupPairingControllerProvider =
         ref.watch(phoneSetupPairingApiProvider),
         ref.watch(phoneSetupCryptographyProvider),
         ref.watch(phoneSetupBundleImporterProvider),
-        ref.read(setupProgressProvider.notifier).complete,
+        () async {
+          // Imports save repositories without fetching every catalog. Recheck
+          // the saved preferences, including repositories added on the phone,
+          // rather than using a pre-import catalog/eligibility snapshot.
+          ref.invalidate(setupExtensionsAvailableProvider);
+          final installExtensions = await ref.read(
+            setupExtensionsAvailableProvider.future,
+          );
+          await ref
+              .read(setupProgressProvider.notifier)
+              .complete(installExtensions: installExtensions);
+        },
         diagnosticRecorder: (details) =>
             TetoTvDatabase.instance.recordDiagnosticEvent(
               category: 'phone-setup',
@@ -367,8 +384,8 @@ class PhoneSetupPairingController extends StateNotifier<PhoneSetupViewState> {
           return;
         case PhoneSetupPairingStatus.completed:
           final linkDiscordRequested = _locallyRequestedDiscordLink;
-          await _clearSavedSession();
           await _markSetupComplete();
+          await _clearSavedSession();
           if (!mounted) return;
           state = PhoneSetupViewState(
             stage: PhoneSetupViewStage.completed,
@@ -453,8 +470,8 @@ class PhoneSetupPairingController extends StateNotifier<PhoneSetupViewState> {
         linkDiscordRequested: linkDiscordRequested,
       );
       await _api.acknowledge(session, revision: revision, applied: true);
-      await _clearSavedSession();
       await _markSetupComplete();
+      await _clearSavedSession();
       if (!mounted) return;
       state = PhoneSetupViewState(
         stage: PhoneSetupViewStage.completed,
@@ -636,8 +653,8 @@ class PhoneSetupPairingController extends StateNotifier<PhoneSetupViewState> {
   }) async {
     try {
       await _api.acknowledge(session, revision: revision, applied: true);
-      await _clearSavedSession();
       await _markSetupComplete();
+      await _clearSavedSession();
       if (!mounted) return;
       state = PhoneSetupViewState(
         stage: PhoneSetupViewStage.completed,

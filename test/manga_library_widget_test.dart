@@ -2,16 +2,21 @@ import 'dart:async';
 
 import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/core/tv/tv_shortcuts.dart';
 import 'package:anime_tv/core/widgets/tv_text_input.dart';
 import 'package:anime_tv/features/manga/application/manga_hub_controller.dart';
 import 'package:anime_tv/features/manga/data/manga_store.dart';
+import 'package:anime_tv/features/manga/presentation/manga_artwork.dart';
 import 'package:anime_tv/features/manga/presentation/manga_library_view.dart';
+import 'package:anime_tv/features/manga/presentation/manga_library_shelf.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'support/setup_sources_capture.dart';
 
 const _owner = 'owner.library.test';
 final _date = DateTime.utc(2026, 9, 5);
@@ -94,11 +99,387 @@ MangaDownloadJob _download(String id, MangaDownloadJobStatus status) =>
     );
 
 void main() {
+  setUpAll(() async {
+    await loadSetupCaptureFonts();
+    if (!captureSetupSources) {
+      await (FontLoader(
+        'Roboto',
+      )..addFont(rootBundle.load('assets/fonts/NotoSans-Regular.ttf'))).load();
+    }
+  });
   setUp(
     () => FlutterSecureStorage.setMockInitialValues({
       'input_use_built_in_keyboard': 'false',
     }),
   );
+
+  testWidgets(
+    'manga shelves use saved reading, update and completed-download data',
+    (tester) async {
+      final events = <String>[];
+      await _pump(
+        tester,
+        store: _HistoryStore()
+          ..rows = [
+            _progress('alpha'),
+            _progress('gamma', minute: 10),
+            _progress('beta', minute: 20),
+          ],
+        downloads: [
+          _download('alpha', MangaDownloadJobStatus.completed),
+          _download('gamma', MangaDownloadJobStatus.failed),
+        ],
+        onContinue: (entry) => events.add('resume:${entry.entryId}'),
+        onOpen: (entry) => events.add('chapters:${entry.entryId}'),
+        onOpenDownload: (job) => events.add('offline:${job.id}'),
+      );
+      List<String> ids(String shelf) => tester
+          .widget<MangaLibraryShelf>(_shelf(shelf))
+          .entries
+          .map((entry) => entry.entryId)
+          .toList();
+      expect(ids('continue'), ['gamma', 'alpha']);
+      expect(ids('library'), ['alpha', 'beta', 'gamma']);
+      expect(ids('updates'), ['alpha', 'gamma']);
+      expect(ids('downloaded'), ['alpha']);
+      expect(find.text('Continue watching'), findsNothing);
+      final resume = find.byKey(
+        const ValueKey('manga-continue-source.test-gamma'),
+      );
+      await _tap(tester, resume);
+      await _tap(tester, _row('gamma'));
+      await _tap(
+        tester,
+        find.byKey(const ValueKey('manga-downloaded-source.test-alpha')),
+      );
+      expect(events, [
+        'resume:gamma',
+        'chapters:gamma',
+        'offline:download.alpha',
+      ]);
+      final resumeShelf = tester.widget<MangaLibraryShelf>(_shelf('continue'));
+      expect(resumeShelf.progress['source.test\ngamma']!.pageIndex, 6);
+      expect(resumeShelf.progress['source.test\ngamma']!.pageOffset, .4);
+      final bar = tester
+          .widgetList<LinearProgressIndicator>(
+            find.descendant(
+              of: _shelf('continue'),
+              matching: find.byType(LinearProgressIndicator),
+            ),
+          )
+          .first;
+      expect(bar.value, closeTo(7 / 12, .00001));
+      await _toggleFilter(tester, 'New chapters');
+      expect(ids('library'), ['alpha', 'gamma']);
+      await _toggleFilter(tester, 'Downloaded');
+      expect(ids('library'), ['alpha']);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  for (final configuration in [
+    (size: const Size(1280, 720), scale: 1.0, tv: true),
+    (size: const Size(390, 844), scale: 1.0, tv: false),
+    (size: const Size(320, 568), scale: 1.5, tv: false),
+  ]) {
+    testWidgets(
+      'Continue reading matches library portrait cards at ${configuration.size.width.toInt()}px and ${configuration.scale}x text',
+      (tester) async {
+        final events = <String>[];
+        await _pump(
+          tester,
+          size: configuration.size,
+          scale: configuration.scale,
+          television: configuration.tv,
+          entries: [
+            _entry(
+              'alpha',
+              title: 'Steins;Gate - Hiyoku Renri no Sweets Honey',
+            ),
+          ],
+          store: _HistoryStore()..rows = [_progress('alpha')],
+          onContinue: (entry) => events.add('resume:${entry.entryId}'),
+        );
+        final resume = find.byKey(
+          const ValueKey('manga-continue-source.test-alpha'),
+        );
+        await _reveal(tester, resume);
+        final cardSize = tester.getSize(resume);
+        expect(cardSize, tester.getSize(_row('alpha')));
+        final cover = find.descendant(
+          of: resume,
+          matching: find.byType(MangaArtwork),
+        );
+        final coverSize = tester.getSize(cover);
+        expect(
+          coverSize,
+          tester.getSize(
+            find.descendant(
+              of: _row('alpha'),
+              matching: find.byType(MangaArtwork),
+            ),
+          ),
+        );
+        // Home now owns the portrait geometry; caption space stays fixed even
+        // when an optional subtitle or enlarged system text is present.
+        expect(coverSize.height, greaterThan(coverSize.width));
+        expect(
+          cardSize.height - coverSize.height,
+          closeTo(60 * configuration.scale, .001),
+        );
+        expect(
+          find.descendant(of: resume, matching: find.byType(CircleAvatar)),
+          findsNothing,
+        );
+        final caption = find.descendant(
+          of: resume,
+          matching: find.text('Ch. 5 · p. 7'),
+        );
+        expect(caption, findsOneWidget);
+        expect(
+          tester.renderObject<RenderParagraph>(caption).didExceedMaxLines,
+          isFalse,
+        );
+        final bar = tester.widget<LinearProgressIndicator>(
+          find.descendant(
+            of: resume,
+            matching: find.byType(LinearProgressIndicator),
+          ),
+        );
+        expect(bar.value, closeTo(7 / 12, .00001));
+        if (configuration.tv) {
+          tester
+              .state<MangaLibraryShelfState>(_shelf('continue'))
+              .requestFocus();
+          await tester.pumpAndSettle();
+          expect(
+            FocusManager.instance.primaryFocus?.debugLabel,
+            'manga.library.shelf.continue.item.0',
+          );
+          final focusedCard = tester.widget<AnimatedContainer>(
+            find.descendant(
+              of: resume,
+              matching: find.byType(AnimatedContainer),
+            ),
+          );
+          expect(
+            (focusedCard.foregroundDecoration! as BoxDecoration)
+                .border!
+                .top
+                .color,
+            AppColors.focusRing,
+          );
+        }
+        await captureSetupSourcesWidget(
+          tester,
+          find.byKey(const ValueKey('manga-library-capture')),
+          'manga-continue-portrait-${configuration.size.width.toInt()}',
+        );
+        await _tap(tester, resume);
+        expect(events, ['resume:alpha']);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'TV manga shelves remember columns, reveal lazy cards and restore options focus',
+    (tester) async {
+      final entries = List.generate(
+        24,
+        (index) => _entry(
+          'manga${index.toString().padLeft(2, '0')}',
+          status: MangaLibraryStatus.reading,
+          updates: 1,
+        ),
+      );
+      await _pump(
+        tester,
+        size: const Size(1280, 720),
+        entries: entries,
+        store: _HistoryStore()
+          ..rows = entries.map((entry) => _progress(entry.entryId)).toList(),
+        downloads: entries
+            .map(
+              (entry) =>
+                  _download(entry.entryId, MangaDownloadJobStatus.completed),
+            )
+            .toList(),
+      );
+      tester.state<MangaLibraryShelfState>(_shelf('continue')).requestFocus();
+      await tester.pumpAndSettle();
+      Future<void> moveRight(int count) async {
+        for (var i = 0; i < count; i++) {
+          await _press(tester, LogicalKeyboardKey.arrowRight);
+        }
+      }
+
+      void focused(String id, int index) {
+        final node = FocusManager.instance.primaryFocus!;
+        expect(node.debugLabel, 'manga.library.shelf.$id.item.$index');
+        final rect = tester.getRect(find.byWidget(node.context!.widget));
+        expect(rect.left, greaterThanOrEqualTo(-1));
+        expect(rect.right, lessThanOrEqualTo(1281));
+        expect(rect.top, greaterThanOrEqualTo(-1));
+        expect(rect.bottom, lessThanOrEqualTo(721));
+      }
+
+      await moveRight(20);
+      focused('continue', 20);
+      await _press(tester, LogicalKeyboardKey.arrowDown);
+      await moveRight(14);
+      focused('library', 14);
+      await _press(tester, LogicalKeyboardKey.arrowDown);
+      await moveRight(9);
+      focused('updates', 9);
+      await _press(tester, LogicalKeyboardKey.arrowDown);
+      await moveRight(7);
+      focused('downloaded', 7);
+      await _press(tester, LogicalKeyboardKey.arrowDown);
+      focused('downloaded', 7);
+      await _press(tester, LogicalKeyboardKey.arrowUp);
+      focused('updates', 9);
+      await _press(tester, LogicalKeyboardKey.arrowUp);
+      focused('library', 14);
+      await captureSetupSourcesWidget(
+        tester,
+        find.byKey(const ValueKey('manga-library-capture')),
+        'manga-home-shelves-tv',
+      );
+      await _press(tester, LogicalKeyboardKey.arrowUp);
+      focused('continue', 20);
+      await _press(tester, LogicalKeyboardKey.contextMenu);
+      expect(
+        find.byKey(const ValueKey('manga-library-choice-dialog')),
+        findsOneWidget,
+      );
+      await captureSetupSourcesWidget(
+        tester,
+        find.byKey(const ValueKey('manga-library-capture')),
+        'manga-home-card-options-tv',
+      );
+      await _press(tester, LogicalKeyboardKey.escape);
+      focused('continue', 20);
+      await _press(tester, LogicalKeyboardKey.arrowUp);
+      expect(
+        FocusManager.instance.primaryFocus!.debugLabel,
+        'manga.library.filters',
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'phone manga home has horizontal shelves and touch card options',
+    (tester) async {
+      await _pump(
+        tester,
+        television: false,
+        size: const Size(390, 844),
+        store: _HistoryStore()..rows = [_progress('alpha'), _progress('gamma')],
+      );
+      await _reveal(
+        tester,
+        find.byKey(const ValueKey('manga-continue-source.test-alpha')),
+      );
+      await captureSetupSourcesWidget(
+        tester,
+        find.byKey(const ValueKey('manga-library-capture')),
+        'manga-home-shelves-phone',
+      );
+      await tester.drag(
+        find.byKey(const ValueKey('manga-library-shelf-continue')),
+        const Offset(-300, 0),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find
+            .byKey(const ValueKey('manga-continue-source.test-gamma'))
+            .hitTestable(),
+        findsOneWidget,
+      );
+      await _openOptions(tester, 'alpha');
+      expect(find.text('Organize'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'removing the active category never strands the selector menu focus',
+    (tester) async {
+      await _pump(tester);
+      await _choose(tester, 'Category', 'Favorites');
+      await _pump(tester, entries: [_entry('delta', category: 'New category')]);
+      expect(find.text('No manga matches these filters'), findsOneWidget);
+      await _openFilters(tester);
+      await _tap(tester, _choice('Category'));
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.library.choice.0',
+      );
+      await _press(tester, LogicalKeyboardKey.select);
+      expect(_row('delta'), findsOneWidget);
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.library.category',
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('every library filter paints the shared TV focus ring', (
+    tester,
+  ) async {
+    await _pump(tester, size: const Size(960, 540));
+    await _openFilters(tester);
+    final nodes = tester
+        .widgetList<FocusableActionDetector>(
+          find.descendant(
+            of: find.byKey(const ValueKey('manga-library-filters-dialog')),
+            matching: find.byType(FocusableActionDetector),
+          ),
+        )
+        .map((widget) => widget.focusNode)
+        .whereType<FocusNode>()
+        .where(
+          (node) => const {
+            'manga.library.sort',
+            'manga.library.category',
+            'manga.library.status',
+            'manga.library.updates',
+            'manga.library.downloaded',
+            'manga.library.filters.clear',
+            'manga.library.filters.done',
+          }.contains(node.debugLabel),
+        )
+        .toList();
+    expect(nodes, hasLength(7));
+    for (final node in nodes) {
+      node.requestFocus();
+      await tester.pumpAndSettle();
+      final control = node.context!
+          .findAncestorWidgetOfExactType<TvFocusable>();
+      expect(
+        control,
+        isNotNull,
+        reason: '${node.debugLabel} needs a visible TV ring.',
+      );
+      final animated = tester.widget<AnimatedContainer>(
+        find.descendant(
+          of: find.byWidget(control!),
+          matching: find.byType(AnimatedContainer),
+        ),
+      );
+      expect(
+        (animated.foregroundDecoration! as BoxDecoration).border!.top.color,
+        AppColors.focusRing,
+      );
+      expect(
+        (animated.decoration! as BoxDecoration).boxShadow!.last.color,
+        AppColors.focusGlow,
+      );
+    }
+  });
 
   for (final configuration in [
     (size: const Size(320, 568), scale: 1.3, tv: false),
@@ -128,11 +509,10 @@ void main() {
         expect(tester.takeException(), isNull);
         await _choose(tester, 'Category', longCategory);
         expect(tester.takeException(), isNull);
-        await _reveal(tester, _action('Chapters'));
+        await _openOptions(tester, 'alpha');
+        final chapters = find.text('Chapters');
         expect(
-          tester
-              .getRect(_action('Chapters'))
-              .overlaps(Offset.zero & configuration.size),
+          tester.getRect(chapters).overlaps(Offset.zero & configuration.size),
           isTrue,
         );
         expect(tester.takeException(), isNull);
@@ -189,14 +569,14 @@ void main() {
           _download('gamma', MangaDownloadJobStatus.downloading),
         ],
       );
-      await _tap(tester, find.widgetWithText(FilterChip, 'Downloaded'));
+      await _toggleFilter(tester, 'Downloaded');
       expect(_row('alpha'), findsOneWidget);
       expect(_row('beta'), findsOneWidget);
       expect(_row('gamma'), findsNothing);
-      await _tap(tester, find.widgetWithText(FilterChip, 'New chapters'));
+      await _toggleFilter(tester, 'New chapters');
       expect(_row('alpha'), findsOneWidget);
       expect(_row('beta'), findsNothing);
-      await _tap(tester, find.widgetWithText(FilterChip, 'Downloaded'));
+      await _toggleFilter(tester, 'Downloaded');
       expect(_row('gamma'), findsOneWidget);
     },
   );
@@ -231,7 +611,10 @@ void main() {
       await _pump(tester, store: store, settle: false);
       await tester.pump();
       await tester.pump();
-      expect(_actionWidget(tester, 'Start reading').onPressed, isNull);
+      expect(_shelf('continue'), findsNothing);
+      await _openOptions(tester, 'alpha');
+      expect(find.text('Continue reading'), findsNothing);
+      await _press(tester, LogicalKeyboardKey.escape);
       pending.completeError(StateError('private-account-id'));
       await tester.pumpAndSettle();
       expect(
@@ -240,13 +623,16 @@ void main() {
         ),
         findsOneWidget,
       );
-      expect(_actionWidget(tester, 'Start reading').onPressed, isNull);
+      expect(_shelf('continue'), findsNothing);
+      await _openOptions(tester, 'alpha');
+      expect(find.text('Continue reading'), findsNothing);
+      await _press(tester, LogicalKeyboardKey.escape);
       expect(find.textContaining('private-account-id'), findsNothing);
       store.next = null;
       store.rows = [_progress('alpha')];
       await _tap(tester, _action('Retry history'));
-      expect(_actionWidget(tester, 'Continue reading').onPressed, isNotNull);
-      expect(find.text('Last read: chapter 5.0, page 7'), findsOneWidget);
+      expect(_shelf('continue'), findsOneWidget);
+      expect(find.text('Ch. 5 · p. 7'), findsOneWidget);
     },
   );
 
@@ -260,10 +646,10 @@ void main() {
         onCheck: () =>
             ++checks == 1 ? pending.future : Future.value('Checked 3 titles'),
       );
-      await _tap(tester, _action('Check chapter updates'), settle: false);
-      expect(_actionWidget(tester, 'Checking…').onPressed, isNull);
-      await tester.tap(_action('Checking…'));
-      await tester.pump();
+      await _tool(tester, 'Check chapter updates', settle: false);
+      await _tap(tester, _action('Manga settings'));
+      expect(find.text('Check chapter updates'), findsNothing);
+      await _press(tester, LogicalKeyboardKey.escape);
       expect(checks, 1);
       pending.completeError(StateError('https://private.invalid/access-token'));
       await tester.pumpAndSettle();
@@ -272,7 +658,7 @@ void main() {
         findsOneWidget,
       );
       expect(find.textContaining('private.invalid'), findsNothing);
-      await _tap(tester, _action('Check chapter updates'));
+      await _tool(tester, 'Check chapter updates');
       expect(checks, 2);
       expect(find.text('Checked 3 titles'), findsOneWidget);
     },
@@ -292,24 +678,19 @@ void main() {
           store.rows = [_progress('alpha')];
         },
       );
-      await _tap(tester, _action('Backup & restore'), settle: false);
-      final backup = find.byWidgetPredicate(
-        (widget) =>
-            widget is MangaLibraryAction &&
-            widget.icon == Icons.enhanced_encryption_outlined,
-      );
-      expect(tester.widget<MangaLibraryAction>(backup).onPressed, isNull);
-      await tester.tap(backup);
-      await tester.pump();
+      await _tool(tester, 'Backup & restore', settle: false);
+      await _tap(tester, _action('Manga settings'));
+      expect(find.text('Backup & restore'), findsNothing);
+      await _press(tester, LogicalKeyboardKey.escape);
       expect(backups, 1);
       pending.completeError(StateError('private-backup-password'));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       expect(find.textContaining('private-backup-password'), findsNothing);
       expect(find.textContaining('Try again.'), findsOneWidget);
-      await _tap(tester, _action('Backup & restore'));
+      await _tool(tester, 'Backup & restore');
       expect(backups, 2);
-      expect(_action('Continue reading'), findsOneWidget);
+      expect(_shelf('continue'), findsOneWidget);
       expect(store.requestedOwners.length, greaterThanOrEqualTo(2));
     },
   );
@@ -324,8 +705,8 @@ void main() {
         onCheck: () => check.future,
         onBackup: () => backup.future,
       );
-      await _tap(tester, _action('Check chapter updates'), settle: false);
-      await _tap(tester, _action('Backup & restore'), settle: false);
+      await _tool(tester, 'Check chapter updates', settle: false);
+      await _tool(tester, 'Backup & restore', settle: false);
       await tester.pumpWidget(const SizedBox.shrink());
       check.complete('Late result');
       backup.complete();
@@ -353,7 +734,19 @@ void main() {
       'Change source',
       'Remove',
     ]) {
-      await _tap(tester, _action(label));
+      await _openOptions(tester, 'alpha');
+      final dialog = find.byKey(const ValueKey('manga-library-choice-dialog'));
+      final option = find.descendant(of: dialog, matching: find.text(label));
+      await tester.scrollUntilVisible(
+        option,
+        150,
+        scrollable: find.descendant(
+          of: dialog,
+          matching: find.byType(Scrollable),
+        ),
+      );
+      await tester.tap(option);
+      await tester.pumpAndSettle();
     }
     expect(events, [
       'continue:alpha',
@@ -366,7 +759,7 @@ void main() {
   testWidgets(
     'TV remote reaches library actions and keeps focus visible while scrolling',
     (tester) async {
-      var continued = false;
+      var opened = false;
       final searchFocus = FocusNode(debugLabel: 'library test search');
       await _pump(
         tester,
@@ -378,7 +771,7 @@ void main() {
           12,
           (i) => _entry('entry${i.toString().padLeft(2, '0')}'),
         ),
-        onContinue: (_) => continued = true,
+        onOpen: (_) => opened = true,
       );
       searchFocus.requestFocus();
       await tester.pumpAndSettle();
@@ -391,12 +784,7 @@ void main() {
         final action = primary?.context
             ?.findAncestorWidgetOfExactType<MangaLibraryAction>();
         traversal.add('${primary?.debugLabel}: ${action?.label}');
-        if (const [
-          'Start reading',
-          'Chapters',
-          'Organize',
-          'Remove',
-        ].contains(action?.label)) {
+        if (primary?.debugLabel?.startsWith('manga.library.shelf.') == true) {
           reachedRow = true;
           break;
         }
@@ -407,24 +795,20 @@ void main() {
         reason:
             'D-pad Down must leave Search and reach the library rows. $traversal',
       );
-      // The header can enter whichever row control is vertically aligned.
-      // Horizontal movement must then reach the primary reading action.
-      for (var i = 0; i < 5; i++) {
-        final action = FocusManager.instance.primaryFocus?.context
-            ?.findAncestorWidgetOfExactType<MangaLibraryAction>();
-        if (action?.label == 'Start reading') break;
-        await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
-        await tester.pumpAndSettle();
-      }
       await tester.sendKeyEvent(LogicalKeyboardKey.select);
       await tester.pumpAndSettle();
-      expect(continued, isTrue);
+      expect(opened, isTrue);
       final positionBefore = tester
-          .state<ScrollableState>(find.byType(Scrollable).first)
+          .state<ScrollableState>(
+            find.descendant(
+              of: _shelf('library'),
+              matching: find.byType(Scrollable),
+            ),
+          )
           .position
           .pixels;
       for (var i = 0; i < 20; i++) {
-        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
         await tester.pumpAndSettle();
       }
       final primaryContext = FocusManager.instance.primaryFocus!.context!;
@@ -432,7 +816,12 @@ void main() {
       expect(rect.overlaps(const Rect.fromLTWH(0, 0, 1280, 720)), isTrue);
       expect(
         tester
-            .state<ScrollableState>(find.byType(Scrollable).first)
+            .state<ScrollableState>(
+              find.descendant(
+                of: _shelf('library'),
+                matching: find.byType(Scrollable),
+              ),
+            )
             .position
             .pixels,
         greaterThan(positionBefore),
@@ -442,63 +831,59 @@ void main() {
   );
 
   testWidgets(
-    'remote filter strip reaches every control without opening dropdowns on Down',
+    'remote compact toolbar opens filters and returns to the shelves',
     (tester) async {
       final focus = FocusNode(debugLabel: 'filter test search');
       var exited = false;
       await _pump(tester, firstFocus: focus, onExitUp: () => exited = true);
       focus.requestFocus();
       await tester.pumpAndSettle();
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-      await tester.pumpAndSettle();
+      await _press(tester, LogicalKeyboardKey.arrowDown);
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.library.filters',
+      );
+      await _press(tester, LogicalKeyboardKey.arrowRight);
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.library.tools',
+      );
+      await _press(tester, LogicalKeyboardKey.arrowLeft);
+      await _press(tester, LogicalKeyboardKey.select);
       expect(
         FocusManager.instance.primaryFocus?.debugLabel,
         'manga.library.sort',
       );
-      for (final next in [
-        'category',
-        'status',
-        'updates',
-        'downloaded',
-        'check',
-        'backup',
-        'sort',
-      ]) {
-        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-        await tester.pumpAndSettle();
-        expect(
-          FocusManager.instance.primaryFocus?.debugLabel,
-          'manga.library.$next',
-        );
-      }
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-      await tester.pumpAndSettle();
+      await _press(tester, LogicalKeyboardKey.select);
+      await _press(tester, LogicalKeyboardKey.arrowDown);
+      await _press(tester, LogicalKeyboardKey.select);
+      expect(
+        find.descendant(
+          of: _choice('Sort'),
+          matching: find.text('Recently read'),
+        ),
+        findsOneWidget,
+      );
+      await _press(tester, LogicalKeyboardKey.escape);
       expect(
         FocusManager.instance.primaryFocus?.debugLabel,
-        'manga.library.first.entry',
+        'manga.library.filters',
       );
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-      await tester.pumpAndSettle();
+      await _press(tester, LogicalKeyboardKey.arrowDown);
       expect(
         FocusManager.instance.primaryFocus?.debugLabel,
-        'manga.library.sort',
+        'manga.library.shelf.library.item.0',
       );
-      await tester.sendKeyEvent(LogicalKeyboardKey.select);
-      await tester.pumpAndSettle();
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-      await tester.pumpAndSettle();
-      await tester.sendKeyEvent(LogicalKeyboardKey.select);
-      await tester.pumpAndSettle();
+      await _press(tester, LogicalKeyboardKey.arrowUp);
       expect(
-        tester.widget<DropdownButton<MangaLibrarySort>>(_choice('Sort')).value,
-        MangaLibrarySort.recentlyRead,
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.library.filters',
       );
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-      await tester.pumpAndSettle();
+      await _press(tester, LogicalKeyboardKey.arrowUp);
       expect(focus.hasFocus, isTrue);
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-      await tester.pumpAndSettle();
+      await _press(tester, LogicalKeyboardKey.arrowUp);
       expect(exited, isTrue);
+      expect(tester.takeException(), isNull);
     },
   );
 
@@ -527,6 +912,8 @@ void main() {
     await tester.pumpAndSettle();
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
     expect(
       FocusManager.instance.primaryFocus?.debugLabel,
       'manga.library.browse',
@@ -535,7 +922,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(
       FocusManager.instance.primaryFocus?.debugLabel,
-      'manga.library.sort',
+      'manga.library.filters',
     );
   });
 
@@ -581,9 +968,164 @@ void main() {
       expect(browsed, 1);
     },
   );
+
+  testWidgets('enabled filters stay distinct from the current remote focus', (
+    tester,
+  ) async {
+    await _pump(tester, entries: []);
+    await _openFilters(tester);
+    await _tap(tester, _action('New chapters'));
+    expect(_actionWidget(tester, 'New chapters').selected, isTrue);
+    final updates = tester.widget<TvFocusable>(
+      find.descendant(
+        of: _action('New chapters'),
+        matching: find.byType(TvFocusable),
+      ),
+    );
+    updates.focusNode!.requestFocus();
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'manga.library.downloaded',
+    );
+    final animated = tester.widget<AnimatedContainer>(
+      find.descendant(
+        of: _action('New chapters'),
+        matching: find.byType(AnimatedContainer),
+      ),
+    );
+    expect(
+      (animated.foregroundDecoration! as BoxDecoration).border!.top.color,
+      Colors.transparent,
+    );
+    expect((animated.decoration! as BoxDecoration).boxShadow, isEmpty);
+    expect(_actionWidget(tester, 'New chapters').selected, isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+    expect(_actionWidget(tester, 'Downloaded').selected, isTrue);
+    await captureSetupSourcesWidget(
+      tester,
+      find.byKey(const ValueKey('manga-library-capture')),
+      'manga-library-active-filter-focus',
+    );
+  });
+
+  testWidgets(
+    'category menu restores an offscreen selection and Back keeps it',
+    (tester) async {
+      await _pump(
+        tester,
+        entries: [
+          for (var i = 0; i < 45; i++)
+            _entry(
+              'entry$i',
+              category: 'Category ${i.toString().padLeft(2, '0')}',
+            ),
+        ],
+      );
+      await _choose(tester, 'Category', 'Category 44');
+      await _openFilters(tester);
+      await _tap(tester, _choice('Category'));
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.library.choice.45',
+      );
+      expect(find.text('Category 44').hitTestable(), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.library.choice.45',
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pumpAndSettle();
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.library.choice.44',
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('manga-library-choice-dialog')),
+        findsNothing,
+      );
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.library.category',
+      );
+      expect(
+        find.descendant(
+          of: _choice('Category'),
+          matching: find.text('Category 44'),
+        ),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  for (final label in ['Sort', 'Category', 'Status']) {
+    testWidgets('$label menu uses visible TV focus and restores its trigger', (
+      tester,
+    ) async {
+      await _pump(tester, size: const Size(960, 540));
+      await _openFilters(tester);
+      await _tap(tester, _choice(label));
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.library.choice.0',
+      );
+      final control = FocusManager.instance.primaryFocus!.context!
+          .findAncestorWidgetOfExactType<TvFocusable>()!;
+      final animated = tester.widget<AnimatedContainer>(
+        find.descendant(
+          of: find.byWidget(control),
+          matching: find.byType(AnimatedContainer),
+        ),
+      );
+      expect(
+        (animated.foregroundDecoration! as BoxDecoration).border!.top.color,
+        AppColors.focusRing,
+      );
+      await captureSetupSourcesWidget(
+        tester,
+        find.byKey(const ValueKey('manga-library-capture')),
+        'manga-library-${label.toLowerCase()}-menu',
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pumpAndSettle();
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.library.choice.close',
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await tester.pumpAndSettle();
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.library.${label.toLowerCase()}',
+      );
+      expect(tester.takeException(), isNull);
+    });
+  }
+}
+
+Finder _shelf(String id) => find.byWidgetPredicate(
+  (widget) => widget is MangaLibraryShelf && widget.id == id,
+);
+Future<void> _press(WidgetTester tester, LogicalKeyboardKey key) async {
+  await tester.sendKeyEvent(key);
+  await tester.pumpAndSettle();
 }
 
 Finder _row(String id) => find.byKey(ValueKey('manga-library-source.test-$id'));
+Future<void> _openOptions(WidgetTester tester, String id) async {
+  await _reveal(tester, _row(id));
+  await tester.longPress(_row(id));
+  await tester.pumpAndSettle();
+}
+
 Finder _action(String label) => find.byWidgetPredicate(
   (widget) => widget is MangaLibraryAction && widget.label == label,
 );
@@ -591,32 +1133,76 @@ MangaLibraryAction _actionWidget(WidgetTester tester, String label) =>
     tester.widget<MangaLibraryAction>(_action(label).first);
 
 List<String> _visibleRowIds(WidgetTester tester) => tester
-    .widgetList<Container>(find.byType(Container))
-    .map((widget) => widget.key)
-    .whereType<ValueKey<String>>()
-    .where((key) => key.value.startsWith('manga-library-source.test-'))
-    .map((key) => key.value.substring('manga-library-source.test-'.length))
+    .widget<MangaLibraryShelf>(_shelf('library'))
+    .entries
+    .map((entry) => entry.entryId)
     .toList();
 
 Finder _choice(String label) => find.descendant(
   of: find.byWidgetPredicate(
     (widget) => widget is Semantics && widget.properties.label == label,
   ),
-  matching: find.byWidgetPredicate((widget) => widget is DropdownButton),
+  matching: find.byType(TvFocusable),
 );
 
 Future<void> _choose(WidgetTester tester, String label, String value) async {
+  await _openFilters(tester);
   final dropdown = _choice(label);
   await _tap(tester, dropdown);
-  final option = find.text(value).last;
-  await tester.ensureVisible(option);
+  final dialog = find.byKey(const ValueKey('manga-library-choice-dialog'));
+  final option = find.descendant(of: dialog, matching: find.text(value));
+  await tester.scrollUntilVisible(
+    option,
+    180,
+    scrollable: find.descendant(of: dialog, matching: find.byType(Scrollable)),
+  );
   await tester.pumpAndSettle();
   await tester.tap(option);
   await tester.pumpAndSettle();
+  await _tap(tester, _action('Done'));
+}
+
+Future<void> _openFilters(WidgetTester tester) async {
+  if (find
+      .byKey(const ValueKey('manga-library-filters-dialog'))
+      .evaluate()
+      .isEmpty) {
+    await _tap(tester, _action('Filter & sort'));
+  }
+}
+
+Future<void> _toggleFilter(WidgetTester tester, String label) async {
+  await _openFilters(tester);
+  await _tap(tester, _action(label));
+  await _tap(tester, _action('Done'));
+}
+
+Future<void> _tool(
+  WidgetTester tester,
+  String label, {
+  bool settle = true,
+}) async {
+  await _tap(tester, _action('Manga settings'));
+  await _tap(
+    tester,
+    find.descendant(
+      of: find.byKey(const ValueKey('manga-library-choice-dialog')),
+      matching: find.text(label),
+    ),
+    settle: settle,
+  );
 }
 
 Future<void> _reveal(WidgetTester tester, Finder target) async {
   if (target.evaluate().isEmpty) {
+    final scrollable = find
+        .descendant(
+          of: find.byKey(const ValueKey('manga-library-list')),
+          matching: find.byType(Scrollable),
+        )
+        .first;
+    tester.state<ScrollableState>(scrollable).position.jumpTo(0);
+    await tester.pumpAndSettle();
     await tester.scrollUntilVisible(
       target,
       220,
@@ -662,6 +1248,7 @@ Future<void> _pump(
   ValueChanged<MangaLibraryEntry>? onContinue,
   ValueChanged<MangaLibraryEntry>? onRemove,
   ValueChanged<MangaLibraryEntry>? onMigrate,
+  ValueChanged<MangaDownloadJob>? onOpenDownload,
   Future<String> Function()? onCheck,
   Future<void> Function()? onBackup,
 }) async {
@@ -678,11 +1265,14 @@ Future<void> _pump(
       ],
       child: MaterialApp(
         theme: AppTheme.dark,
-        builder: (context, child) => MediaQuery(
-          data: MediaQuery.of(
-            context,
-          ).copyWith(textScaler: TextScaler.linear(scale)),
-          child: TvShortcuts(child: child!),
+        builder: (context, child) => RepaintBoundary(
+          key: const ValueKey('manga-library-capture'),
+          child: MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: TextScaler.linear(scale)),
+            child: TvShortcuts(child: child!),
+          ),
         ),
         home: Scaffold(
           body: MangaLibraryView(
@@ -697,6 +1287,7 @@ Future<void> _pump(
             onContinue: onContinue ?? (_) {},
             onRemove: onRemove ?? (_) {},
             onMigrate: onMigrate,
+            onOpenDownload: onOpenDownload,
             onBackup: onBackup ?? () async {},
             onCheckUpdates: onCheck ?? () async => 'Checked',
           ),

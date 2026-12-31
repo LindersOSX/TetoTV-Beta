@@ -1,5 +1,7 @@
 enum PairingStatus { pending, authorized, expired }
 
+enum PairingConnectionIssue { dns, network }
+
 class PairingSession {
   const PairingSession({
     required this.pairingId,
@@ -10,6 +12,7 @@ class PairingSession {
     required this.expiresAt,
     required this.pollInterval,
     this.status = PairingStatus.pending,
+    this.connectionIssue,
   });
 
   final String pairingId;
@@ -20,8 +23,12 @@ class PairingSession {
   final DateTime expiresAt;
   final Duration pollInterval;
   final PairingStatus status;
+  final PairingConnectionIssue? connectionIssue;
 
-  PairingSession copyWith({PairingStatus? status}) {
+  PairingSession copyWith({
+    PairingStatus? status,
+    PairingConnectionIssue? connectionIssue,
+  }) {
     return PairingSession(
       pairingId: pairingId,
       deviceCode: deviceCode,
@@ -31,6 +38,7 @@ class PairingSession {
       expiresAt: expiresAt,
       pollInterval: pollInterval,
       status: status ?? this.status,
+      connectionIssue: connectionIssue,
     );
   }
 }

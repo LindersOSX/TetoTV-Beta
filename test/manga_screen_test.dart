@@ -1,13 +1,19 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:anime_tv/core/widgets/teto_confirmation_dialog.dart';
 
 import 'package:anime_tv/app/router.dart';
+import 'package:anime_tv/features/aniyomi/application/aniyomi_controller.dart';
+import 'package:anime_tv/features/aniyomi/data/aniyomi_gateway.dart';
+import 'package:anime_tv/features/aniyomi/domain/aniyomi_repository_models.dart';
+import 'package:anime_tv/features/manga/data/aniyomi_manga_backend.dart';
 import 'package:anime_tv/core/layout/adaptive_layout.dart';
+import 'package:anime_tv/core/localization/teto_localizations.dart';
+import 'package:anime_tv/core/localization/app_language.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/core/tv/tv_shortcuts.dart';
-import 'package:anime_tv/core/widgets/tv_text_input.dart';
 import 'package:anime_tv/features/manga/application/manga_acquisition_controller.dart';
 import 'package:anime_tv/features/manga/application/manga_extension_controller.dart';
 import 'package:anime_tv/features/manga/application/manga_hub_controller.dart';
@@ -15,16 +21,21 @@ import 'package:anime_tv/features/manga/data/manga_acquisition_service.dart';
 import 'package:anime_tv/features/manga/data/manga_catalog_client.dart';
 import 'package:anime_tv/features/manga/data/manga_local_storage.dart';
 import 'package:anime_tv/features/manga/data/manga_store.dart';
+import 'package:anime_tv/features/manga/data/manga_synopsis_client.dart';
 import 'package:anime_tv/features/manga/domain/manga_reader_models.dart';
 import 'package:anime_tv/features/manga/domain/manga_extension_models.dart';
 import 'package:anime_tv/features/manga/domain/manga_source_models.dart';
 import 'package:anime_tv/features/manga/presentation/manga_screen.dart';
+import 'package:anime_tv/features/manga/presentation/manga_chapter_sheet.dart';
 import 'package:anime_tv/features/manga/presentation/manga_reader_screen.dart';
+import 'package:anime_tv/features/manga/presentation/manga_library_shelf.dart';
 import 'package:anime_tv/features/marketplace/application/marketplace_controller.dart';
 import 'package:anime_tv/features/marketplace/data/addon_store.dart';
 import 'package:anime_tv/features/marketplace/data/marketplace_client.dart';
 import 'package:anime_tv/features/marketplace/data/seanime_javascript_provider.dart';
 import 'package:anime_tv/features/marketplace/domain/addon_models.dart';
+import 'package:anime_tv/features/marketplace/presentation/marketplace_screen.dart';
+import 'package:anime_tv/features/streaming/application/user_torrent_sources_controller.dart';
 import 'package:anime_tv/features/settings/application/app_update_controller.dart';
 import 'package:anime_tv/features/settings/application/settings_preferences_controller.dart';
 import 'package:flutter/material.dart';
@@ -32,18 +43,431 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:go_router/go_router.dart';
 import 'package:path/path.dart' as path;
+import 'support/setup_sources_capture.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(loadSetupCaptureFonts);
+
+  testWidgets('Manga has no duplicate source-management tab or buttons', (
+    tester,
+  ) async {
+    _setViewport(tester, const Size(960, 540));
+    addTearDown(() => _resetViewport(tester));
+    await _pumpScreen(
+      tester,
+      _TestMangaHubController(MangaHubState()),
+      isTelevision: true,
+    );
+    for (final section in ['library', 'browse', 'downloads']) {
+      await tester.tap(find.byKey(ValueKey('manga-section-$section')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('manga-section-sources')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('manga-manage-extensions')),
+        findsNothing,
+      );
+      expect(find.text('Manage sources'), findsNothing);
+      expect(find.text('Manage extensions'), findsNothing);
+      expect(find.text('Add source'), findsNothing);
+    }
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'empty Manga Browse gives Settings guidance without duplicate controls',
+    (tester) async {
+      _setViewport(tester, const Size(960, 540));
+      addTearDown(() => _resetViewport(tester));
+      await _pumpScreen(
+        tester,
+        _TestMangaHubController(MangaHubState()),
+        isTelevision: true,
+      );
+      await tester.tap(find.byKey(const ValueKey('manga-section-browse')));
+      await tester.pumpAndSettle();
+      expect(
+        find.text(
+          'Add manga sources in Settings → Manage sources. No sources are bundled.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Choose a catalog'), findsNothing);
+      expect(find.byType(MarketplaceScreen), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   setUp(() {
     FlutterSecureStorage.setMockInitialValues(<String, String>{});
   });
 
+  testWidgets(
+    'main Manga Browse includes ready Aniyomi sources in the shared picker',
+    (tester) async {
+      _setViewport(tester, const Size(1280, 720));
+      addTearDown(() => _resetViewport(tester));
+      final gateway = AniyomiGateway(supportedPlatform: false);
+      addTearDown(gateway.dispose);
+      final source = AniyomiMangaBackend(
+        gateway: gateway,
+        isAvailable: () => true,
+        source: const AniyomiRuntimeSource(
+          extensionId: 'aniyomi:manga:fixture.atsumaru',
+          id: '123',
+          name: 'Atsumaru',
+          kind: AniyomiMediaKind.manga,
+          language: 'en',
+        ),
+      );
+      final extensions = _TestMangaExtensionController(
+        MangaExtensionState(nativeProviders: [source]),
+      );
+      await _pumpScreen(
+        tester,
+        _TestMangaHubController(MangaHubState()),
+        isTelevision: true,
+        extensions: extensions,
+      );
+      await tester.tap(find.byKey(const ValueKey('manga-section-browse')));
+      await tester.pumpAndSettle();
+      expect(find.text('Atsumaru'), findsNothing);
+      expect(find.byKey(const ValueKey('manga-source-filter')), findsOneWidget);
+      expect(find.text('All sources'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('manga-source-filter')));
+      await tester.pumpAndSettle();
+      expect(find.text('Atsumaru'), findsOneWidget);
+      expect(find.text('EN · Aniyomi'), findsOneWidget);
+      await tester.tap(find.text('Atsumaru'));
+      await tester.pumpAndSettle();
+      expect(extensions.state.selectedProviderId, source.id);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   tearDown(() {
     FlutterSecureStorage.setMockInitialValues(<String, String>{});
+  });
+
+  testWidgets('TV Browse keeps many sources behind one compact picker', (
+    tester,
+  ) async {
+    _setViewport(tester, const Size(1280, 720));
+    addTearDown(() => _resetViewport(tester));
+    final gateway = AniyomiGateway(supportedPlatform: false);
+    addTearDown(gateway.dispose);
+    final sources = _nativeMangaFixtures(gateway, 30);
+    final extensions = _TestMangaExtensionController(
+      MangaExtensionState(nativeProviders: sources),
+    );
+    await _pumpScreen(
+      tester,
+      _TestMangaHubController(MangaHubState()),
+      isTelevision: true,
+      extensions: extensions,
+    );
+    final browse = find.byKey(const ValueKey('manga-section-browse'));
+    await tester.tap(browse);
+    await tester.pumpAndSettle();
+    tester.widget<TvFocusable>(browse).focusNode!.requestFocus();
+    await tester.pump();
+    expect(find.text('All sources'), findsOneWidget);
+    expect(find.text('30 sources ready'), findsOneWidget);
+    expect(find.text('Reader source 01'), findsNothing);
+    expect(find.text('Manga extensions'), findsNothing);
+    await captureSetupSourcesWidget(
+      tester,
+      find.byKey(const ValueKey('manga-visual-capture')),
+      'manga-browse-compact-tv',
+    );
+    await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'manga.content.first',
+    );
+    await _pressMangaKey(tester, LogicalKeyboardKey.arrowUp);
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'manga.section.browse',
+    );
+    await _pressMangaKey(tester, LogicalKeyboardKey.arrowUp);
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'manga.search');
+    await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+    await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+    await _pressMangaKey(tester, LogicalKeyboardKey.select);
+    expect(find.byKey(const ValueKey('manga-source-dialog')), findsOneWidget);
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'manga.source.choice.0',
+    );
+    await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'manga.source.choice.1',
+    );
+    await captureSetupSourcesWidget(
+      tester,
+      find.byKey(const ValueKey('manga-visual-capture')),
+      'manga-source-picker-tv',
+    );
+    await _pressMangaKey(tester, LogicalKeyboardKey.select);
+    expect(extensions.state.selectedProviderId, sources.first.id);
+    expect(find.byKey(const ValueKey('manga-source-dialog')), findsNothing);
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'manga.content.first',
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('TV results use one source filter and bounded cover navigation', (
+    tester,
+  ) async {
+    _setViewport(tester, const Size(1280, 720));
+    addTearDown(() => _resetViewport(tester));
+    final gateway = AniyomiGateway(supportedPlatform: false);
+    addTearDown(gateway.dispose);
+    final sources = _nativeMangaFixtures(gateway, 11);
+    final extensions = _RecordingMangaExtensionController(
+      MangaExtensionState(
+        nativeProviders: sources,
+        query: 'Steins',
+        results: [
+          for (var i = 0; i < 9; i++)
+            MangaExtensionTitle(
+              providerId: sources.first.id,
+              providerName: sources.first.name,
+              id: 'title.$i',
+              title: 'Manga title ${i + 1}',
+              language: 'en',
+            ),
+        ],
+      ),
+    );
+    await _pumpScreen(
+      tester,
+      _TestMangaHubController(MangaHubState()),
+      isTelevision: true,
+      extensions: extensions,
+    );
+    final browse = find.byKey(const ValueKey('manga-section-browse'));
+    await tester.tap(browse);
+    await tester.pumpAndSettle();
+    tester.widget<TvFocusable>(browse).focusNode!.requestFocus();
+    await tester.pump();
+    await captureSetupSourcesWidget(
+      tester,
+      find.byKey(const ValueKey('manga-visual-capture')),
+      'manga-results-compact-tv',
+    );
+    await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+    await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'manga.browse.first-result',
+    );
+    await _pressMangaKey(tester, LogicalKeyboardKey.arrowRight);
+    await _pressMangaKey(tester, LogicalKeyboardKey.arrowUp);
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'manga.content.first',
+    );
+    await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+    await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+    final bottomFocus = FocusManager.instance.primaryFocus;
+    for (var i = 0; i < 4; i++) {
+      await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+      expect(FocusManager.instance.primaryFocus, bottomFocus);
+    }
+    // Return through the rows; page controls scroll back into view on focus.
+    await _pressMangaKey(tester, LogicalKeyboardKey.arrowUp);
+    await _pressMangaKey(tester, LogicalKeyboardKey.arrowUp);
+    await tester.tap(find.byKey(const ValueKey('manga-source-filter')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(ValueKey('manga-source-choice-${sources.first.id}')),
+    );
+    await tester.pumpAndSettle();
+    expect(extensions.searchQueries, ['Steins']);
+    expect(extensions.state.selectedProviderId, sources.first.id);
+    expect(find.text('Reader source 01'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('manga-source-filter')));
+    await tester.pumpAndSettle();
+    await _pressMangaKey(tester, LogicalKeyboardKey.escape);
+    expect(extensions.searchQueries, ['Steins']);
+    expect(extensions.state.selectedProviderId, sources.first.id);
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'manga.content.first',
+    );
+    await _pressMangaKey(tester, LogicalKeyboardKey.arrowUp);
+    await _pressMangaKey(tester, LogicalKeyboardKey.arrowUp);
+    await _pressMangaKey(tester, LogicalKeyboardKey.arrowRight);
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'manga.refresh');
+    await _pressMangaKey(tester, LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+    expect(extensions.searchQueries, ['Steins', 'Steins']);
+    await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+    await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+    await tester.tap(find.byKey(const ValueKey('manga-source-filter')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('manga-source-choice-all')));
+    await tester.pumpAndSettle();
+    expect(extensions.searchQueries, ['Steins', 'Steins', 'Steins']);
+    expect(extensions.state.selectedProviderId, isNull);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'search chrome scrolls away and D-pad returns through lazy result rows',
+    (tester) async {
+      _setViewport(tester, const Size(1280, 720));
+      addTearDown(() => _resetViewport(tester));
+      final extensions = _TestMangaExtensionController(
+        MangaExtensionState(
+          providers: [_mangaExtensionAddon()],
+          query: 'Manga',
+          results: [
+            for (var i = 0; i < 50; i++)
+              MangaExtensionTitle(
+                providerId: 'manga.fixture',
+                providerName: 'Fixture Manga',
+                id: 'title.$i',
+                title: 'Manga title $i',
+              ),
+          ],
+        ),
+      );
+      await _pumpScreen(
+        tester,
+        _TestMangaHubController(MangaHubState()),
+        isTelevision: true,
+        extensions: extensions,
+      );
+      await tester.tap(find.byKey(const ValueKey('manga-section-browse')));
+      await tester.pumpAndSettle();
+      final scroll = tester
+          .widget<CustomScrollView>(
+            find.byKey(const ValueKey('manga-extension-results')),
+          )
+          .controller!;
+      final filter = tester.widget<TvFocusable>(
+        find.byKey(const ValueKey('manga-source-filter')),
+      );
+      filter.focusNode!.requestFocus();
+      await tester.pump();
+      await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.browse.first-result',
+      );
+      for (var i = 0; i < 12; i++) {
+        await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+      }
+      expect(scroll.offset, greaterThan(500));
+      expect(
+        find.byKey(const ValueKey('manga-section-browse')).hitTestable(),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('manga-source-filter')).hitTestable(),
+        findsNothing,
+      );
+      final lastFocus = FocusManager.instance.primaryFocus;
+      await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+      expect(FocusManager.instance.primaryFocus, lastFocus);
+      await captureSetupSourcesWidget(
+        tester,
+        find.byKey(const ValueKey('manga-visual-capture')),
+        'manga-results-scrolled-tv',
+      );
+      for (var i = 0; i < 12; i++) {
+        await _pressMangaKey(tester, LogicalKeyboardKey.arrowUp);
+        if (filter.focusNode!.hasFocus) break;
+      }
+      expect(filter.focusNode!.hasFocus, isTrue);
+      expect(
+        find.byKey(const ValueKey('manga-source-filter')).hitTestable(),
+        findsOneWidget,
+      );
+      await _pressMangaKey(tester, LogicalKeyboardKey.arrowUp);
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.section.browse',
+      );
+      await _pressMangaKey(tester, LogicalKeyboardKey.arrowUp);
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'manga.search');
+      expect(
+        scroll.offset,
+        closeTo(0, 1),
+        reason:
+            'Focus reveal may leave a subpixel offset, but the header must be back at the top.',
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('compact manga source picker fits phones and enlarged TV text', (
+    tester,
+  ) async {
+    final gateway = AniyomiGateway(supportedPlatform: false);
+    addTearDown(gateway.dispose);
+    for (final viewport in [const Size(390, 844), const Size(960, 540)]) {
+      _setViewport(tester, viewport);
+      final extensions = _TestMangaExtensionController(
+        MangaExtensionState(nativeProviders: _nativeMangaFixtures(gateway, 50)),
+      );
+      await _pumpScreen(
+        tester,
+        _TestMangaHubController(MangaHubState()),
+        isTelevision: viewport.width > 600,
+        extensions: extensions,
+        textScale: viewport.width > 600 ? 1.3 : 1,
+        locale: viewport.width > 600 ? const Locale('de') : const Locale('en'),
+      );
+      await tester.tap(find.byKey(const ValueKey('manga-section-browse')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('manga-source-filter')));
+      await tester.pumpAndSettle();
+      for (var i = 0; i < 50; i++) {
+        await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+      }
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.source.choice.50',
+      );
+      await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.source.choice.50',
+      );
+      await _pressMangaKey(tester, LogicalKeyboardKey.arrowUp);
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.source.choice.49',
+      );
+      await _pressMangaKey(tester, LogicalKeyboardKey.select);
+      await tester.tap(find.byKey(const ValueKey('manga-source-filter')));
+      await tester.pumpAndSettle();
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.source.choice.49',
+      );
+      if (viewport.width > 600) {
+        expect(find.text('Suchquelle'), findsOneWidget);
+        await captureSetupSourcesWidget(
+          tester,
+          find.byKey(const ValueKey('manga-visual-capture')),
+          'manga-source-picker-german-large',
+        );
+      }
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
+    _resetViewport(tester);
   });
 
   testWidgets(
@@ -115,7 +539,7 @@ void main() {
       FocusManager.instance.primaryFocus?.debugLabel,
       'manga.section.library',
     );
-    for (final section in ['browse', 'downloads', 'sources']) {
+    for (final section in ['browse', 'downloads']) {
       await _pressMangaKey(tester, LogicalKeyboardKey.arrowRight);
       expect(
         FocusManager.instance.primaryFocus?.debugLabel,
@@ -125,9 +549,9 @@ void main() {
     await _pressMangaKey(tester, LogicalKeyboardKey.arrowRight);
     expect(
       FocusManager.instance.primaryFocus?.debugLabel,
-      'manga.section.sources',
+      'manga.section.downloads',
     );
-    for (final section in ['downloads', 'browse', 'library']) {
+    for (final section in ['browse', 'library']) {
       await _pressMangaKey(tester, LogicalKeyboardKey.arrowLeft);
       expect(
         FocusManager.instance.primaryFocus?.debugLabel,
@@ -147,196 +571,190 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('Sources traverses every semantic row and card action in order', (
-    tester,
-  ) async {
-    _setViewport(tester, const Size(1280, 720));
-    addTearDown(() => _resetViewport(tester));
-    final installed = _mangaExtensionAddon();
-    await _pumpScreen(
-      tester,
-      _TestMangaHubController(MangaHubState(sources: [_source()])),
-      isTelevision: true,
-      marketplace: _TestMarketplaceController(
-        MarketplaceState(
-          repositories: [_mangaRepository()],
-          installed: [installed],
-          catalog: [installed.manifest, _mangaCatalogAddon(2)],
-          loading: false,
-        ),
-      ),
+  for (final size in [const Size(960, 540), const Size(1280, 720)]) {
+    testWidgets(
+      'Left from Manga tab, searches and filters focuses Manga rail at $size',
+      (tester) async {
+        _setViewport(tester, size);
+        addTearDown(() => _resetViewport(tester));
+        await _pumpScreen(
+          tester,
+          _TestMangaHubController(MangaHubState()),
+          isTelevision: true,
+        );
+        for (final label in [
+          'manga.section.library',
+          'manga.content.first',
+          'manga.library.filters',
+        ]) {
+          final node = FocusManager.instance.rootScope.descendants.singleWhere(
+            (node) => node.debugLabel == label,
+          );
+          node.requestFocus();
+          await tester.pumpAndSettle();
+          await _pressMangaKey(tester, LogicalKeyboardKey.arrowLeft);
+          expect(
+            FocusManager.instance.primaryFocus?.debugLabel,
+            'top-level.active-navigation',
+          );
+          final active = tester.widget<TvFocusable>(
+            find.descendant(
+              of: find.byKey(const ValueKey('main-nav-manga')),
+              matching: find.byType(TvFocusable),
+            ),
+          );
+          expect(active.focusNode?.hasFocus, isTrue);
+        }
+        await tester.tap(find.byKey(const ValueKey('manga-section-browse')));
+        await tester.pumpAndSettle();
+        final search = FocusManager.instance.rootScope.descendants.singleWhere(
+          (node) => node.debugLabel == 'manga.search',
+        );
+        search.requestFocus();
+        await tester.pumpAndSettle();
+        await _pressMangaKey(tester, LogicalKeyboardKey.arrowLeft);
+        expect(
+          FocusManager.instance.primaryFocus?.debugLabel,
+          'top-level.active-navigation',
+        );
+        expect(tester.takeException(), isNull);
+      },
     );
-    await tester.tap(find.byKey(const ValueKey('manga-section-sources')));
-    await tester.pumpAndSettle();
-    Future<void> move(LogicalKeyboardKey key, String expected) async {
-      await _pressMangaKey(tester, key);
-      expect(FocusManager.instance.primaryFocus?.debugLabel, expected);
-      final node = FocusManager.instance.primaryFocus!;
-      final viewport = tester.getRect(
-        find.byKey(const ValueKey('manga-sources-list')),
-      );
-      expect(node.rect.top, greaterThanOrEqualTo(viewport.top - 1));
-      expect(node.rect.bottom, lessThanOrEqualTo(viewport.bottom + 1));
-    }
+  }
 
-    await move(LogicalKeyboardKey.arrowDown, 'manga.content.first');
-    await move(LogicalKeyboardKey.arrowRight, 'manga.sources.policy.browse');
-    await move(LogicalKeyboardKey.arrowDown, 'manga.sources.repository.add');
-    await move(
-      LogicalKeyboardKey.arrowRight,
-      'manga.sources.repository.aniyomi',
-    );
-    await move(
-      LogicalKeyboardKey.arrowRight,
-      'manga.sources.repository.refresh',
-    );
-    await move(LogicalKeyboardKey.arrowDown, 'manga.sources.repository.toggle');
-    await move(
-      LogicalKeyboardKey.arrowRight,
-      'manga.sources.repository.remove',
-    );
-    await move(LogicalKeyboardKey.arrowDown, 'manga.sources.extensions.manage');
-    await move(LogicalKeyboardKey.arrowDown, 'manga.sources.extensions.filter');
-    await move(
-      LogicalKeyboardKey.arrowRight,
-      'manga.sources.extensions.language',
-    );
-    await move(LogicalKeyboardKey.arrowDown, 'manga.sources.extension.toggle');
-    await move(LogicalKeyboardKey.arrowRight, 'manga.sources.extension.remove');
-    await move(LogicalKeyboardKey.arrowDown, 'manga.sources.extension.install');
-    await move(LogicalKeyboardKey.arrowDown, 'manga.sources.extensions.browse');
-    await move(LogicalKeyboardKey.arrowDown, 'manga.sources.catalog.open');
-    await move(LogicalKeyboardKey.arrowRight, 'manga.sources.catalog.toggle');
-    await move(
-      LogicalKeyboardKey.arrowRight,
-      'manga.sources.catalog.credentials',
-    );
-    await move(LogicalKeyboardKey.arrowRight, 'manga.sources.catalog.remove');
-    for (final expected in [
-      'extensions.browse',
-      'extension.install',
-      'extension.toggle',
-      'extensions.filter',
-      'extensions.manage',
-      'repository.toggle',
-      'repository.add',
-    ]) {
-      await move(LogicalKeyboardKey.arrowUp, 'manga.sources.$expected');
-    }
-    await move(LogicalKeyboardKey.arrowUp, 'manga.content.first');
-    await _pressMangaKey(tester, LogicalKeyboardKey.arrowUp);
-    expect(
-      FocusManager.instance.primaryFocus?.debugLabel,
-      'manga.section.sources',
-    );
-    expect(tester.takeException(), isNull);
-  });
-
-  testWidgets('Aniyomi source controls stay hidden outside Developer Mode', (
-    tester,
-  ) async {
-    _setViewport(tester, const Size(1280, 720));
-    addTearDown(() => _resetViewport(tester));
-    await _pumpScreen(
-      tester,
-      _TestMangaHubController(MangaHubState()),
-      isTelevision: true,
-      developerMode: false,
-    );
-
-    await tester.tap(find.byKey(const ValueKey('manga-section-sources')));
-    await tester.pumpAndSettle();
-
-    expect(
-      find.byKey(const ValueKey('manga-aniyomi-experiments')),
-      findsNothing,
-    );
-    expect(find.text('Aniyomi • Experimental'), findsNothing);
-    expect(tester.takeException(), isNull);
-  });
-
-  testWidgets('Sources D-pad reaches lazy extension rows without skipping', (
-    tester,
-  ) async {
-    _setViewport(tester, const Size(1280, 720));
-    addTearDown(() => _resetViewport(tester));
-    final catalog = [
-      for (var index = 0; index < 35; index++) _mangaCatalogAddon(index * 2),
-    ];
-    await _pumpScreen(
-      tester,
-      _TestMangaHubController(MangaHubState()),
-      isTelevision: true,
-      marketplace: _TestMarketplaceController(
-        MarketplaceState(
-          repositories: [_mangaRepository()],
-          catalog: catalog,
-          loading: false,
-        ),
-      ),
-    );
-    await tester.tap(find.byKey(const ValueKey('manga-section-sources')));
-    await tester.pumpAndSettle();
-    for (var step = 0; step < 6; step++) {
-      await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
-    }
-    for (var index = 0; index < catalog.length; index++) {
-      final button = tester.widget<TvFocusable>(
-        find.descendant(
-          of: find.byKey(
-            ValueKey('manga-extension-install-${catalog[index].id}'),
-          ),
-          matching: find.byType(TvFocusable),
-        ),
-      );
-      expect(button.focusNode?.hasFocus, isTrue, reason: 'row $index');
-      if (index + 1 < catalog.length) {
-        await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+  for (final layout in [
+    (const Size(960, 540), 1.0),
+    (const Size(1280, 720), 1.0),
+    (const Size(840, 540), 1.4),
+  ]) {
+    for (final builtInKeyboard in [true, false]) {
+      for (final populated in [false, true]) {
+        testWidgets(
+          'TV Manga Library reaches every wrapped control at ${layout.$1}, scale=${layout.$2}, Teto keyboard=$builtInKeyboard, populated=$populated',
+          (tester) async {
+            _setViewport(tester, layout.$1);
+            addTearDown(() => _resetViewport(tester));
+            await _pumpScreen(
+              tester,
+              _TestMangaHubController(
+                MangaHubState(
+                  library: [
+                    if (populated)
+                      MangaLibraryEntry(
+                        ownerKey: 'focus-test',
+                        sourceId: 'source',
+                        entryId: 'entry',
+                        title: 'Library title',
+                        metadata: const {},
+                        updatedAt: DateTime.utc(2026),
+                      ),
+                  ],
+                ),
+              ),
+              isTelevision: true,
+              libraryStore: _LibraryFocusStore(),
+              useBuiltInKeyboard: builtInKeyboard,
+              textScale: layout.$2,
+            );
+            await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+            expect(
+              FocusManager.instance.primaryFocus?.debugLabel,
+              'manga.content.first',
+            );
+            await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+            expect(
+              FocusManager.instance.primaryFocus?.debugLabel,
+              'manga.library.filters',
+            );
+            if (!populated && builtInKeyboard && layout.$2 == 1) {
+              await captureSetupSourcesWidget(
+                tester,
+                find.byKey(const ValueKey('manga-visual-capture')),
+                'manga-library-controls-${layout.$1.width.toInt()}',
+              );
+            }
+            await _pressMangaKey(tester, LogicalKeyboardKey.select);
+            final reached = <String>{};
+            for (var row = 0; row < 7; row++) {
+              final node = FocusManager.instance.primaryFocus!;
+              reached.add(node.debugLabel!);
+              final control = node.context!
+                  .findAncestorWidgetOfExactType<TvFocusable>()!;
+              final animated = tester.widget<AnimatedContainer>(
+                find.descendant(
+                  of: find.byWidget(control),
+                  matching: find.byType(AnimatedContainer),
+                ),
+              );
+              expect(
+                (animated.foregroundDecoration! as BoxDecoration)
+                    .border!
+                    .top
+                    .color,
+                AppColors.focusRing,
+              );
+              final rect = tester.getRect(find.byWidget(node.context!.widget));
+              expect(rect.bottom, lessThanOrEqualTo(layout.$1.height + 1));
+              expect(rect.top, greaterThanOrEqualTo(0));
+              if (row < 6) {
+                await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+              }
+            }
+            expect(
+              reached,
+              containsAll([
+                'manga.library.sort',
+                'manga.library.category',
+                'manga.library.status',
+                'manga.library.updates',
+                'manga.library.downloaded',
+                'manga.library.filters.clear',
+                'manga.library.filters.done',
+              ]),
+            );
+            await _pressMangaKey(tester, LogicalKeyboardKey.select);
+            expect(
+              FocusManager.instance.primaryFocus?.debugLabel,
+              'manga.library.filters',
+            );
+            await _pressMangaKey(tester, LogicalKeyboardKey.arrowRight);
+            await _pressMangaKey(tester, LogicalKeyboardKey.select);
+            expect(find.text('Check chapter updates'), findsOneWidget);
+            expect(find.text('Backup & restore'), findsOneWidget);
+            expect(find.text('Manage sources'), findsOneWidget);
+            await _pressMangaKey(tester, LogicalKeyboardKey.escape);
+            expect(
+              FocusManager.instance.primaryFocus?.debugLabel,
+              'manga.library.tools',
+            );
+            await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+            expect(
+              FocusManager.instance.primaryFocus?.debugLabel,
+              populated
+                  ? 'manga.library.shelf.library.item.0'
+                  : 'manga.library.browse',
+            );
+            await _pressMangaKey(tester, LogicalKeyboardKey.arrowUp);
+            expect(
+              FocusManager.instance.primaryFocus?.debugLabel,
+              'manga.library.filters',
+            );
+            await _pressMangaKey(tester, LogicalKeyboardKey.arrowUp);
+            expect(
+              FocusManager.instance.primaryFocus?.debugLabel,
+              'manga.content.first',
+            );
+            await _pressMangaKey(tester, LogicalKeyboardKey.arrowUp);
+            expect(
+              FocusManager.instance.primaryFocus?.debugLabel,
+              'manga.section.library',
+            );
+            expect(tester.takeException(), isNull);
+          },
+        );
       }
     }
-    for (var index = catalog.length - 2; index >= 0; index--) {
-      await _pressMangaKey(tester, LogicalKeyboardKey.arrowUp);
-      final button = tester.widget<TvFocusable>(
-        find.descendant(
-          of: find.byKey(
-            ValueKey('manga-extension-install-${catalog[index].id}'),
-          ),
-          matching: find.byType(TvFocusable),
-        ),
-      );
-      expect(button.focusNode?.hasFocus, isTrue, reason: 'reverse row $index');
-    }
-    // The entry control is lazily detached when the Sources list is far down.
-    // Leaving for the rail and returning must still restore its visible top.
-    final sourcesScroll = tester.state<ScrollableState>(
-      find.descendant(
-        of: find.byKey(const ValueKey('manga-sources-list')),
-        matching: find.byType(Scrollable),
-      ),
-    );
-    sourcesScroll.position.jumpTo(sourcesScroll.position.maxScrollExtent);
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('manga-section-sources')));
-    for (var step = 0; step < 4; step++) {
-      await _pressMangaKey(tester, LogicalKeyboardKey.arrowLeft);
-    }
-    expect(
-      FocusManager.instance.primaryFocus?.debugLabel,
-      'top-level.active-navigation',
-    );
-    await _pressMangaKey(tester, LogicalKeyboardKey.arrowRight);
-    expect(
-      FocusManager.instance.primaryFocus?.debugLabel,
-      'manga.section.sources',
-    );
-    await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
-    expect(
-      FocusManager.instance.primaryFocus?.debugLabel,
-      'manga.content.first',
-    );
-    expect(sourcesScroll.position.pixels, 0);
-    expect(tester.takeException(), isNull);
-  });
+  }
 
   testWidgets('real /manga route shows the empty profile-local Library', (
     tester,
@@ -361,201 +779,19 @@ void main() {
 
     expect(appRouter.routeInformationProvider.value.uri.path, '/manga');
     expect(find.byKey(const ValueKey('manga-library')), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('Your manga library is empty'),
+      200,
+      scrollable: find
+          .descendant(
+            of: find.byKey(const ValueKey('manga-library-list')),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
     expect(find.text('Your manga library is empty'), findsOneWidget);
     expect(find.text('Search library'), findsWidgets);
     expect(find.text('DEVELOPER PREVIEW'), findsNothing);
-    expect(tester.takeException(), isNull);
-  });
-
-  testWidgets(
-    'Sources explains user-added-only policy and opens a blank form',
-    (tester) async {
-      _setViewport(tester, const Size(1280, 720));
-      addTearDown(() => _resetViewport(tester));
-      final controller = _TestMangaHubController(MangaHubState());
-      await _pumpScreen(tester, controller, isTelevision: true);
-
-      await tester.tap(
-        find.byKey(const ValueKey('manga-section-sources')),
-        warnIfMissed: false,
-      );
-      await tester.pump(const Duration(milliseconds: 220));
-
-      expect(find.byKey(const ValueKey('manga-sources')), findsOneWidget);
-      expect(
-        find.text('Add a repository. Install a source. Start reading.'),
-        findsOneWidget,
-      );
-      expect(
-        find.textContaining('bundles, prefills, and recommends no source'),
-        findsOneWidget,
-      );
-      await tester.tap(
-        find.byKey(const ValueKey('manga-add-extension-repository')).first,
-        warnIfMissed: false,
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('Add manga extension repository'), findsOneWidget);
-      final repositoryInput = tester.widget<TvTextInput>(
-        find.byKey(const ValueKey('manga-extension-repository-input')),
-      );
-      expect(repositoryInput.controller.text, isEmpty);
-      await tester.tap(find.text('Cancel').last, warnIfMissed: false);
-      await tester.pumpAndSettle();
-
-      expect(
-        find.byKey(const ValueKey('manga-add-data-catalog')),
-        findsNothing,
-      );
-      expect(find.text('Add OPDS or data catalog'), findsNothing);
-      expect(controller.state.sources, isEmpty);
-      expect(tester.takeException(), isNull);
-    },
-  );
-
-  testWidgets('Manga repositories reject native Mihon indexes before install', (
-    tester,
-  ) async {
-    _setViewport(tester, const Size(1280, 720));
-    addTearDown(() => _resetViewport(tester));
-    final marketplace = _TestMarketplaceController(
-      const MarketplaceState(loading: false),
-    );
-    await _pumpScreen(
-      tester,
-      _TestMangaHubController(MangaHubState()),
-      isTelevision: true,
-      marketplace: marketplace,
-    );
-
-    await tester.tap(
-      find.byKey(const ValueKey('manga-section-sources')),
-      warnIfMissed: false,
-    );
-    await tester.pump(const Duration(milliseconds: 220));
-    await tester.tap(
-      find.byKey(const ValueKey('manga-add-extension-repository')).first,
-      warnIfMissed: false,
-    );
-    await tester.pumpAndSettle();
-    final input = tester.widget<TvTextInput>(
-      find.byKey(const ValueKey('manga-extension-repository-input')),
-    );
-    input.controller.text =
-        'https://github.com/example/extensions/raw/repo/index.pb?example=1';
-    await tester.tap(
-      find.widgetWithText(FilledButton, 'Add repository'),
-      warnIfMissed: false,
-    );
-    await tester.pumpAndSettle();
-
-    expect(
-      find.textContaining('Mihon/Tachiyomi Android extension store'),
-      findsOneWidget,
-    );
-    expect(marketplace.addedRepositoryInputs, isEmpty);
-    expect(find.text('Add manga extension repository'), findsOneWidget);
-    expect(tester.takeException(), isNull);
-  });
-
-  testWidgets('Manga source catalog requires explicit extension install', (
-    tester,
-  ) async {
-    _setViewport(tester, const Size(1280, 720));
-    addTearDown(() => _resetViewport(tester));
-    final addon = _mangaExtensionAddon().manifest;
-    final marketplace = _TestMarketplaceController(
-      MarketplaceState(
-        repositories: [_mangaRepository()],
-        catalog: [addon],
-        loading: false,
-      ),
-    );
-    await _pumpScreen(
-      tester,
-      _TestMangaHubController(MangaHubState()),
-      isTelevision: true,
-      marketplace: marketplace,
-    );
-
-    await tester.tap(
-      find.byKey(const ValueKey('manga-section-sources')),
-      warnIfMissed: false,
-    );
-    await tester.pump(const Duration(milliseconds: 220));
-    await tester.scrollUntilVisible(
-      find.byKey(
-        const ValueKey('manga-extension-install-manga.fixture'),
-        skipOffstage: false,
-      ),
-      180,
-      scrollable: find.descendant(
-        of: find.byKey(const ValueKey('manga-sources-list')),
-        matching: find.byType(Scrollable),
-      ),
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(
-      find.byKey(const ValueKey('manga-extension-install-manga.fixture')),
-      warnIfMissed: false,
-    );
-    await tester.pumpAndSettle();
-
-    expect(find.text('Install Fixture Manga?'), findsOneWidget);
-    expect(marketplace.installedAddonIds, isEmpty);
-    await tester.tap(
-      find.widgetWithText(FilledButton, 'Install'),
-      warnIfMissed: false,
-    );
-    await tester.pumpAndSettle();
-    expect(marketplace.installedAddonIds, ['manga.fixture']);
-    expect(tester.takeException(), isNull);
-  });
-
-  testWidgets('large manga extension catalogs build lazily while scrolling', (
-    tester,
-  ) async {
-    _setViewport(tester, const Size(1280, 720));
-    addTearDown(() => _resetViewport(tester));
-    final catalog = List<MarketplaceAddon>.generate(
-      240,
-      _mangaCatalogAddon,
-      growable: false,
-    );
-    final marketplace = _TestMarketplaceController(
-      MarketplaceState(
-        repositories: [_mangaRepository()],
-        catalog: catalog,
-        loading: false,
-      ),
-    );
-    await _pumpScreen(
-      tester,
-      _TestMangaHubController(MangaHubState()),
-      isTelevision: true,
-      marketplace: marketplace,
-    );
-
-    await tester.tap(
-      find.byKey(const ValueKey('manga-section-sources')),
-      warnIfMissed: false,
-    );
-    await tester.pump(const Duration(milliseconds: 220));
-
-    const lastKey = ValueKey('manga-extension-catalog-manga.fixture.239');
-    expect(find.byKey(lastKey), findsNothing);
-    await tester.scrollUntilVisible(
-      find.byKey(lastKey, skipOffstage: false),
-      900,
-      maxScrolls: 80,
-      scrollable: find.descendant(
-        of: find.byKey(const ValueKey('manga-sources-list')),
-        matching: find.byType(Scrollable),
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    expect(find.byKey(lastKey), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -669,8 +905,8 @@ void main() {
       expect(find.textContaining('result(s) so far'), findsOneWidget);
       expect(find.text('Frieren Test Result'), findsOneWidget);
       expect(find.text('Fixture Manga • EN'), findsOneWidget);
-      expect(find.text('Search all'), findsOneWidget);
-      expect(find.text('Manage extensions'), findsOneWidget);
+      expect(find.text('All sources'), findsOneWidget);
+      expect(find.text('Manage extensions'), findsNothing);
 
       await tester.tap(find.text('Frieren Test Result'));
       await tester.pump();
@@ -690,73 +926,279 @@ void main() {
     },
   );
 
-  testWidgets('Sources keeps OPDS and installed manga extensions distinct', (
+  for (final layout in [
+    (size: const Size(1280, 720), television: true),
+    (size: const Size(390, 844), television: false),
+  ]) {
+    testWidgets(
+      'source picker follows app language on ${layout.television ? 'TV' : 'phone'}',
+      (tester) async {
+        _setViewport(tester, layout.size);
+        addTearDown(() => _resetViewport(tester));
+        final gateway = AniyomiGateway(supportedPlatform: false);
+        addTearDown(gateway.dispose);
+        final matching = _nativeMangaFixtures(gateway, 2);
+        final french = AniyomiMangaBackend(
+          gateway: gateway,
+          isAvailable: () => true,
+          source: const AniyomiRuntimeSource(
+            extensionId: 'aniyomi:manga:fixture.french',
+            id: '999',
+            name: 'French-only source',
+            kind: AniyomiMediaKind.manga,
+            language: 'fr',
+          ),
+        );
+        final extension = _TestMangaExtensionController(
+          MangaExtensionState(nativeProviders: [...matching, french]),
+        );
+        await _pumpScreen(
+          tester,
+          _TestMangaHubController(MangaHubState()),
+          isTelevision: layout.television,
+          extensions: extension,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('manga-section-browse')),
+          warnIfMissed: false,
+        );
+        await tester.pump(const Duration(milliseconds: 240));
+        expect(find.text('Searching sources in English'), findsOneWidget);
+        expect(find.text('2 sources ready'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('manga-source-filter')));
+        await tester.pump(const Duration(milliseconds: 240));
+        expect(
+          find.byKey(const ValueKey('manga-source-dialog')),
+          findsOneWidget,
+        );
+        for (final source in matching) {
+          expect(
+            find.byKey(ValueKey('manga-source-choice-${source.id}')),
+            findsOneWidget,
+          );
+        }
+        expect(
+          find.byKey(ValueKey('manga-source-choice-${french.id}')),
+          findsNothing,
+        );
+        if (layout.television) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+          await tester.pump();
+          expect(
+            FocusManager.instance.primaryFocus?.debugLabel,
+            'manga.source.choice.1',
+          );
+        }
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'Browse explains when installed sources do not match the app language',
+    (tester) async {
+      _setViewport(tester, const Size(1280, 720));
+      addTearDown(() => _resetViewport(tester));
+      final extension = _TestMangaExtensionController(
+        MangaExtensionState(
+          providers: [_mangaExtensionAddon()],
+          searchLanguage: AppLanguage.german,
+        ),
+      );
+      await _pumpScreen(
+        tester,
+        _TestMangaHubController(MangaHubState()),
+        isTelevision: true,
+        extensions: extension,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('manga-section-browse')),
+        warnIfMissed: false,
+      );
+      await tester.pump(const Duration(milliseconds: 240));
+      expect(
+        find.text('No manga sources for your app language'),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('Add a matching source in Manage sources'),
+        findsOneWidget,
+      );
+      expect(find.text('No manga sources'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('grouped search asks for a source before opening chapters', (
     tester,
   ) async {
     _setViewport(tester, const Size(1280, 720));
     addTearDown(() => _resetViewport(tester));
-    final installedAddon = _mangaExtensionAddon();
     final extension = _TestMangaExtensionController(
-      MangaExtensionState(providers: [installedAddon]),
-    );
-    final marketplace = _TestMarketplaceController(
-      MarketplaceState(
-        repositories: [_mangaRepository()],
-        catalog: [installedAddon.manifest],
-        installed: [installedAddon],
-        loading: false,
+      MangaExtensionState(
+        providers: [_mangaExtensionAddon()],
+        query: 'Shared title',
+        results: [
+          MangaExtensionTitle(
+            providerId: 'manga.fixture',
+            providerName: 'First source',
+            id: 'a',
+            title: 'Shared title',
+            language: 'en',
+          ),
+          MangaExtensionTitle(
+            providerId: 'second.fixture',
+            providerName: 'Second source',
+            id: 'b',
+            title: 'Shared title',
+            language: 'en',
+          ),
+          MangaExtensionTitle(
+            providerId: 'es.fixture',
+            providerName: 'Spanish source',
+            id: 'c',
+            title: 'Shared title',
+            language: 'es',
+          ),
+        ],
       ),
+      chapterFixtures: const [
+        MangaExtensionChapter(
+          id: 'chapter.1',
+          title: 'Chapter 1',
+          chapter: '1',
+          index: 0,
+        ),
+      ],
     );
     await _pumpScreen(
       tester,
-      _TestMangaHubController(
-        MangaHubState(sources: <StoredMangaSource>[_source()]),
-      ),
+      _TestMangaHubController(MangaHubState()),
       isTelevision: true,
       extensions: extension,
-      marketplace: marketplace,
     );
-
     await tester.tap(
-      find.byKey(const ValueKey('manga-section-sources')),
+      find.byKey(const ValueKey('manga-section-browse')),
       warnIfMissed: false,
     );
-    await tester.pump(const Duration(milliseconds: 220));
-
-    await tester.scrollUntilVisible(
-      find.byKey(
-        const ValueKey('manga-extension-catalog-manga.fixture'),
-        skipOffstage: false,
-      ),
-      180,
-      scrollable: find.descendant(
-        of: find.byKey(const ValueKey('manga-sources-list')),
-        matching: find.byType(Scrollable),
-      ),
-    );
     await tester.pumpAndSettle();
-    expect(find.text('Manga extensions'), findsOneWidget);
-    expect(
-      find.byKey(const ValueKey('manga-extension-catalog-manga.fixture')),
-      findsOneWidget,
-    );
-    expect(find.text('Fixture Manga'), findsOneWidget);
-    expect(find.text('All add-ons'), findsOneWidget);
-    expect(find.text('ENABLED'), findsOneWidget);
-
-    await tester.scrollUntilVisible(
-      find.text('My added catalog', skipOffstage: false),
-      180,
-      scrollable: find.descendant(
-        of: find.byKey(const ValueKey('manga-sources-list')),
-        matching: find.byType(Scrollable),
-      ),
-    );
+    expect(find.text('2 sources · EN'), findsOneWidget);
+    expect(find.text('Spanish source • ES'), findsOneWidget);
+    await tester.tap(find.text('2 sources · EN'));
     await tester.pumpAndSettle();
-    expect(find.text('Previously saved catalogs'), findsOneWidget);
-    expect(find.text('My added catalog'), findsOneWidget);
+    expect(find.text('Choose a source'), findsOneWidget);
+    expect(find.byKey(const ValueKey('manga-chapter-scroll')), findsNothing);
+    await tester.tap(find.text('Second source · EN\nShared title'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('manga-chapter-scroll')), findsOneWidget);
+    expect(find.text('Second source • EN'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'reader Back returns to the same chapter sheet and result focus',
+    (tester) async {
+      _setViewport(tester, const Size(1280, 720));
+      addTearDown(() => _resetViewport(tester));
+      final fixture = _OfflineContinueFixture();
+      final title = MangaExtensionTitle(
+        providerId: 'manga.fixture',
+        providerName: 'Fixture Manga',
+        id: 'offline-title',
+        title: 'Chapter return test',
+        language: 'en',
+      );
+      final extension = _ChapterReturnExtensionController(
+        MangaExtensionState(
+          providers: [_mangaExtensionAddon()],
+          query: 'Return',
+          results: [title],
+        ),
+        chapterFixtures: const [
+          MangaExtensionChapter(
+            id: 'chapter-1',
+            title: 'Chapter 1',
+            index: 0,
+            chapter: '1',
+          ),
+        ],
+      );
+      await _pumpScreen(
+        tester,
+        _TestMangaHubController(MangaHubState()),
+        isTelevision: true,
+        extensions: extension,
+        acquisitions: _RecordingMangaAcquisitionController(
+          MangaAcquisitionState(isInitializing: false),
+          completedRequest: fixture.reader,
+        ),
+        readerBuilder: (context, request) => Scaffold(
+          body: TextButton(
+            onPressed: () => context.pop(),
+            child: Text('Return from ${request.chapterTitle}'),
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const ValueKey('manga-section-browse')));
+      await tester.pumpAndSettle();
+      await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+      await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+      final resultFocus = FocusManager.instance.primaryFocus!;
+      await _pressMangaKey(tester, LogicalKeyboardKey.contextMenu);
+      expect(find.text('Chapters'), findsOneWidget);
+      expect(find.text('Add to library'), findsOneWidget);
+      await _pressMangaKey(tester, LogicalKeyboardKey.escape);
+      expect(FocusManager.instance.primaryFocus, resultFocus);
+      await tester.longPress(
+        find.byKey(
+          ValueKey(
+            'manga-extension-title-${title.providerId}-${title.id.hashCode}',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await _pressMangaKey(tester, LogicalKeyboardKey.select);
+      expect(
+        find.byKey(const ValueKey('manga-chapter-scroll')),
+        findsOneWidget,
+      );
+      expect(
+        tester.getSize(find.byType(MangaChapterSheet)),
+        const Size(1280, 720),
+      );
+      await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+      if (FocusManager.instance.primaryFocus?.debugLabel ==
+          'manga.chapters.continue') {
+        await _pressMangaKey(tester, LogicalKeyboardKey.arrowDown);
+      }
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.chapters.chapter-1.0',
+      );
+      await _pressMangaKey(tester, LogicalKeyboardKey.select);
+      final returnButton = find.text(
+        'Return from ${fixture.reader.chapterTitle}',
+      );
+      expect(returnButton, findsOneWidget);
+      await tester.tap(returnButton);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('manga-chapter-scroll')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('manga-chapter-read-chapter-1')),
+        findsOneWidget,
+      );
+      await _pressMangaKey(tester, LogicalKeyboardKey.escape);
+      expect(find.byKey(const ValueKey('manga-chapter-scroll')), findsNothing);
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.browse.first-result',
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('Download starts a real acquisition and exposes the active job', (
     tester,
@@ -830,7 +1272,10 @@ void main() {
     await _pumpUntil(
       tester,
       () => find
-          .byKey(const ValueKey('manga-download-list'))
+          .descendant(
+            of: find.byKey(const ValueKey('manga-download-list')),
+            matching: find.text('Downloadable Volume'),
+          )
           .evaluate()
           .isNotEmpty,
     );
@@ -926,8 +1371,16 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        await tester.ensureVisible(find.text('Continue reading'));
-        await tester.tap(find.text('Continue reading'));
+        final continueCard = find.byWidgetPredicate(
+          (widget) =>
+              widget is TvFocusable &&
+              widget.key is ValueKey<String> &&
+              (widget.key! as ValueKey<String>).value.startsWith(
+                'manga-continue-',
+              ),
+        );
+        await tester.ensureVisible(continueCard);
+        await tester.tap(continueCard);
         await tester.pumpAndSettle();
         expect(find.text('offline-library-reader'), findsOneWidget);
         expect(downloads.openedJobIds, [fixture.job.id]);
@@ -1011,8 +1464,16 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.ensureVisible(find.text('Continue reading'));
-      await tester.tap(find.text('Continue reading'));
+      final continueCard = find.byWidgetPredicate(
+        (widget) =>
+            widget is TvFocusable &&
+            widget.key is ValueKey<String> &&
+            (widget.key! as ValueKey<String>).value.startsWith(
+              'manga-continue-',
+            ),
+      );
+      await tester.ensureVisible(continueCard);
+      await tester.tap(continueCard);
       await tester.pump();
       expect(downloads.openedJobIds, [fixture.job.id]);
       selectedOwner = 'owner.other';
@@ -1025,6 +1486,80 @@ void main() {
       expect(find.text('offline-library-reader'), findsNothing);
       expect(originalHub.resumedRequests, isEmpty);
       expect(selectedHub.resumedRequests, isEmpty);
+      expect(extension.providerCalls, isEmpty);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'Manga home follows live downloads and its shelf opens verified offline pages',
+    (tester) async {
+      _setViewport(tester, const Size(1280, 720));
+      addTearDown(() => _resetViewport(tester));
+      final fixture = _OfflineContinueFixture();
+      final store = _OfflineContinueStore(fixture);
+      final extension = _OfflineOnlyExtensionController();
+      final downloads = _RecordingMangaAcquisitionController(
+        MangaAcquisitionState(isInitializing: false),
+        completedRequest: fixture.reader,
+      );
+      final hub = _TestMangaHubController(
+        MangaHubState(library: [fixture.entry], downloads: [fixture.job]),
+      );
+      final router = GoRouter(
+        routes: [
+          GoRoute(path: '/', builder: (_, _) => const MangaScreen()),
+          GoRoute(
+            path: MangaReaderScreen.routePath,
+            builder: (_, _) =>
+                const Scaffold(body: Text('offline-shelf-reader')),
+          ),
+        ],
+      );
+      addTearDown(router.dispose);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ..._overrides(
+              hub,
+              isTelevision: true,
+              acquisitions: downloads,
+              extensions: extension,
+            ),
+            mangaStoreProvider.overrideWithValue(store),
+          ],
+          child: MaterialApp.router(theme: AppTheme.dark, routerConfig: router),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final offlineShelf = find.byWidgetPredicate(
+        (widget) => widget is MangaLibraryShelf && widget.id == 'downloaded',
+      );
+      expect(
+        offlineShelf,
+        findsNothing,
+        reason: 'The live empty queue replaces a stale hub download snapshot.',
+      );
+      downloads.replaceJobs([fixture.job]);
+      await tester.pumpAndSettle();
+      expect(offlineShelf, findsOneWidget);
+      downloads.replaceJobs([]);
+      await tester.pumpAndSettle();
+      expect(offlineShelf, findsNothing);
+      downloads.replaceJobs([fixture.job]);
+      await tester.pumpAndSettle();
+      final card = find.descendant(
+        of: offlineShelf,
+        matching: find.byType(TvFocusable),
+      );
+      tester.state<MangaLibraryShelfState>(offlineShelf).requestFocus();
+      await tester.pumpAndSettle();
+      expect(card.hitTestable(), findsOneWidget);
+      await tester.tap(card);
+      await tester.pumpAndSettle();
+      expect(find.text('offline-shelf-reader'), findsOneWidget);
+      expect(downloads.openedJobIds, [fixture.job.id]);
+      expect(hub.resumedRequests, [fixture.reader]);
       expect(extension.providerCalls, isEmpty);
       expect(tester.takeException(), isNull);
     },
@@ -1247,24 +1782,37 @@ void main() {
       isTelevision: true,
       acquisitions: acquisitions,
     );
-    await tester.tap(
-      find.byKey(const ValueKey('manga-section-sources')),
-      warnIfMissed: false,
-    );
-    await tester.pump(const Duration(milliseconds: 180));
+    GoRouter.of(
+      tester.element(find.byType(MangaScreen)),
+    ).push('/settings/marketplace');
+    await tester.pumpAndSettle();
+    expect(find.byType(MarketplaceScreen), findsOneWidget);
     await tester.scrollUntilVisible(
       find.byTooltip('Remove source', skipOffstage: false),
       220,
-      scrollable: find.descendant(
-        of: find.byKey(const ValueKey('manga-sources-list')),
-        matching: find.byType(Scrollable),
-      ),
+      scrollable: find
+          .descendant(
+            of: find.byType(MarketplaceScreen),
+            matching: find.byType(Scrollable),
+          )
+          .first,
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Remove source'), warnIfMissed: false);
+    await tester.tap(
+      find.byTooltip('Remove source').first,
+      warnIfMissed: false,
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(TetoConfirmationDialog), findsOneWidget);
+    expect(events, isEmpty);
+    // The safe initial action must cancel without deleting any local data.
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(events, isEmpty);
+    await tester.tap(find.byTooltip('Remove source').first);
     await tester.pumpAndSettle();
     await tester.tap(
-      find.widgetWithText(FilledButton, 'Remove'),
+      find.widgetWithText(TetoPanelButton, 'Remove'),
       warnIfMissed: false,
     );
     await tester.pumpAndSettle();
@@ -1340,8 +1888,11 @@ List<Override> _overrides(
   MangaAcquisitionController? acquisitions,
   MangaExtensionController? extensions,
   MarketplaceController? marketplace,
+  MangaStore? libraryStore,
+  bool useBuiltInKeyboard = true,
 }) => <Override>[
   mangaHubControllerProvider.overrideWith((_) => controller),
+  if (libraryStore != null) mangaStoreProvider.overrideWithValue(libraryStore),
   if (extensions != null)
     mangaExtensionControllerProvider.overrideWith((_) => extensions),
   mangaAcquisitionControllerProvider.overrideWith(
@@ -1357,13 +1908,26 @@ List<Override> _overrides(
         _TestMarketplaceController(const MarketplaceState(loading: false)),
   ),
   settingsPreferencesProvider.overrideWith(
-    (_) => _TestSettingsController(isTelevision: isTelevision),
+    (_) => _TestSettingsController(
+      isTelevision: isTelevision,
+      useBuiltInKeyboard: useBuiltInKeyboard,
+    ),
   ),
   appUpdateControllerProvider.overrideWith(
     (_) => _TestAppUpdateController(developerMode: developerMode),
   ),
   isTelevisionProvider.overrideWithValue(isTelevision),
+  aniyomiEnabledProvider.overrideWithValue(false),
+  userTorrentSourcesControllerProvider.overrideWith(
+    (_) => _EmptyTorrentSources(),
+  ),
+  mangaSynopsisClientProvider.overrideWith((_) => _NoPublicMetadata()),
 ];
+
+class _NoPublicMetadata extends MangaSynopsisClient {
+  @override
+  Future<Uri?> lookupArtwork(MangaExtensionTitle title) async => null;
+}
 
 Future<void> _pumpScreen(
   WidgetTester tester,
@@ -1373,7 +1937,28 @@ Future<void> _pumpScreen(
   MangaAcquisitionController? acquisitions,
   MangaExtensionController? extensions,
   MarketplaceController? marketplace,
+  MangaStore? libraryStore,
+  bool useBuiltInKeyboard = true,
+  double textScale = 1,
+  Locale locale = const Locale('en'),
+  Widget Function(BuildContext, MangaReaderRequest)? readerBuilder,
 }) async {
+  final router = GoRouter(
+    routes: [
+      GoRoute(path: '/', builder: (_, _) => const MangaScreen()),
+      GoRoute(
+        path: MangaReaderScreen.routePath,
+        builder: (context, state) =>
+            readerBuilder?.call(context, state.extra! as MangaReaderRequest) ??
+            const Scaffold(body: Text('Reader fixture')),
+      ),
+      GoRoute(
+        path: '/settings/marketplace',
+        builder: (_, _) => const MarketplaceScreen(),
+      ),
+    ],
+  );
+  addTearDown(router.dispose);
   await tester.pumpWidget(
     ProviderScope(
       overrides: _overrides(
@@ -1383,10 +1968,29 @@ Future<void> _pumpScreen(
         acquisitions: acquisitions,
         extensions: extensions,
         marketplace: marketplace,
+        libraryStore: libraryStore,
+        useBuiltInKeyboard: useBuiltInKeyboard,
       ),
-      child: MaterialApp(
+      child: MaterialApp.router(
         theme: AppTheme.dark,
-        home: const TvShortcuts(child: MangaScreen()),
+        locale: locale,
+        supportedLocales: TetoLocalizations.supportedLocales,
+        localizationsDelegates: const [
+          TetoLocalizations.delegate,
+          GlobalMaterialLocalizations.delegate,
+          GlobalWidgetsLocalizations.delegate,
+          GlobalCupertinoLocalizations.delegate,
+        ],
+        routerConfig: router,
+        builder: (context, child) => RepaintBoundary(
+          key: const ValueKey('manga-visual-capture'),
+          child: MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: TextScaler.linear(textScale)),
+            child: TvShortcuts(child: child!),
+          ),
+        ),
       ),
     ),
   );
@@ -1397,6 +2001,21 @@ Future<void> _pumpScreen(
 Future<void> _pressMangaKey(WidgetTester tester, LogicalKeyboardKey key) async {
   await tester.sendKeyEvent(key);
   await tester.pumpAndSettle();
+}
+
+class _LibraryFocusStore extends MangaStore {
+  @override
+  Future<List<MangaReadingProgress>> latestProgressForOwner(
+    String ownerKey,
+  ) async => [];
+}
+
+class _EmptyTorrentSources extends UserTorrentSourcesController {
+  _EmptyTorrentSources() : super(const FlutterSecureStorage()) {
+    state = const UserTorrentSourcesState(loaded: true);
+  }
+  @override
+  Future<void> load() async {}
 }
 
 void _setViewport(WidgetTester tester, Size size) {
@@ -1433,23 +2052,6 @@ InstalledStreamingAddon _mangaExtensionAddon() => InstalledStreamingAddon(
   enabled: true,
   installedAt: DateTime.utc(2026, 9, 1),
   updatedAt: DateTime.utc(2026, 9, 1),
-);
-
-AddonRepository _mangaRepository() => AddonRepository(
-  url: 'https://example.test/marketplace.json',
-  updatedAt: DateTime.utc(2026, 9, 1),
-);
-
-MarketplaceAddon _mangaCatalogAddon(int index) => MarketplaceAddon(
-  id: 'manga.fixture.$index',
-  name: 'Manga source ${index.toString().padLeft(3, '0')}',
-  description: 'Fixture catalog source',
-  author: 'TetoTV tests',
-  manifestUri: Uri.parse('https://example.test/manga-$index.json'),
-  repositoryUrl: _mangaRepository().url,
-  language: 'javascript',
-  type: 'manga-provider',
-  locale: index.isEven ? 'en' : 'es',
 );
 
 class _TestMarketplaceController extends MarketplaceController {
@@ -1526,6 +2128,48 @@ class _TestMangaExtensionController extends MangaExtensionController {
   Future<bool> isInLibrary(MangaExtensionTitle title) async =>
       libraryLookup == null ? false : await libraryLookup!;
 }
+
+class _RecordingMangaExtensionController extends _TestMangaExtensionController {
+  _RecordingMangaExtensionController(super.initial);
+  final searchQueries = <String>[];
+  @override
+  Future<bool> search(String value) async {
+    searchQueries.add(value);
+    state = state.copyWith(query: value, searching: false);
+    return true;
+  }
+}
+
+class _ChapterReturnExtensionController extends _TestMangaExtensionController {
+  _ChapterReturnExtensionController(super.initial, {super.chapterFixtures});
+
+  @override
+  Future<List<MangaReadingProgress>> chapterHistory(
+    MangaExtensionTitle title,
+  ) async => const [];
+
+  @override
+  Future<MangaReadingProgress?> lastRead(MangaExtensionTitle title) async =>
+      null;
+}
+
+List<AniyomiMangaBackend> _nativeMangaFixtures(
+  AniyomiGateway gateway,
+  int count,
+) => [
+  for (var i = 0; i < count; i++)
+    AniyomiMangaBackend(
+      gateway: gateway,
+      isAvailable: () => true,
+      source: AniyomiRuntimeSource(
+        extensionId: 'aniyomi:manga:fixture.$i',
+        id: '$i',
+        name: 'Reader source ${(i + 1).toString().padLeft(2, '0')}',
+        kind: AniyomiMediaKind.manga,
+        language: 'en',
+      ),
+    ),
+];
 
 class _OfflineOnlyExtensionController extends _TestMangaExtensionController {
   _OfflineOnlyExtensionController({bool disabled = false})
@@ -1865,6 +2509,8 @@ class _RecordingMangaAcquisitionController extends MangaAcquisitionController {
   final List<String> cancelledJobIds = <String>[];
   final List<String> retriedJobIds = <String>[];
   final List<String> deletedJobIds = <String>[];
+  void replaceJobs(List<MangaDownloadJob> jobs) =>
+      state = state.copyWith(jobs: jobs);
 
   @override
   Future<void> initialize() async {}
@@ -2070,13 +2716,16 @@ Future<void> _pumpUntil(WidgetTester tester, bool Function() condition) async {
 }
 
 class _TestSettingsController extends SettingsPreferencesController {
-  _TestSettingsController({required bool isTelevision})
-    : super(const FlutterSecureStorage()) {
+  _TestSettingsController({
+    required bool isTelevision,
+    bool useBuiltInKeyboard = true,
+  }) : super(const FlutterSecureStorage()) {
     state = SettingsPreferences(
       interfaceMode: isTelevision
           ? InterfaceMode.automatic
           : InterfaceMode.phone,
       loaded: true,
+      useBuiltInKeyboard: useBuiltInKeyboard,
     );
   }
 

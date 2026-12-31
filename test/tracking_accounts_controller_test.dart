@@ -19,6 +19,52 @@ void main() {
   tearDown(() => FlutterSecureStorage.setMockInitialValues({}));
 
   test(
+    'read-only profile lookup returns an avatar without changing account state or credentials',
+    () async {
+      FlutterSecureStorage.setMockInitialValues({
+        TrackingProvider.anilist.tokenStorageKey: 'anilist-access',
+      });
+      final tokens = TrackingTokenService(storage);
+      final before = await storage.readAll();
+      final dio = Dio()
+        ..interceptors.add(
+          InterceptorsWrapper(
+            onRequest: (request, handler) => handler.resolve(
+              Response<Map<String, dynamic>>(
+                requestOptions: request,
+                statusCode: 200,
+                data: const {
+                  'data': {
+                    'Viewer': {
+                      'id': 42,
+                      'name': 'CurrentUser',
+                      'avatar': {'large': 'https://img.anili.st/avatar.png'},
+                    },
+                  },
+                },
+              ),
+            ),
+          ),
+        );
+      final controller = TrackingAccountsController(
+        _FakeRef(),
+        tokens,
+        dio: dio,
+      );
+      final profile = await controller.readProfile(
+        TrackingProvider.anilist,
+        'anilist-access',
+      );
+      expect(profile.username, 'CurrentUser');
+      expect(profile.avatarUrl, 'https://img.anili.st/avatar.png');
+      expect(controller.state.profiles, isEmpty);
+      expect(controller.state.usernames, isEmpty);
+      expect(await storage.readAll(), before);
+      controller.dispose();
+    },
+  );
+
+  test(
     'token refresh failure finishes loading and reports the account',
     () async {
       FlutterSecureStorage.setMockInitialValues({

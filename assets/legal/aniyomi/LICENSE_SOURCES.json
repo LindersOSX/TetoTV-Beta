@@ -12,6 +12,26 @@
       "localSource": "third_party/aniyomi_compat/LICENSE-ANIYOMI"
     },
     {
+      "component": "Keiyoushi manga API 1.6 contracts",
+      "license": "Apache-2.0",
+      "asset": "ANIYOMI_LICENSE.txt",
+      "commit": "42255ee5fa96d9425697b7c143587483207308d1",
+      "reviewedOn": "2026-10-07",
+      "licenseSource": "https://raw.githubusercontent.com/keiyoushi/extensions-lib/42255ee5fa96d9425697b7c143587483207308d1/LICENSE",
+      "localSource": "third_party/aniyomi_compat/PROVENANCE.json",
+      "note": "Reviewed API contracts and TetoTV implementation adaptations; compile-only stubs are not packaged. Full Apache-2.0 text is shared with ANIYOMI_LICENSE.txt."
+    },
+    {
+      "component": "Keiyoushi KeiSource ABI adapter",
+      "license": "Apache-2.0",
+      "asset": "ANIYOMI_LICENSE.txt",
+      "commit": "63ac848765afc2ac2eb8d4f8f1d65203b2f13022",
+      "reviewedOn": "2026-10-07",
+      "licenseSource": "https://raw.githubusercontent.com/keiyoushi/extensions-source/63ac848765afc2ac2eb8d4f8f1d65203b2f13022/LICENSE",
+      "localSource": "android/aniyomi-compat/src/main/kotlin/keiyoushi/source/KeiSource.kt",
+      "note": "Host-owned compatibility adapter; upstream disk cache, real Context and native-compression paths are not included. Full Apache-2.0 text is shared with ANIYOMI_LICENSE.txt."
+    },
+    {
       "component": "Injekt core/API 1.16.1 and Mihon registry patch",
       "license": "MIT",
       "asset": "INJEKT_LICENSE.txt",
@@ -43,7 +63,8 @@
       "license": "Apache-2.0",
       "asset": "OKHTTP_LICENSE.txt",
       "commit": "61423f472da24e0ccc42b6a2c0863fb27932fea5",
-      "licenseSource": "https://raw.githubusercontent.com/square/okhttp/61423f472da24e0ccc42b6a2c0863fb27932fea5/LICENSE.txt"
+      "licenseSource": "https://raw.githubusercontent.com/square/okhttp/61423f472da24e0ccc42b6a2c0863fb27932fea5/LICENSE.txt",
+      "note": "Also covers limited TetoTV adaptations of Brotli/BrotliInterceptor and Zstd API contracts from this revision. Decoder implementations are not imported; explicit isolated decoding is denied and compression remains broker-managed. Square, Inc. retains its 2019/2025 copyrights."
     },
     {
       "component": "Okio 3.17.0",

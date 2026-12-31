@@ -8,6 +8,9 @@ import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
+import eu.kanade.tachiyomi.network.interceptor.UncaughtExceptionInterceptor
+import eu.kanade.tachiyomi.network.interceptor.UserAgentInterceptor
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -21,6 +24,12 @@ class NetworkHelper(transport: Interceptor) {
         .followSslRedirects(true)
         .retryOnConnectionFailure(false)
         .callTimeout(15, TimeUnit.SECONDS)
+        // Published manga APKs can contain an independently shrunk KeiSource.
+        // Its builder checks these exact simple names before cloning our client.
+        // These socket-free adapters do not provide WebView/challenge solving.
+        .addInterceptor(UncaughtExceptionInterceptor())
+        .addInterceptor(UserAgentInterceptor(::defaultUserAgentProvider))
+        .addInterceptor(CloudflareInterceptor())
         // Terminal interceptor: returns the IPC broker response and never calls proceed.
         .addInterceptor(transport)
         .dns(object : Dns {

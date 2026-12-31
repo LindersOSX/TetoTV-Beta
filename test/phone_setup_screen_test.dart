@@ -1,4 +1,6 @@
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/widgets/teto_back_button.dart';
+import 'package:anime_tv/core/widgets/teto_apply_button.dart';
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
 import 'package:anime_tv/core/widgets/copyable_code_interaction.dart';
 import 'package:anime_tv/features/discord/application/discord_presence_controller.dart';
@@ -10,12 +12,14 @@ import 'package:anime_tv/features/settings/application/phone_setup_pairing_contr
 import 'package:anime_tv/features/settings/application/premiumize_settings_controller.dart';
 import 'package:anime_tv/features/settings/application/real_debrid_settings_controller.dart';
 import 'package:anime_tv/features/settings/application/settings_preferences_controller.dart';
+import 'package:anime_tv/features/settings/application/setup_progress_controller.dart';
 import 'package:anime_tv/features/settings/application/torbox_settings_controller.dart';
 import 'package:anime_tv/features/settings/application/tracking_accounts_controller.dart';
 import 'package:anime_tv/features/settings/data/phone_setup_crypto.dart';
 import 'package:anime_tv/features/settings/data/phone_setup_pairing_client.dart';
 import 'package:anime_tv/features/settings/domain/phone_setup_pairing.dart';
 import 'package:anime_tv/features/settings/presentation/phone_setup_screen.dart';
+import 'package:anime_tv/features/settings/presentation/setup_extensions_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
@@ -93,7 +97,9 @@ void main() {
     expect(statusRect.left, greaterThan(connectRect.right));
     expect(
       tester
-          .widget<IconButton>(find.byKey(const ValueKey('phone-setup-back')))
+          .widget<TetoBackButton>(
+            find.byKey(const ValueKey('phone-setup-back')),
+          )
           .autofocus,
       isTrue,
     );
@@ -211,7 +217,7 @@ void main() {
         'Set up on this device instead',
       );
       expect(tester.widget<OutlinedButton>(onDevice).onPressed, isNotNull);
-      final back = tester.widget<IconButton>(
+      final back = tester.widget<TetoBackButton>(
         find.byKey(const ValueKey('phone-setup-back')),
       );
       expect(back.onPressed, isNotNull);
@@ -312,8 +318,21 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 10));
 
+      expect(
+        find.textContaining('Debrid services are paid third-party services'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('active paid subscription'), findsOneWidget);
+
       expect(find.text('Review before applying'), findsOneWidget);
       expect(find.byKey(const ValueKey('phone-setup-apply')), findsOneWidget);
+      expect(
+        find.ancestor(
+          of: find.byKey(const ValueKey('phone-setup-apply')),
+          matching: find.byType(TetoApplyButton),
+        ),
+        findsOneWidget,
+      );
       expect(find.text('AniList'), findsOneWidget);
       expect(find.text('Real-Debrid'), findsOneWidget);
       expect(find.text('Discord'), findsOneWidget);
@@ -392,7 +411,10 @@ void main() {
       await tester.pumpWidget(fixture.app(router: router));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 10));
-      await tester.tap(find.byKey(const ValueKey('phone-setup-apply')));
+      final apply = find.byKey(const ValueKey('phone-setup-apply'));
+      await tester.ensureVisible(apply);
+      await tester.pump();
+      await tester.tap(apply);
       await tester.pumpAndSettle();
 
       final connect = find.byKey(const ValueKey('phone-setup-connect-discord'));
@@ -438,7 +460,10 @@ void main() {
 
     await tester.pumpWidget(fixture.app(router: router));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('phone-setup-apply')));
+    final apply = find.byKey(const ValueKey('phone-setup-apply'));
+    await tester.ensureVisible(apply);
+    await tester.pump();
+    await tester.tap(apply);
     await tester.pumpAndSettle();
 
     expect(find.text('Discord connected'), findsOneWidget);
@@ -450,6 +475,84 @@ void main() {
     expect(tester.widget<FilledButton>(start).autofocus, isTrue);
     expect(tester.takeException(), isNull);
   });
+
+  for (final discordRequested in [false, true]) {
+    testWidgets(
+      'confirmed phone setup opens extensions before Home, Discord=$discordRequested',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 720);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final fixture = _ScreenFixture(
+          bundle: discordRequested ? _discordBundle() : _emptyBundle(),
+          submitted: true,
+          installExtensions: true,
+        );
+        addTearDown(fixture.dispose);
+        final router = _discordCompletionRouter();
+        addTearDown(router.dispose);
+        await tester.pumpWidget(fixture.app(router: router));
+        await tester.pumpAndSettle();
+        final apply = find.byKey(const ValueKey('phone-setup-apply'));
+        await tester.ensureVisible(apply);
+        await tester.tap(apply);
+        await tester.pumpAndSettle();
+        expect(
+          find.text(
+            'Setup applied. Next, choose the extensions you want to install.',
+          ),
+          findsOneWidget,
+        );
+        final finish = find.byKey(const ValueKey('phone-setup-finish'));
+        expect(
+          find.descendant(of: finish, matching: find.text('Continue')),
+          findsOneWidget,
+        );
+        await tester.ensureVisible(finish);
+        await tester.tap(finish);
+        await tester.pumpAndSettle();
+        expect(find.text('CHOOSE EXTENSIONS'), findsOneWidget);
+        expect(find.text('TETOTV HOME'), findsNothing);
+        expect(fixture.progress.state.extensionInstallPending, isTrue);
+        router.pop();
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('phone-setup-finish')),
+          findsOneWidget,
+        );
+        expect(fixture.api.createCalls, 1);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'phone setup without repositories still finishes directly to Home',
+    (tester) async {
+      final fixture = _ScreenFixture(submitted: true);
+      addTearDown(fixture.dispose);
+      final router = _discordCompletionRouter();
+      addTearDown(router.dispose);
+      await tester.pumpWidget(fixture.app(router: router));
+      await tester.pumpAndSettle();
+      final apply = find.byKey(const ValueKey('phone-setup-apply'));
+      await tester.ensureVisible(apply);
+      await tester.tap(apply);
+      await tester.pumpAndSettle();
+      final finish = find.byKey(const ValueKey('phone-setup-finish'));
+      expect(
+        find.descendant(of: finish, matching: find.text('Start TetoTV')),
+        findsOneWidget,
+      );
+      await tester.ensureVisible(finish);
+      await tester.tap(finish);
+      await tester.pumpAndSettle();
+      expect(find.text('TETOTV HOME'), findsOneWidget);
+      expect(fixture.progress.state.extensionInstallPending, isFalse);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
 
 class _ScreenFixture {
@@ -457,6 +560,7 @@ class _ScreenFixture {
     PhoneSetupBundle? bundle,
     bool submitted = false,
     DateTime Function()? now,
+    bool installExtensions = false,
   }) : bundle = bundle ?? _emptyBundle(),
        container = ProviderContainer(),
        api = _ScreenApi(submitted: submitted) {
@@ -478,7 +582,7 @@ class _ScreenFixture {
       api,
       _ScreenCrypto(this.bundle),
       importer,
-      () async {},
+      () => progress.complete(installExtensions: installExtensions),
       now: now,
     );
   }
@@ -487,12 +591,14 @@ class _ScreenFixture {
   final ProviderContainer container;
   final _ScreenApi api;
   final _ScreenDiscordPlatform discord = _ScreenDiscordPlatform();
+  final progress = SetupProgressController(const FlutterSecureStorage());
   late final PhoneSetupBundleImporter importer;
   late final PhoneSetupPairingController controller;
 
   Widget app({GoRouter? router}) => ProviderScope(
     overrides: [
       phoneSetupPairingControllerProvider.overrideWith((_) => controller),
+      setupProgressProvider.overrideWith((_) => progress),
       discordPresencePlatformProvider.overrideWithValue(discord),
     ],
     child: router == null
@@ -610,6 +716,11 @@ GoRouter _discordCompletionRouter() => GoRouter(
       builder: (context, state) => const Scaffold(
         body: Center(child: Text('OFFICIAL DISCORD DEVICE AUTHORIZATION')),
       ),
+    ),
+    GoRoute(
+      path: SetupExtensionsScreen.routePath,
+      builder: (context, state) =>
+          const Scaffold(body: Text('CHOOSE EXTENSIONS')),
     ),
   ],
 );

@@ -10,8 +10,9 @@
 include: package:flutter_lints/flutter.yaml
 
 analyzer:
-  # flutter_js is vendored only to apply an Android native-symbol compatibility
-  # fix. Its upstream style diagnostics are outside TetoTV's source tree.
+  # flutter_js is vendored for native compatibility and callback-safety fixes.
+  # Its upstream style diagnostics are outside TetoTV's source tree; changed
+  # bridge files are also checked explicitly during validation.
   exclude:
     - third_party/**
 

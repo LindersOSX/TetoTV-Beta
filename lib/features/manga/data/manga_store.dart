@@ -1,6 +1,7 @@
 // ignore_for_file: prefer_initializing_formals
 
 import 'dart:convert';
+import 'package:anime_tv/features/manga/domain/manga_page_bookmark.dart';
 
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:anime_tv/features/manga/data/manga_catalog_client.dart';
@@ -225,6 +226,121 @@ class MangaStore {
        _credentials = credentials;
 
   final MangaDatabaseProvider _databaseProvider;
+
+  Future<List<Map<String, dynamic>>> pageBookmarkRecords(
+    String ownerKey,
+  ) async {
+    final db = await _databaseProvider();
+    final rows = await db.query(
+      'manga_reader_preferences',
+      where: "owner_key = ? AND scope_key GLOB 'page_bookmarks.*'",
+      whereArgs: [ownerKey],
+      orderBy: 'scope_key',
+      limit: 501,
+    );
+    if (rows.length > 500) throw StateError('Too many bookmarked manga.');
+    return [
+      for (final row in rows)
+        {
+          'data': validateMangaPageBookmarks(
+            jsonDecode(row['preferences_json'] as String),
+          ),
+          'updatedAt': row['updated_at'],
+        },
+    ];
+  }
+
+  Future<List<MangaPageBookmark>> pageBookmarks({
+    required String ownerKey,
+    required String sourceId,
+    required String entryId,
+  }) async {
+    final db = await _databaseProvider();
+    final rows = await db.query(
+      'manga_reader_preferences',
+      where: 'owner_key = ? AND scope_key = ?',
+      whereArgs: [ownerKey, mangaPageBookmarkScope(sourceId, entryId)],
+      limit: 1,
+    );
+    if (rows.isEmpty) return [];
+    final data = validateMangaPageBookmarks(
+      jsonDecode(rows.single['preferences_json'] as String),
+    );
+    if (data['sourceId'] != sourceId || data['entryId'] != entryId) {
+      throw StateError('Bookmark identity mismatch.');
+    }
+    return (data['bookmarks'] as List).map(MangaPageBookmark.fromJson).toList();
+  }
+
+  /// Merge-safe per-title record; called within a transaction for toggles.
+  Future<void> restorePageBookmarkRecord(
+    String ownerKey,
+    Map<String, dynamic> data,
+    int updatedAt, {
+    bool keepExisting = false,
+    bool localEdit = false,
+  }) async {
+    final safe = validateMangaPageBookmarks(data);
+    if (updatedAt < 0) {
+      throw const FormatException('Invalid bookmark timestamp.');
+    }
+    final scope = mangaPageBookmarkScope(
+      safe['sourceId'] as String,
+      safe['entryId'] as String,
+    );
+    final db = await _databaseProvider();
+    final old = await db.query(
+      'manga_reader_preferences',
+      where: 'owner_key = ? AND scope_key = ?',
+      whereArgs: [ownerKey, scope],
+      limit: 1,
+    );
+    if (old.isNotEmpty &&
+        !localEdit &&
+        (keepExisting || (old.single['updated_at'] as int) >= updatedAt)) {
+      return;
+    }
+    if (old.isNotEmpty && localEdit) {
+      updatedAt = updatedAt <= (old.single['updated_at'] as int)
+          ? (old.single['updated_at'] as int) + 1
+          : updatedAt;
+    }
+    if (old.isEmpty && (await pageBookmarkRecords(ownerKey)).length >= 500) {
+      throw StateError('Too many bookmarked manga.');
+    }
+    await db.insert('manga_reader_preferences', {
+      'owner_key': ownerKey,
+      'scope_key': scope,
+      'preferences_json': jsonEncode(safe),
+      'updated_at': updatedAt,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<void> togglePageBookmark({
+    required String ownerKey,
+    required String sourceId,
+    required String entryId,
+    required MangaPageBookmark bookmark,
+  }) => transaction((store) async {
+    final current = await store.pageBookmarks(
+      ownerKey: ownerKey,
+      sourceId: sourceId,
+      entryId: entryId,
+    );
+    final exists = current.any((b) => b.key == bookmark.key);
+    final next = [
+      for (final b in current)
+        if (b.key != bookmark.key) b,
+      if (!exists) bookmark,
+    ];
+    // Retain empty records as tombstones so a backup cannot revive removed anchors.
+    await store.restorePageBookmarkRecord(ownerKey, {
+      'sourceId': sourceId,
+      'entryId': entryId,
+      'bookmarks': next.map((b) => b.toJson()).toList(),
+    }, DateTime.now().millisecondsSinceEpoch);
+  });
+
   final MangaSourceCredentialStore? _credentials;
 
   /// All work uses the same SQLite transaction. Nested calls reuse its executor.
@@ -969,6 +1085,22 @@ class MangaStore {
       orderBy: 'queue_position ASC, created_at ASC',
     );
     return rows.map(_jobFromRow).toList(growable: false);
+  }
+
+  /// All retained downloaded pages, including resumable partial chapters.
+  Future<({int bytes, int pages, int chapters})> downloadStorageUsage() async {
+    final db = await _databaseProvider();
+    final pages = (await db.rawQuery(
+      'SELECT COALESCE(SUM(byte_length), 0) AS bytes, COUNT(*) AS pages FROM manga_download_pages',
+    )).single;
+    final chapters = (await db.rawQuery(
+      "SELECT COUNT(*) AS chapters FROM manga_download_jobs WHERE status = 'completed'",
+    )).single;
+    return (
+      bytes: (pages['bytes'] as num).toInt(),
+      pages: (pages['pages'] as num).toInt(),
+      chapters: (chapters['chapters'] as num).toInt(),
+    );
   }
 
   Future<void> upsertDownloadPage(MangaDownloadPage value) async {

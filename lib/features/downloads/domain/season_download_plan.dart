@@ -48,6 +48,7 @@ class SeasonDownloadPlan {
     required this.quality,
     required this.sourcePolicy,
     required this.preferredAudio,
+    this.preferredAudioLanguage = 'auto',
   }) : assert(episodeCount > 0);
 
   final AnimeSummary anime;
@@ -55,6 +56,7 @@ class SeasonDownloadPlan {
   final SeasonDownloadQuality quality;
   final SeasonDownloadSourcePolicy sourcePolicy;
   final PlaybackAudioPreference preferredAudio;
+  final String preferredAudioLanguage;
 }
 
 class SeasonDownloadSelection {

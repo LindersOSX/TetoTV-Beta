@@ -9,8 +9,8 @@ the same as legal, store, or codec certification.
 - Sign every APK with a unique protected release key. Reject debug keys at
   build time, keep at least two encrypted/offline backups, and never lose the
   signing identity used by installed sideload builds.
-- Verify <https://tetotv-bot.wisp.uno/privacy> returns the current privacy
-  disclosure without authentication, confirm `/health` advertises that exact
+- Verify <https://tetotv.wisp.uno/privacy> returns the current privacy
+  disclosure without authentication, confirm [health](https://tetotv.wisp.uno/health) advertises that exact
   URL and effective date, keep the in-app disclosure accessible by remote and
   touch, and provide a working public support/contact route.
 - Choose and publish an explicit software license before exposing the source
@@ -50,7 +50,7 @@ the same as legal, store, or codec certification.
   provenance limit before approving distribution. Every Public release requires
   a qualified release reviewer to confirm that the tagged repository archive
   and linked public source locations satisfy the exact binary's source
-  obligations; if they do not, the three-asset GitHub release contract is a
+  obligations; if they do not, the GitHub release asset contract is a
   release blocker. Record that approval with the SSH-signed attestation in
   `NATIVE_LICENSE_RELEASE_REVIEW.md`. Public publication must remain blocked
   when the reviewer allowlist is empty, the signature is invalid, the review is
@@ -210,14 +210,13 @@ in-place updates.
 6. Install the same Universal APK on a 32-bit Fire TV, ARM64 Google
    TV/Chromecast, foldable phone portrait/landscape, and a 16-KiB-page Android
    device or emulator.
-7. After all local checks pass, publish one normal completed release with
-   exactly three custom assets: the verified Universal APK, the versioned
-   native playback source ZIP, and `SHA256SUMS`. Do not attach per-ABI APKs or
-   additional generated archives; GitHub supplies the tagged source ZIP and
-   tarball automatically. Immediately download all three hosted assets, verify
-   their exact sizes and SHA-256 digests, and rerun the payload verifier before
-   announcing the release. Require the pinned release workflow to succeed and
-   create the GitHub verification attestation for all three payloads.
+7. Verify one release draft with the exact [Public asset set](PUBLIC_LAUNCH_CHECKLIST.md):
+   the Universal APK, native playback source ZIP, `SHA256SUMS`, Windows x64
+   installer, and combined app source ZIP. Include the matching Windows JSON
+   during the legacy updater transition; do not attach split APKs or portable
+   ZIPs. Verify downloaded draft assets against the local hashes before
+   publishing. Require the pinned release workflow and GitHub attestation to
+   succeed before announcing the normal, Latest release.
 
 ## Repository-administrator trust boundary
 

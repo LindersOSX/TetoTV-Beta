@@ -1,4 +1,12 @@
+import 'package:anime_tv/core/widgets/teto_dialog.dart';
+import 'package:anime_tv/core/widgets/teto_confirmation_dialog.dart';
 import 'dart:async';
+import 'package:anime_tv/core/config/feature_availability.dart';
+import 'package:anime_tv/core/desktop/desktop_mode.dart';
+import 'package:anime_tv/core/widgets/teto_compact_menu.dart';
+import 'package:anime_tv/features/settings/presentation/keyboard_shortcuts_screen.dart';
+import 'package:anime_tv/core/desktop/desktop_preferences_panel.dart';
+import 'dart:ui' as ui;
 
 import 'package:anime_tv/core/localization/app_language.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
@@ -7,12 +15,16 @@ import 'package:anime_tv/core/preferences/caption_language.dart';
 import 'package:anime_tv/core/preferences/title_language_preference.dart';
 import 'package:anime_tv/core/preferences/playback_audio_preference.dart';
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
+import 'package:anime_tv/core/platform/platform_capabilities.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/core/tv/tv_navigation.dart';
 import 'package:anime_tv/core/tv/tv_shelf_focus.dart';
 import 'package:anime_tv/core/widgets/teto_top_level_shell.dart';
+import 'package:anime_tv/core/widgets/teto_back_button.dart';
+import 'package:anime_tv/core/widgets/teto_switch_indicator.dart';
 import 'package:anime_tv/core/widgets/tv_text_input.dart';
 import 'package:anime_tv/core/widgets/release_highlights.dart';
 import 'package:anime_tv/core/widgets/copyable_qr_interaction.dart';
@@ -24,6 +36,7 @@ import 'package:anime_tv/features/downloads/application/download_manager_control
 import 'package:anime_tv/features/settings/application/all_debrid_settings_controller.dart';
 import 'package:anime_tv/features/settings/application/real_debrid_settings_controller.dart';
 import 'package:anime_tv/features/settings/application/app_update_controller.dart';
+import 'package:anime_tv/features/settings/presentation/app_release_reinstall_guide.dart';
 import 'package:anime_tv/features/settings/application/display_preferences_controller.dart';
 import 'package:anime_tv/features/settings/application/home_shelf_preferences_controller.dart';
 import 'package:anime_tv/features/settings/application/local_profiles_controller.dart';
@@ -33,6 +46,11 @@ import 'package:anime_tv/features/settings/application/premiumize_settings_contr
 import 'package:anime_tv/features/settings/application/torbox_settings_controller.dart';
 import 'package:anime_tv/features/settings/application/tracking_accounts_controller.dart';
 import 'package:anime_tv/features/settings/presentation/theme_studio_screen.dart';
+import 'package:anime_tv/features/settings/presentation/display_studio_screen.dart';
+import 'package:anime_tv/features/settings/presentation/caption_studio_screen.dart';
+import 'package:anime_tv/features/settings/presentation/setup_method_screen.dart';
+import 'package:anime_tv/features/settings/presentation/settings_backup_screen.dart';
+import 'package:anime_tv/features/settings/presentation/test_apk_screen.dart';
 import 'package:anime_tv/features/streaming/domain/debrid_service.dart';
 import 'package:anime_tv/features/streaming/domain/stream_ranking_preferences.dart';
 import 'package:flutter/material.dart';
@@ -61,11 +79,18 @@ extension _SettingsAreaMetadata on _SettingsArea {
     _SettingsArea.accounts => 'Accounts',
     _SettingsArea.system => 'System',
   };
+  IconData get icon => switch (this) {
+    _SettingsArea.appearance => Icons.palette_outlined,
+    _SettingsArea.playback => Icons.play_circle_outline_rounded,
+    _SettingsArea.services => Icons.hub_outlined,
+    _SettingsArea.accounts => Icons.person_outline_rounded,
+    _SettingsArea.system => Icons.computer_rounded,
+  };
 }
 
 enum _SettingsSection {
   themeDisplay,
-  homeScreen,
+  languageTitles,
   displayOptions,
   inputFeedback,
   homeShelves,
@@ -81,8 +106,10 @@ enum _SettingsSection {
   profiles,
   progressNotifications,
   discordRichPresence,
+  windowsControls,
   deviceSupport,
   appUpdates,
+  experimentalOptions,
   community,
   storageReset,
   aboutLegal,
@@ -92,7 +119,7 @@ enum _SettingsSection {
 extension _SettingsSectionMetadata on _SettingsSection {
   _SettingsArea get area => switch (this) {
     _SettingsSection.themeDisplay ||
-    _SettingsSection.homeScreen ||
+    _SettingsSection.languageTitles ||
     _SettingsSection.displayOptions ||
     _SettingsSection.inputFeedback ||
     _SettingsSection.homeShelves ||
@@ -108,8 +135,10 @@ extension _SettingsSectionMetadata on _SettingsSection {
     _SettingsSection.profiles ||
     _SettingsSection.progressNotifications ||
     _SettingsSection.discordRichPresence => _SettingsArea.accounts,
+    _SettingsSection.windowsControls ||
     _SettingsSection.deviceSupport ||
     _SettingsSection.appUpdates ||
+    _SettingsSection.experimentalOptions ||
     _SettingsSection.community ||
     _SettingsSection.storageReset ||
     _SettingsSection.aboutLegal ||
@@ -118,7 +147,7 @@ extension _SettingsSectionMetadata on _SettingsSection {
 
   String get slug => switch (this) {
     _SettingsSection.themeDisplay => 'theme-display',
-    _SettingsSection.homeScreen => 'home-screen',
+    _SettingsSection.languageTitles => 'language-titles',
     _SettingsSection.displayOptions => 'display-options',
     _SettingsSection.inputFeedback => 'input-feedback',
     _SettingsSection.homeShelves => 'home-shelves',
@@ -134,8 +163,10 @@ extension _SettingsSectionMetadata on _SettingsSection {
     _SettingsSection.profiles => 'profiles',
     _SettingsSection.progressNotifications => 'progress-notifications',
     _SettingsSection.discordRichPresence => 'discord-rich-presence',
+    _SettingsSection.windowsControls => 'windows-controls',
     _SettingsSection.deviceSupport => 'device-support',
     _SettingsSection.appUpdates => 'app-updates',
+    _SettingsSection.experimentalOptions => 'experimental-options',
     _SettingsSection.community => 'community',
     _SettingsSection.storageReset => 'storage-reset',
     _SettingsSection.aboutLegal => 'about-legal',
@@ -144,7 +175,7 @@ extension _SettingsSectionMetadata on _SettingsSection {
 
   String get title => switch (this) {
     _SettingsSection.themeDisplay => 'Theme & display',
-    _SettingsSection.homeScreen => 'Home screen',
+    _SettingsSection.languageTitles => 'Language & titles',
     _SettingsSection.displayOptions => 'Display options',
     _SettingsSection.inputFeedback => 'Input & feedback',
     _SettingsSection.homeShelves => 'Home shelves',
@@ -160,8 +191,10 @@ extension _SettingsSectionMetadata on _SettingsSection {
     _SettingsSection.profiles => 'Profiles',
     _SettingsSection.progressNotifications => 'Progress & notifications',
     _SettingsSection.discordRichPresence => 'Discord Rich Presence',
+    _SettingsSection.windowsControls => 'Windows controls',
     _SettingsSection.deviceSupport => 'Device & support',
     _SettingsSection.appUpdates => 'App updates',
+    _SettingsSection.experimentalOptions => 'Experimental options',
     _SettingsSection.community => 'Community',
     _SettingsSection.storageReset => 'Storage & reset',
     _SettingsSection.aboutLegal => 'About & legal',
@@ -172,17 +205,27 @@ extension _SettingsSectionMetadata on _SettingsSection {
     _SettingsSection.themeDisplay => const [
       'Theme & display',
       'Theme Studio',
-      'App language',
-      'Title language',
-      'Show title style',
+      'Display Studio',
+      'Interface scale',
+      'Thumbnail size',
+      'Content density',
+      'Layout style',
+      'Navigation size',
+      'Default landing page',
+      'Card details',
+      'Menu order',
+      'Home shelves',
+      'Reset appearance and navigation',
+      'Poster metadata',
+      'Featured hero',
       'Colors',
       'Appearance',
     ],
-    _SettingsSection.homeScreen => const [
-      'Home screen',
-      'Featured hero',
-      'Poster metadata',
-      'Continue watching',
+    _SettingsSection.languageTitles => const [
+      'Language & titles',
+      'App language',
+      'Title language',
+      'Show title style',
     ],
     _SettingsSection.displayOptions => const [
       'Display options',
@@ -198,6 +241,11 @@ extension _SettingsSectionMetadata on _SettingsSection {
       'On-screen keyboard',
       'Built-in keyboard',
       'Device keyboard',
+      'Controllers',
+      'Gamepad',
+      'Xbox',
+      'PlayStation',
+      'Switch controller',
       'Navigation sounds',
       'Click sounds',
     ],
@@ -206,6 +254,9 @@ extension _SettingsSectionMetadata on _SettingsSection {
       'Continue watching',
       'Watch history',
       'Recently released',
+      'Latest releases on Home',
+      'Suggestions',
+      'My lists',
       'Trending now',
       'Plan to watch',
       'Airing soon',
@@ -227,6 +278,7 @@ extension _SettingsSectionMetadata on _SettingsSection {
     ],
     _SettingsSection.closedCaptions => const [
       'Closed captions',
+      'Caption Studio',
       'Subtitles',
       'Preferred CC',
       'Preferred subtitle language',
@@ -272,12 +324,16 @@ extension _SettingsSectionMetadata on _SettingsSection {
     _SettingsSection.sourcesStreamOrder => const [
       'Sources & stream order',
       'Debrid streams',
-      'Web streams',
       'Direct torrent',
-      'Extension marketplace',
       'Debrid sort',
-      'Source priority',
-      'Web quality',
+      if (FeatureAvailability.webStreams) ...[
+        'Web streams',
+        'HTTP stream add-ons',
+        'Source priority',
+        'Web quality',
+      ],
+      if (FeatureAvailability.extensionCatalogs) 'Extension marketplace',
+      if (FeatureAvailability.aniyomi) 'Aniyomi extensions',
     ],
     _SettingsSection.automaticSourceSelection => const [
       'Automatic source selection',
@@ -292,7 +348,7 @@ extension _SettingsSectionMetadata on _SettingsSection {
       'Jellyfin',
       'Plex',
       'Watch Party',
-      'Manga reader',
+      if (FeatureAvailability.manga) 'Manga reader',
       'Offline downloads',
       'Download manager',
     ],
@@ -337,8 +393,16 @@ extension _SettingsSectionMetadata on _SettingsSection {
       'Device & support',
       'Run setup again',
       'Device calibration',
-      'Diagnostics',
       'Setup',
+    ],
+    _SettingsSection.windowsControls => const [
+      'Windows controls',
+      'Keyboard shortcuts',
+      'Remap keys',
+      'Hotkeys',
+      'Interface size',
+      'Background downloads',
+      'Close to tray',
     ],
     _SettingsSection.appUpdates => const [
       'App updates',
@@ -346,8 +410,13 @@ extension _SettingsSectionMetadata on _SettingsSection {
       'Check for updates',
       'Update channel',
       'Release history',
-      'Developer mode',
       'Downgrade',
+    ],
+    _SettingsSection.experimentalOptions => const [
+      'Experimental options',
+      'Build switching',
+      'Install test APK',
+      'Downloader code',
     ],
     _SettingsSection.community => const [
       'Community',
@@ -360,6 +429,9 @@ extension _SettingsSectionMetadata on _SettingsSection {
       'Clear cache',
       'Reset app',
       'First-time setup',
+      'Backup & transfer',
+      'Export settings',
+      'Import backup',
     ],
     _SettingsSection.aboutLegal => const [
       'About & legal',
@@ -370,6 +442,8 @@ extension _SettingsSectionMetadata on _SettingsSection {
     ],
     _SettingsSection.privacyDiagnostics => const [
       'Privacy & diagnostics',
+      'Diagnostics',
+      'Automatic crash reports',
       'Anonymous crash reports',
       'Anonymous live count',
       'Telemetry',
@@ -414,6 +488,7 @@ enum _AutoPickPrioritySection { source, quality }
 class AccountsScreen extends ConsumerStatefulWidget {
   const AccountsScreen({
     this.openTracking = false,
+    this.openAccounts = false,
     this.autofocusNavigation = false,
     super.key,
   });
@@ -421,6 +496,7 @@ class AccountsScreen extends ConsumerStatefulWidget {
   /// Opens Settings directly on the tracker profile controls. The regular
   /// Settings entry point keeps the default Customize area.
   final bool openTracking;
+  final bool openAccounts;
 
   /// Focuses the shared TV navigation rail when this screen was selected from
   /// that rail. Direct routes continue to enter the active Settings tab.
@@ -437,6 +513,9 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
   final _premiumizeTokenController = TextEditingController();
   final _settingsSearchController = TextEditingController();
   final _settingsSearchFocus = FocusNode(debugLabel: 'accounts.search');
+  final _keyboardShortcutsFocus = FocusNode(
+    debugLabel: 'accounts.keyboard-shortcuts',
+  );
   final _settingsToggleAllFocus = FocusNode(
     debugLabel: 'accounts.sections.toggle-all',
   );
@@ -531,9 +610,6 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
   final _customizationFocus = FocusNode(
     debugLabel: 'accounts.customization.first',
   );
-  final _homeShelvesSectionFocus = FocusNode(
-    debugLabel: 'accounts.section.home-shelves',
-  );
   final _displaySectionFocus = FocusNode(
     debugLabel: 'accounts.section.display',
   );
@@ -548,9 +624,6 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
   );
   final _posterMetadataFocus = FocusNode(
     debugLabel: 'accounts.customization.home-content.poster-metadata',
-  );
-  final _continueWatchingFocus = FocusNode(
-    debugLabel: 'accounts.customization.home-content.continue-watching',
   );
   final _navigationSizeFocus = FocusNode(
     debugLabel: 'accounts.customization.navigation-size',
@@ -597,6 +670,13 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
   );
   final _diagnosticsFocus = FocusNode(
     debugLabel: 'accounts.system.diagnostics',
+  );
+  final _experimentalFeaturesFocus = FocusNode(
+    debugLabel: 'accounts.system.experimental-features',
+  );
+  final _testApkFocus = FocusNode(debugLabel: 'accounts.system.test-apk');
+  final _backupTransferFocus = FocusNode(
+    debugLabel: 'accounts.system.backup-transfer',
   );
   final _debridConnectFocus = FocusNode(debugLabel: 'accounts.debrid.connect');
   final _tokenFocus = FocusNode(debugLabel: 'accounts.debrid.token');
@@ -686,6 +766,12 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
   // Incremented for every accepted D-pad event so delayed reveals from an
   // earlier move cannot scroll the list after focus has already moved on.
   int _settingsRevealGeneration = 0;
+  // Own the whole screen, including its rail/header. A route/platform handoff
+  // can leave primary focus on a scope after widget autofocus has already run.
+  final _settingsScreenFocusScope = FocusScopeNode(
+    debugLabel: 'accounts.screen',
+  );
+  bool _settingsFocusRecoveryScheduled = false;
   // TV settings are rendered as one vertical list. Keep that list in its own
   // focus scope so Flutter's fallback traversal cannot escape into the app
   // rail when a row does not have an explicit directional mapping.
@@ -713,8 +799,6 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
         debugLabel: 'accounts.streaming.auto-pick-quality.${value.name}',
       ),
   };
-  int _systemActivationCount = 0;
-
   void _setCustomizationSectionExpanded(
     _CustomizationSection section,
     bool expanded,
@@ -770,7 +854,13 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
 
   List<_SettingsSection> _sectionsForArea(_SettingsArea area) => [
     for (final section in _SettingsSection.values)
-      if (section.area == area) section,
+      if (section.area == area &&
+          (section != _SettingsSection.windowsControls ||
+              PlatformCapabilities.windows) &&
+          section != _SettingsSection.displayOptions &&
+          section != _SettingsSection.homeShelves &&
+          section != _SettingsSection.navigation)
+        section,
   ];
 
   bool get _allActiveSettingsSectionsExpanded =>
@@ -799,7 +889,20 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
   }
 
   bool _settingsSearchLabelIsAvailable(_SettingsSection section, String label) {
+    if (section == _SettingsSection.windowsControls &&
+        !PlatformCapabilities.windows) {
+      return false;
+    }
     final normalized = _normalizeSettingsSearchText(label);
+    if (section == _SettingsSection.inputFeedback &&
+        const {
+          'keyboard shortcuts',
+          'remap keys',
+          'hotkeys',
+        }.contains(normalized) &&
+        !PlatformCapabilities.windows) {
+      return false;
+    }
     final preferences = ref.read(settingsPreferencesProvider);
     if (section == _SettingsSection.automaticSourceSelection &&
         const {
@@ -830,6 +933,11 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
     final queryWords = query.split(' ').where((word) => word.isNotEmpty);
     final matches = <_SettingsSearchMatch>[];
     for (final section in _SettingsSection.values) {
+      if (section == _SettingsSection.displayOptions ||
+          section == _SettingsSection.homeShelves ||
+          section == _SettingsSection.navigation) {
+        continue;
+      }
       _SettingsSearchMatch? best;
       for (final label in section.searchLabels) {
         if (!_settingsSearchLabelIsAvailable(section, label)) continue;
@@ -939,18 +1047,13 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
     requestWhenMounted(2);
   }
 
-  FocusNode? get _firstHomeShelfFocusNode {
-    final shelves = ref.read(homeShelfOrderProvider);
-    return shelves.isEmpty ? null : _shelfFocusNodes[shelves.first];
-  }
-
   FocusNode? _firstFocusNodeForSection(_SettingsSection section) =>
       switch (section) {
         _SettingsSection.themeDisplay => _customizationFocus,
-        _SettingsSection.homeScreen => _featuredHomeContentFocus,
+        _SettingsSection.languageTitles => _interfaceLanguageFocus,
         _SettingsSection.displayOptions => _displaySectionFocus,
         _SettingsSection.inputFeedback => _inputFeedbackSectionFocus,
-        _SettingsSection.homeShelves => _firstHomeShelfFocusNode,
+        _SettingsSection.homeShelves => null,
         _SettingsSection.navigation => _navigationSizeFocus,
         _SettingsSection.closedCaptions => _preferredCaptionsFocus,
         _SettingsSection.playerControls => _playerControlsSectionFocus,
@@ -963,10 +1066,12 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
         _SettingsSection.profiles => _localProfilesFocus,
         _SettingsSection.progressNotifications => _trackingThresholdFocus,
         _SettingsSection.discordRichPresence => _discordPresenceFocus,
+        _SettingsSection.windowsControls => _keyboardShortcutsFocus,
         _SettingsSection.deviceSupport => _setupFocus,
         _SettingsSection.appUpdates => _automaticUpdatesFocus,
+        _SettingsSection.experimentalOptions => _experimentalFeaturesFocus,
         _SettingsSection.community => _discordQrFocus,
-        _SettingsSection.storageReset => _clearCacheFocus,
+        _SettingsSection.storageReset => _backupTransferFocus,
         _SettingsSection.aboutLegal => _privacyFocus,
         _SettingsSection.privacyDiagnostics => _anonymousCrashReportingFocus,
       };
@@ -1027,18 +1132,13 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       TrackingProvider.simkl => <FocusNode?>[_simklFocus],
     };
     return switch (section) {
-      _SettingsSection.themeDisplay => _showTitleStyleFocus,
-      _SettingsSection.homeScreen => _continueWatchingFocus,
+      _SettingsSection.themeDisplay => _customizationResetFocus,
+      _SettingsSection.languageTitles => _showTitleStyleFocus,
       _SettingsSection.displayOptions => _cardDetailsFocus,
       _SettingsSection.inputFeedback => _clickSoundsFocus,
-      _SettingsSection.homeShelves => lastMounted(
-        ref
-            .read(homeShelfOrderProvider)
-            .reversed
-            .map((shelf) => _shelfFocusNodes[shelf]),
-      ),
+      _SettingsSection.homeShelves => null,
       _SettingsSection.navigation => _customizationResetFocus,
-      _SettingsSection.closedCaptions => _captionTextSizeFocus,
+      _SettingsSection.closedCaptions => _preferredCaptionsFocus,
       _SettingsSection.playerControls => _fillerIndicatorsFocus,
       _SettingsSection.debridStreaming => lastMounted(selectedDebridNodes),
       _SettingsSection.sourcesStreamOrder => _webQualityFocus,
@@ -1063,12 +1163,17 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
         _discordDisconnectFocus,
         _discordPresenceFocus,
       ]),
-      _SettingsSection.deviceSupport => _diagnosticsFocus,
+      _SettingsSection.windowsControls => _keyboardShortcutsFocus,
+      _SettingsSection.deviceSupport => _calibrationFocus,
       _SettingsSection.appUpdates => lastMounted([
         _releaseHistoryFocus,
         _updateChannelFocus,
         _checkUpdatesFocus,
         _automaticUpdatesFocus,
+      ]),
+      _SettingsSection.experimentalOptions => lastMounted([
+        _testApkFocus,
+        _experimentalFeaturesFocus,
       ]),
       _SettingsSection.community => lastMounted([
         _donateFocus,
@@ -1078,10 +1183,7 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       ]),
       _SettingsSection.storageReset => _resetAppFocus,
       _SettingsSection.aboutLegal => _legalFocus,
-      _SettingsSection.privacyDiagnostics => lastMounted([
-        _anonymousUsageCountFocus,
-        _anonymousCrashReportingFocus,
-      ]),
+      _SettingsSection.privacyDiagnostics => _diagnosticsFocus,
     };
   }
 
@@ -1093,25 +1195,37 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
     }
     return switch (label) {
       'theme studio' || 'colors' || 'appearance' => _customizationFocus,
+      'display studio' ||
+      'featured hero' ||
+      'interface scale' ||
+      'thumbnail size' ||
+      'content density' ||
+      'layout style' ||
+      'navigation size' ||
+      'default landing page' ||
+      'card details' ||
+      'menu order' ||
+      'home shelves' => _featuredHomeContentFocus,
       'title language' => _titleLanguageFocus,
       'app language' => _interfaceLanguageFocus,
       'show title style' => _showTitleStyleFocus,
-      'featured hero' => _featuredHomeContentFocus,
-      'poster metadata' => _posterMetadataFocus,
-      'continue watching' =>
-        match.section == _SettingsSection.homeShelves
-            ? _shelfFocusNodes[HomeShelf.tracking]
-            : _continueWatchingFocus,
-      'watch history' => _shelfFocusNodes[HomeShelf.history],
-      'recently released' => _shelfFocusNodes[HomeShelf.recentlyReleased],
-      'trending now' => _shelfFocusNodes[HomeShelf.trending],
-      'plan to watch' => _shelfFocusNodes[HomeShelf.planned],
-      'airing soon' => _shelfFocusNodes[HomeShelf.airing],
-      'recently completed' => _shelfFocusNodes[HomeShelf.completed],
-      'card details' => _cardDetailsFocus,
+      'poster metadata' => _featuredHomeContentFocus,
+      'continue watching' ||
+      'watch history' ||
+      'recently released' ||
+      'latest releases on home' ||
+      'suggestions' ||
+      'my lists' ||
+      'trending now' ||
+      'plan to watch' ||
+      'airing soon' ||
+      'recently completed' => sectionHeader,
       'on screen keyboard' ||
       'built in keyboard' ||
       'device keyboard' => _inputFeedbackSectionFocus,
+      'keyboard shortcuts' ||
+      'remap keys' ||
+      'hotkeys' => _keyboardShortcutsFocus,
       'click sounds' => _clickSoundsFocus,
       'home' ||
       'search' ||
@@ -1124,18 +1238,19 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
             ? _watchTogetherFocus
             : _menuOrderFocus,
       'manga reader' => _mangaReaderFocus,
-      'navigation size' => _navigationSizeFocus,
-      'menu order' || 'settings placement' => _menuOrderFocus,
+      'settings placement' => _featuredHomeContentFocus,
       'reset appearance and navigation' => _customizationResetFocus,
       'preferred cc' ||
+      'caption studio' ||
       'caption default' ||
       'captions on' ||
       'captions off' => _preferredCaptionsFocus,
       'preferred subtitle language' ||
       'default cc language' ||
-      'caption language' => _preferredCaptionLanguageFocus,
-      'text color' => _captionTextColorFocus,
-      'text size' => _captionTextSizeFocus,
+      'caption language' ||
+      'text color' ||
+      'caption background' ||
+      'text size' => _preferredCaptionsFocus,
       'default player' => _playerControlsSectionFocus,
       'media3 surfaceview' ||
       'surfaceview' ||
@@ -1151,7 +1266,7 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       'debrid streams' => _debridStreamsFocus,
       'web streams' => _webStreamsFocus,
       'direct torrent' => _directTorrentFocus,
-      'extension marketplace' => _marketplaceFocus,
+      'extension marketplace' || 'aniyomi extensions' => _marketplaceFocus,
       'debrid sort' => _debridSortFocus,
       'source priority' => _sourcePriorityFocus,
       'web quality' => _webQualityFocus,
@@ -1183,9 +1298,14 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       'diagnostics' => _diagnosticsFocus,
       'automatic updates' => _automaticUpdatesFocus,
       'check for updates' => _checkUpdatesFocus,
-      'update channel' ||
-      'developer mode' ||
-      'downgrade' => _updateChannelFocus,
+      'update channel' || 'downgrade' => _updateChannelFocus,
+      'experimental options' ||
+      'experimental features' ||
+      'build switching' => _experimentalFeaturesFocus,
+      'install test apk' || 'downloader code' => _testApkFocus,
+      'backup & transfer' ||
+      'export settings' ||
+      'import backup' => _backupTransferFocus,
       'release history' => _releaseHistoryFocus,
       'tetotv discord' || 'support' => _discordFocus,
       'donate' => _donateFocus,
@@ -1209,7 +1329,6 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       _expandedSettingsSections.add(match.section);
       _settingsSearchResultsVisible = false;
       _settingsSearchController.clear();
-      _systemActivationCount = 0;
     });
     if (match.section.area == _SettingsArea.accounts) {
       unawaited(ref.read(simklAccountControllerProvider.notifier).load());
@@ -1228,14 +1347,50 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
   @override
   void initState() {
     super.initState();
-    _activeArea = widget.openTracking
+    _activeArea = widget.openTracking || widget.openAccounts
         ? _SettingsArea.accounts
         : _SettingsArea.appearance;
+    _settingsScreenFocusScope.addListener(_scheduleSettingsFocusRecovery);
+    _settingsListFocusScope.addListener(_scheduleSettingsFocusRecovery);
+    _scheduleSettingsFocusRecovery();
     if (widget.openTracking) {
       Future.microtask(
         () => ref.read(simklAccountControllerProvider.notifier).load(),
       );
     }
+  }
+
+  void _scheduleSettingsFocusRecovery() {
+    if (_settingsFocusRecoveryScheduled) return;
+    _settingsFocusRecoveryScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _settingsFocusRecoveryScheduled = false;
+      if (!mounted ||
+          !ref.read(isTelevisionProvider) ||
+          ModalRoute.of(context)?.isCurrent == false) {
+        return;
+      }
+      final current = FocusManager.instance.primaryFocus;
+      if (current != null &&
+          current is! FocusScopeNode &&
+          current.context?.mounted == true &&
+          current.canRequestFocus &&
+          current.ancestors.contains(_settingsScreenFocusScope)) {
+        // Preserve deliberate navigation, text entry, and restored selection.
+        return;
+      }
+      final preferences = ref.read(settingsPreferencesProvider);
+      final usesTvList =
+          preferences.interfaceMode != InterfaceMode.phone &&
+          MediaQuery.sizeOf(context).width >= 840;
+      final target = usesTvList || _activeArea != _SettingsArea.appearance
+          ? _areaFocusNodes[_activeArea]!
+          : _customizationFocus;
+      if (target.context?.mounted == true && target.canRequestFocus) {
+        requestTvFocusAndReveal(target);
+      }
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   Future<void> _setDirectTorrentEnabled(bool enabled) async {
@@ -1249,20 +1404,19 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
     )();
     if (!mounted) return;
     if (!capability.supported) {
-      await showDialog<void>(
+      await showTetoDialog<void>(
         context: context,
-        builder: (dialogContext) => AlertDialog(
-          icon: const Icon(Icons.devices_other_rounded),
-          title: const LocalizedText('Direct torrent is unavailable'),
-          content: const LocalizedText(
-            'This build supports direct torrent playback and downloads on ARM32 and ARM64 '
-            'Android devices. It is unavailable on this device architecture.',
-          ),
+        builder: (dialogContext) => TetoDialogPanel(
+          icon: Icons.devices_other_rounded,
+          title: 'Direct torrent is unavailable',
+          message:
+              'Direct torrents require the bundled runtime on Windows x64 or a supported ARM32/ARM64 Android device. The runtime is unavailable in this build or could not be initialized.',
           actions: [
-            FilledButton(
-              autofocus: true,
+            TetoPanelAction(
+              label: 'OK',
+              icon: Icons.check_rounded,
+              primary: true,
               onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const LocalizedText('OK'),
             ),
           ],
         ),
@@ -1270,35 +1424,22 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       if (mounted) _directTorrentFocus.requestFocus();
       return;
     }
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showTetoDialog<bool>(
       context: context,
       barrierDismissible: false,
-      builder: (dialogContext) => AlertDialog(
-        icon: const Icon(Icons.public_rounded),
-        title: const LocalizedText('Enable direct peer torrents?'),
-        content: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 620),
-          child: const LocalizedText(
+      builder: (_) => const TetoConfirmationDialog(
+        icon: Icons.public_rounded,
+        title: 'Enable direct peer torrents?',
+        message:
             'This connects directly to public torrent peers without a debrid '
             'account. Your public IP address is visible to peers and trackers, '
             'and selected episode data may upload while you watch or download. '
             'Streaming may use up to 6 GB of temporary storage; offline files '
             'remain until you delete them in Download Manager. Only access '
             'content you are legally allowed to use.',
-          ),
-        ),
-        actions: [
-          TextButton(
-            autofocus: true,
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const LocalizedText('Keep off'),
-          ),
-          FilledButton.icon(
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            icon: const Icon(Icons.public_rounded),
-            label: const LocalizedText('Enable direct peers'),
-          ),
-        ],
+        cancelLabel: 'Keep off',
+        confirmLabel: 'Enable direct peers',
+        confirmIcon: Icons.public_rounded,
       ),
     );
     if (!mounted) return;
@@ -1310,6 +1451,9 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
 
   @override
   void dispose() {
+    _settingsScreenFocusScope.removeListener(_scheduleSettingsFocusRecovery);
+    _settingsScreenFocusScope.dispose();
+    _settingsListFocusScope.removeListener(_scheduleSettingsFocusRecovery);
     _directionalRepeatGate.reset();
     _settingsRevealGeneration++;
     _settingsScrollController.dispose();
@@ -1328,6 +1472,7 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
     }
     _backFocus.dispose();
     _contentFocus.dispose();
+    _keyboardShortcutsFocus.dispose();
     _titleLanguageFocus.dispose();
     _interfaceLanguageFocus.dispose();
     _showTitleStyleFocus.dispose();
@@ -1354,13 +1499,11 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
     _watchTogetherFocus.dispose();
     _mangaReaderFocus.dispose();
     _customizationFocus.dispose();
-    _homeShelvesSectionFocus.dispose();
     _displaySectionFocus.dispose();
     _cardDetailsFocus.dispose();
     _homeNavigationSectionFocus.dispose();
     _featuredHomeContentFocus.dispose();
     _posterMetadataFocus.dispose();
-    _continueWatchingFocus.dispose();
     _navigationSizeFocus.dispose();
     _menuOrderFocus.dispose();
     _inputFeedbackSectionFocus.dispose();
@@ -1377,6 +1520,9 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
     _setupFocus.dispose();
     _calibrationFocus.dispose();
     _diagnosticsFocus.dispose();
+    _experimentalFeaturesFocus.dispose();
+    _testApkFocus.dispose();
+    _backupTransferFocus.dispose();
     _debridConnectFocus.dispose();
     _tokenFocus.dispose();
     _tokenSaveFocus.dispose();
@@ -1499,16 +1645,13 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       TrackingProvider.simkl => _simklFocus,
     };
     FocusNode? target;
-    final shelfNodes = [
-      for (final shelf in ref.read(homeShelfOrderProvider))
-        _shelfFocusNodes[shelf]!,
-    ];
-    final shelfIndex = current == null ? -1 : shelfNodes.indexOf(current);
     final topNavigationNodes = [
       for (final destination in preferences.topNavigationOrder.where(
         (destination) =>
-            preferences.offlineDownloadsEnabled ||
-            destination != TopNavigationDestination.downloads,
+            (FeatureAvailability.manga ||
+                destination != TopNavigationDestination.manga) &&
+            (preferences.offlineDownloadsEnabled ||
+                destination != TopNavigationDestination.downloads),
       ))
         _topNavigationRowFocusNodes[destination]!,
     ];
@@ -1517,7 +1660,9 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
         : topNavigationNodes.indexOf(current);
     final autoPickSourceNodes = [
       for (final value in preferences.autoPickSourcePriority)
-        _autoPickSourceRowFocusNodes[value]!,
+        if (FeatureAvailability.webStreams ||
+            value != AutoPickSourcePriority.web)
+          _autoPickSourceRowFocusNodes[value]!,
     ];
     final autoPickQualityNodes = [
       for (final value in preferences.autoPickQualityPriority)
@@ -1557,12 +1702,12 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
     final leftEdgeNodes = <FocusNode>{
       areaNodes.first,
       ...activeSectionNodes,
-      _homeShelvesSectionFocus,
       _displaySectionFocus,
       _cardDetailsFocus,
       _homeNavigationSectionFocus,
       ...topNavigationNodes,
       _inputFeedbackSectionFocus,
+      _keyboardShortcutsFocus,
       _clickSoundsFocus,
       _closedCaptionsSectionFocus,
       _preferredCaptionsFocus,
@@ -1572,7 +1717,6 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       _playerControlsSectionFocus,
       _media3SurfaceViewFocus,
       _customizationResetFocus,
-      ...shelfNodes,
       _customizationFocus,
       _interfaceLanguageFocus,
       _titleLanguageFocus,
@@ -1615,6 +1759,9 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       _automaticUpdatesFocus,
       _updateChannelFocus,
       _releaseHistoryFocus,
+      _experimentalFeaturesFocus,
+      _testApkFocus,
+      _backupTransferFocus,
       _discordPresenceFocus,
       _discordQrFocus,
       _discordFocus,
@@ -1628,8 +1775,6 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
     if (tvListLayout) {
       leftEdgeNodes.addAll({
         _featuredHomeContentFocus,
-        _posterMetadataFocus,
-        _continueWatchingFocus,
         _webStreamsFocus,
         _directTorrentFocus,
         _dubEpisodeNotificationsFocus,
@@ -1727,29 +1872,10 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
             : null;
         if (target == null) return KeyEventResult.handled;
       }
-    } else if (shelfIndex >= 0) {
-      if (key == LogicalKeyboardKey.arrowUp) {
-        if (shelfIndex > 0) {
-          target = shelfNodes[shelfIndex - 1];
-        } else {
-          target = tvListLayout
-              ? _settingsSectionFocusNodes[_SettingsSection.homeShelves]
-              : _continueWatchingFocus;
-        }
-      }
-      if (key == LogicalKeyboardKey.arrowDown) {
-        if (shelfIndex < shelfNodes.length - 1) {
-          target = shelfNodes[shelfIndex + 1];
-        } else if (tvListLayout) {
-          target = _settingsSectionFocusNodes[_SettingsSection.navigation];
-        } else {
-          return KeyEventResult.handled;
-        }
-      }
     }
 
-    if (areaIndex >= 0 || activeSectionIndex >= 0 || shelfIndex >= 0) {
-      // Settings-area and Home-shelf navigation were handled above.
+    if (areaIndex >= 0 || activeSectionIndex >= 0) {
+      // Settings-area and section navigation were handled above.
     } else if (tvListLayout &&
         key == LogicalKeyboardKey.arrowDown &&
         lastContentSectionIndex >= 0) {
@@ -1766,17 +1892,17 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
         target = _customizationFocus;
       }
       if (key == LogicalKeyboardKey.arrowUp) {
-        target = tvListLayout
-            ? _showTitleStyleFocus
-            : _areaFocusNodes[_SettingsArea.appearance];
+        target = _customizationFocus;
       }
       if (key == LogicalKeyboardKey.arrowDown) {
-        target = _posterMetadataFocus;
+        target = tvListLayout
+            ? _customizationResetFocus
+            : _interfaceLanguageFocus;
       }
     } else if (topNavigationIndex >= 0) {
       if (key == LogicalKeyboardKey.arrowUp) {
         target = topNavigationIndex == 0
-            ? _featuredHomeContentFocus
+            ? _posterMetadataFocus
             : topNavigationNodes[topNavigationIndex - 1];
       }
       if (key == LogicalKeyboardKey.arrowDown) {
@@ -1784,27 +1910,16 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
             ? _inputFeedbackSectionFocus
             : topNavigationNodes[topNavigationIndex + 1];
       }
-    } else if (current == _homeShelvesSectionFocus) {
-      if (key == LogicalKeyboardKey.arrowUp) {
-        target = _areaFocusNodes[_SettingsArea.appearance];
-      }
-      if (key == LogicalKeyboardKey.arrowDown) {
-        target = focusNodeIsMounted(shelfNodes.first)
-            ? shelfNodes.first
-            : _displaySectionFocus;
-      }
     } else if (current == _displaySectionFocus) {
       if (_activeArea == _SettingsArea.appearance) {
         if (key == LogicalKeyboardKey.arrowUp) {
           target = tvListLayout
-              ? _continueWatchingFocus
+              ? _showTitleStyleFocus
               : _customizationResetFocus;
         }
       } else {
         if (key == LogicalKeyboardKey.arrowUp) {
-          target = focusNodeIsMounted(shelfNodes.last)
-              ? shelfNodes.last
-              : _homeShelvesSectionFocus;
+          target = _settingsSectionFocusNodes[_SettingsSection.homeShelves];
         }
         if (key == LogicalKeyboardKey.arrowDown) {
           target = focusNodeIsMounted(_customizationFocus)
@@ -1831,17 +1946,21 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
         target = _featuredHomeContentFocus;
       }
       if (key == LogicalKeyboardKey.arrowDown) {
-        target = _interfaceLanguageFocus;
+        target = _featuredHomeContentFocus;
       }
     } else if (current == _interfaceLanguageFocus) {
-      if (key == LogicalKeyboardKey.arrowUp) target = _customizationFocus;
+      if (key == LogicalKeyboardKey.arrowUp) {
+        target = tvListLayout
+            ? _settingsSectionFocusNodes[_SettingsSection.languageTitles]
+            : _featuredHomeContentFocus;
+      }
       if (key == LogicalKeyboardKey.arrowDown) target = _titleLanguageFocus;
     } else if (current == _titleLanguageFocus) {
       if (key == LogicalKeyboardKey.arrowUp) {
         target = _interfaceLanguageFocus;
       }
       if (key == LogicalKeyboardKey.arrowRight && !tvListLayout) {
-        target = _posterMetadataFocus;
+        target = _settingsSectionFocusNodes[_SettingsSection.homeShelves];
       }
       if (key == LogicalKeyboardKey.arrowDown) {
         target = _showTitleStyleFocus;
@@ -1851,19 +1970,21 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
         target = _titleLanguageFocus;
       }
       if (key == LogicalKeyboardKey.arrowRight && !tvListLayout) {
-        target = _continueWatchingFocus;
+        target = _settingsSectionFocusNodes[_SettingsSection.homeShelves];
       }
       if (key == LogicalKeyboardKey.arrowDown) {
         target = tvListLayout
-            ? _featuredHomeContentFocus
-            : _navigationSizeFocus;
+            ? _settingsSectionFocusNodes[_SettingsSection.inputFeedback]
+            : _customizationResetFocus;
       }
     } else if (current == _navigationSizeFocus) {
       if (key == LogicalKeyboardKey.arrowUp) {
-        target = tvListLayout ? shelfNodes.last : _showTitleStyleFocus;
+        target = tvListLayout
+            ? _settingsSectionFocusNodes[_SettingsSection.homeShelves]
+            : _showTitleStyleFocus;
       }
       if (key == LogicalKeyboardKey.arrowRight && !tvListLayout) {
-        target = _continueWatchingFocus;
+        target = _settingsSectionFocusNodes[_SettingsSection.homeShelves];
       }
       if (key == LogicalKeyboardKey.arrowDown) {
         target = _menuOrderFocus;
@@ -1873,30 +1994,20 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
         target = _navigationSizeFocus;
       }
       if (key == LogicalKeyboardKey.arrowRight && !tvListLayout) {
-        target = _continueWatchingFocus;
+        target = _settingsSectionFocusNodes[_SettingsSection.homeShelves];
       }
       if (key == LogicalKeyboardKey.arrowDown) {
         target = _customizationResetFocus;
       }
     } else if (current == _posterMetadataFocus) {
       if (key == LogicalKeyboardKey.arrowLeft && !tvListLayout) {
-        target = _titleLanguageFocus;
+        target = _featuredHomeContentFocus;
       }
       if (key == LogicalKeyboardKey.arrowUp) {
         target = _featuredHomeContentFocus;
       }
       if (key == LogicalKeyboardKey.arrowDown) {
-        target = _continueWatchingFocus;
-      }
-    } else if (current == _continueWatchingFocus) {
-      if (key == LogicalKeyboardKey.arrowLeft && !tvListLayout) {
-        target = _showTitleStyleFocus;
-      }
-      if (key == LogicalKeyboardKey.arrowUp) {
-        target = _posterMetadataFocus;
-      }
-      if (key == LogicalKeyboardKey.arrowDown) {
-        target = tvListLayout ? _displaySectionFocus : shelfNodes.first;
+        target = _interfaceLanguageFocus;
       }
     } else if (current == _homeNavigationSectionFocus) {
       if (key == LogicalKeyboardKey.arrowUp &&
@@ -1914,7 +2025,7 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
     } else if (current == _inputFeedbackSectionFocus) {
       if (_activeArea == _SettingsArea.appearance && tvListLayout) {
         if (key == LogicalKeyboardKey.arrowUp) {
-          target = _cardDetailsFocus;
+          target = _customizationResetFocus;
         }
       } else if (_activeArea != _SettingsArea.appearance) {
         if (key == LogicalKeyboardKey.arrowUp &&
@@ -1932,7 +2043,7 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       }
     } else if (current == _clickSoundsFocus) {
       if (key == LogicalKeyboardKey.arrowDown && tvListLayout) {
-        target = shelfNodes.first;
+        return KeyEventResult.handled;
       }
     } else if (current == _closedCaptionsSectionFocus) {
       if (key == LogicalKeyboardKey.arrowUp) {
@@ -1953,7 +2064,7 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
             : _closedCaptionsSectionFocus;
       }
       if (key == LogicalKeyboardKey.arrowDown) {
-        target = _preferredCaptionLanguageFocus;
+        target = _playerControlsSectionFocus;
       }
     } else if (current == _preferredCaptionLanguageFocus) {
       if (key == LogicalKeyboardKey.arrowUp) {
@@ -1973,7 +2084,7 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
     } else if (current == _playerControlsSectionFocus) {
       if (key == LogicalKeyboardKey.arrowUp) {
         if (tvListLayout && _activeArea == _SettingsArea.playback) {
-          target = _captionTextSizeFocus;
+          target = _preferredCaptionsFocus;
         } else if (!_expandedCustomizationSections.contains(
           _CustomizationSection.closedCaptions,
         )) {
@@ -1985,16 +2096,17 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
     } else if (current == _customizationResetFocus) {
       if (key == LogicalKeyboardKey.arrowUp) {
         target = _activeArea == _SettingsArea.appearance
-            ? _menuOrderFocus
+            ? tvListLayout
+                  ? _featuredHomeContentFocus
+                  : _showTitleStyleFocus
             : _inputFeedbackSectionFocus;
       }
-      if (key == LogicalKeyboardKey.arrowRight &&
-          !tvListLayout &&
-          _activeArea == _SettingsArea.appearance) {
-        target = _continueWatchingFocus;
-      }
       if (key == LogicalKeyboardKey.arrowDown) {
-        return KeyEventResult.handled;
+        target = _activeArea == _SettingsArea.appearance
+            ? tvListLayout
+                  ? _settingsSectionFocusNodes[_SettingsSection.languageTitles]
+                  : _inputFeedbackSectionFocus
+            : null;
       }
     } else if (current == _debridProviderFocus) {
       if (key == LogicalKeyboardKey.arrowUp) {
@@ -2023,10 +2135,16 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
             : selectedDebridAction;
       }
       if (key == LogicalKeyboardKey.arrowRight && !tvListLayout) {
-        target = _webStreamsFocus;
+        target = FeatureAvailability.webStreams
+            ? _webStreamsFocus
+            : _directTorrentFocus;
       }
       if (key == LogicalKeyboardKey.arrowDown) {
-        target = tvListLayout ? _webStreamsFocus : _debridSortFocus;
+        target = tvListLayout
+            ? (FeatureAvailability.webStreams
+                  ? _webStreamsFocus
+                  : _directTorrentFocus)
+            : _debridSortFocus;
       }
     } else if (current == _webStreamsFocus) {
       if (key == LogicalKeyboardKey.arrowUp) {
@@ -2048,13 +2166,17 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
     } else if (current == _directTorrentFocus) {
       if (key == LogicalKeyboardKey.arrowUp) {
         target = tvListLayout
-            ? _webStreamsFocus
+            ? (FeatureAvailability.webStreams
+                  ? _webStreamsFocus
+                  : _debridStreamsFocus)
             : focusNodeIsMounted(selectedDebridLast)
             ? selectedDebridLast
             : selectedDebridAction;
       }
       if (key == LogicalKeyboardKey.arrowLeft && !tvListLayout) {
-        target = _webStreamsFocus;
+        target = FeatureAvailability.webStreams
+            ? _webStreamsFocus
+            : _debridStreamsFocus;
       }
       if (key == LogicalKeyboardKey.arrowRight && !tvListLayout) {
         target = _marketplaceFocus;
@@ -2069,7 +2191,11 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       if (key == LogicalKeyboardKey.arrowUp) {
         target = tvListLayout ? _marketplaceFocus : _debridStreamsFocus;
       }
-      if (key == LogicalKeyboardKey.arrowDown) target = _sourcePriorityFocus;
+      if (key == LogicalKeyboardKey.arrowDown) {
+        target = FeatureAvailability.webStreams
+            ? _sourcePriorityFocus
+            : _autoPickEnabledFocus;
+      }
     } else if (current == _sourcePriorityFocus) {
       if (key == LogicalKeyboardKey.arrowUp) target = _debridSortFocus;
       if (key == LogicalKeyboardKey.arrowDown) target = _webQualityFocus;
@@ -2077,7 +2203,11 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       if (key == LogicalKeyboardKey.arrowUp) target = _sourcePriorityFocus;
       if (key == LogicalKeyboardKey.arrowDown) target = _autoPickEnabledFocus;
     } else if (current == _autoPickEnabledFocus) {
-      if (key == LogicalKeyboardKey.arrowUp) target = _webQualityFocus;
+      if (key == LogicalKeyboardKey.arrowUp) {
+        target = FeatureAvailability.webStreams
+            ? _webQualityFocus
+            : _debridSortFocus;
+      }
       if (key == LogicalKeyboardKey.arrowDown) {
         target = preferences.autoPickSourceEnabled
             ? _autoPickSourceFocus
@@ -2329,24 +2459,34 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
         target = _diagnosticsFocus;
       }
       if (key == LogicalKeyboardKey.arrowDown) {
-        target = tvListLayout ? _diagnosticsFocus : _automaticUpdatesFocus;
+        target = _automaticUpdatesFocus;
       }
     } else if (current == _diagnosticsFocus) {
       if (key == LogicalKeyboardKey.arrowUp) {
-        target = tvListLayout
-            ? _calibrationFocus
-            : _areaFocusNodes[_SettingsArea.system];
+        target = focusNodeIsMounted(_anonymousUsageCountFocus)
+            ? _anonymousUsageCountFocus
+            : _anonymousCrashReportingFocus;
       }
       if (key == LogicalKeyboardKey.arrowLeft && !tvListLayout) {
         target = _calibrationFocus;
       }
       if (key == LogicalKeyboardKey.arrowDown) {
-        target = _automaticUpdatesFocus;
+        return KeyEventResult.handled;
       }
-    } else if (current == _automaticUpdatesFocus) {
+    } else if (current == _experimentalFeaturesFocus) {
+      if (key == LogicalKeyboardKey.arrowUp) target = _releaseHistoryFocus;
+      if (key == LogicalKeyboardKey.arrowDown) {
+        target = focusNodeIsMounted(_testApkFocus)
+            ? _testApkFocus
+            : _discordQrFocus;
+      }
+    } else if (current == _testApkFocus) {
       if (key == LogicalKeyboardKey.arrowUp) {
-        target = tvListLayout ? _diagnosticsFocus : _setupFocus;
+        target = _experimentalFeaturesFocus;
       }
+      if (key == LogicalKeyboardKey.arrowDown) target = _discordQrFocus;
+    } else if (current == _automaticUpdatesFocus) {
+      if (key == LogicalKeyboardKey.arrowUp) target = _calibrationFocus;
       if (key == LogicalKeyboardKey.arrowRight && !tvListLayout) {
         target = _checkUpdatesFocus;
       }
@@ -2367,7 +2507,9 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       if (key == LogicalKeyboardKey.arrowDown) target = _releaseHistoryFocus;
     } else if (current == _releaseHistoryFocus) {
       if (key == LogicalKeyboardKey.arrowUp) target = _updateChannelFocus;
-      if (key == LogicalKeyboardKey.arrowDown) target = _discordQrFocus;
+      if (key == LogicalKeyboardKey.arrowDown) {
+        target = tvListLayout ? _experimentalFeaturesFocus : _discordQrFocus;
+      }
     } else if (current == _discordPresenceFocus) {
       if (key == LogicalKeyboardKey.arrowUp) {
         target = tvListLayout
@@ -2402,9 +2544,11 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       }
     } else if (current == _discordQrFocus) {
       if (key == LogicalKeyboardKey.arrowUp) {
-        target = ref.read(appUpdateControllerProvider).developerMode
-            ? _releaseHistoryFocus
-            : _checkUpdatesFocus;
+        target = tvListLayout
+            ? (focusNodeIsMounted(_testApkFocus)
+                  ? _testApkFocus
+                  : _experimentalFeaturesFocus)
+            : _releaseHistoryFocus;
       }
       if (key == LogicalKeyboardKey.arrowRight ||
           key == LogicalKeyboardKey.arrowDown) {
@@ -2433,9 +2577,12 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
           key == LogicalKeyboardKey.arrowUp) {
         target = _donationQrFocus;
       }
+      if (key == LogicalKeyboardKey.arrowDown) target = _backupTransferFocus;
+    } else if (current == _backupTransferFocus) {
+      if (key == LogicalKeyboardKey.arrowUp) target = _donateFocus;
       if (key == LogicalKeyboardKey.arrowDown) target = _clearCacheFocus;
     } else if (current == _clearCacheFocus) {
-      if (key == LogicalKeyboardKey.arrowUp) target = _donateFocus;
+      if (key == LogicalKeyboardKey.arrowUp) target = _backupTransferFocus;
       if (key == LogicalKeyboardKey.arrowRight && !tvListLayout) {
         target = _resetAppFocus;
       }
@@ -2444,7 +2591,7 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       }
     } else if (current == _resetAppFocus) {
       if (key == LogicalKeyboardKey.arrowUp) {
-        target = tvListLayout ? _clearCacheFocus : _donateFocus;
+        target = tvListLayout ? _clearCacheFocus : _backupTransferFocus;
       }
       if (key == LogicalKeyboardKey.arrowLeft && !tvListLayout) {
         target = _clearCacheFocus;
@@ -2472,7 +2619,7 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
         if (focusNodeIsMounted(_anonymousUsageCountFocus)) {
           target = _anonymousUsageCountFocus;
         } else {
-          return KeyEventResult.handled;
+          target = _diagnosticsFocus;
         }
       }
     } else if (current == _anonymousUsageCountFocus) {
@@ -2480,7 +2627,7 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
         target = _anonymousCrashReportingFocus;
       }
       if (key == LogicalKeyboardKey.arrowDown) {
-        return KeyEventResult.handled;
+        target = _diagnosticsFocus;
       }
     }
 
@@ -2562,6 +2709,38 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
     return KeyEventResult.handled;
   }
 
+  KeyEventResult _handleSettingsPageKey(FocusNode _, KeyEvent event) {
+    final key = event.logicalKey;
+    // Windows SDL shoulders use the player's media keys. Only reinterpret
+    // those keys for gamepads here; keyboard/remote media controls are not tabs.
+    final gamepad = event.deviceType == ui.KeyEventDeviceType.gamepad;
+    final offset =
+        key == LogicalKeyboardKey.gameButtonLeft1 ||
+            (gamepad && key == LogicalKeyboardKey.mediaRewind)
+        ? -1
+        : key == LogicalKeyboardKey.gameButtonRight1 ||
+              (gamepad && key == LogicalKeyboardKey.mediaFastForward)
+        ? 1
+        : 0;
+    if (offset == 0 || ModalRoute.of(context)?.isCurrent == false) {
+      return KeyEventResult.ignored;
+    }
+    // A held bumper must not race through pages. Consume repeat/up packets
+    // too, including at the first/last tab, without disturbing content focus.
+    if (event is KeyDownEvent) {
+      final index = (_activeArea.index + offset).clamp(
+        0,
+        _SettingsArea.values.length - 1,
+      );
+      final area = _SettingsArea.values[index];
+      if (area != _activeArea) {
+        unawaited(_selectSettingsArea(area));
+        _areaFocusNodes[area]!.requestFocus();
+      }
+    }
+    return KeyEventResult.handled;
+  }
+
   Future<void> _selectSettingsArea(_SettingsArea area) async {
     final changedArea = area != _activeArea;
     if (changedArea) {
@@ -2571,32 +2750,10 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
     if (area == _SettingsArea.accounts) {
       unawaited(ref.read(simklAccountControllerProvider.notifier).load());
     }
-    if (area != _SettingsArea.system) {
-      _systemActivationCount = 0;
-      return;
-    }
-    _systemActivationCount += 1;
-    if (_systemActivationCount < 10) return;
-    _systemActivationCount = 0;
-    final updateState = ref.read(appUpdateControllerProvider);
-    final enabled = !updateState.developerMode;
-    await ref
-        .read(appUpdateControllerProvider.notifier)
-        .setDeveloperMode(enabled);
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: LocalizedText(
-          enabled
-              ? 'Developer mode enabled. Release history and experimental Aniyomi extensions are now available.'
-              : 'Developer mode disabled. Standard update controls remain available.',
-        ),
-      ),
-    );
   }
 
   Future<void> _openMenuOrderDialog() async {
-    await showDialog<void>(
+    await showTetoDialog<void>(
       context: context,
       builder: (dialogContext) => Dialog(
         backgroundColor: Colors.transparent,
@@ -2608,13 +2765,7 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
             return Container(
               width: tvScale ? 470 : 620,
               padding: EdgeInsets.all(tvScale ? 9 : 18),
-              decoration: BoxDecoration(
-                color: context.appPalette.surface,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(
-                  color: context.appPalette.accent.withValues(alpha: .7),
-                ),
-              ),
+              decoration: TetoBoxStyle.decoration(context.appPalette),
               child: ConstrainedBox(
                 constraints: BoxConstraints(
                   maxHeight: MediaQuery.sizeOf(context).height * .78,
@@ -2670,6 +2821,96 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
     if (mounted) _menuOrderFocus.requestFocus();
   }
 
+  Future<void> _openHomeShelvesDialog() async {
+    await showTetoDialog<void>(
+      context: context,
+      builder: (dialogContext) => Dialog(
+        backgroundColor: Colors.transparent,
+        child: Consumer(
+          builder: (context, ref, _) {
+            final enabled = ref.watch(homeShelfPreferencesProvider);
+            final order = ref.watch(homeShelfOrderProvider);
+            final tvScale = _usesTvSettingsScale(context);
+            return Container(
+              width: tvScale ? 500 : 620,
+              padding: EdgeInsets.all(tvScale ? 10 : 18),
+              decoration: TetoBoxStyle.decoration(context.appPalette),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(context).height * .78,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: LocalizedText(
+                            'Home shelves',
+                            style: Theme.of(context).textTheme.titleLarge
+                                ?.copyWith(fontWeight: FontWeight.w800),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Close',
+                          onPressed: () => Navigator.of(dialogContext).pop(),
+                          icon: const Icon(Icons.close_rounded),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    LocalizedText(
+                      'Choose what appears on Home and move favorites toward the top.',
+                      style: TextStyle(color: context.appPalette.mutedText),
+                    ),
+                    SizedBox(height: tvScale ? 8 : 14),
+                    Flexible(
+                      child: SingleChildScrollView(
+                        child: Column(
+                          children: [
+                            for (
+                              var index = 0;
+                              index < order.length;
+                              index++
+                            ) ...[
+                              _HomeShelfRow(
+                                index: index,
+                                total: order.length,
+                                shelf: order[index],
+                                enabled: enabled.contains(order[index]),
+                                focusNode: _shelfFocusNodes[order[index]]!,
+                                autofocus: index == 0,
+                                onToggle: () => ref
+                                    .read(homeShelfPreferencesProvider.notifier)
+                                    .toggle(order[index]),
+                                onMoveUp: () => ref
+                                    .read(homeShelfOrderProvider.notifier)
+                                    .move(order[index], -1),
+                                onMoveDown: () => ref
+                                    .read(homeShelfOrderProvider.notifier)
+                                    .move(order[index], 1),
+                              ),
+                              if (index != order.length - 1)
+                                const SizedBox(height: 6),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+    if (mounted) {
+      _settingsSectionFocusNodes[_SettingsSection.homeShelves]?.requestFocus();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final debrid = ref.watch(realDebridSettingsControllerProvider);
@@ -2680,8 +2921,6 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
     final simkl = ref.watch(simklAccountControllerProvider);
     final localProfiles = ref.watch(localProfilesControllerProvider);
     final titlePreference = ref.watch(titleLanguagePreferenceProvider);
-    final homeShelves = ref.watch(homeShelfPreferencesProvider);
-    final homeShelfOrder = ref.watch(homeShelfOrderProvider);
     final appUpdate = ref.watch(appUpdateControllerProvider);
     final discordPresence = ref.watch(discordPresenceControllerProvider);
     final preferences = ref.watch(settingsPreferencesProvider);
@@ -2711,6 +2950,18 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       child: child,
     );
 
+    Future<void> resetAppearance() async {
+      if (!mounted) return;
+      // Capture the three controllers before the first write can unmount
+      // this screen. A reset should finish even if the user navigates away.
+      final controller = ref.read(settingsPreferencesProvider.notifier);
+      final shelves = ref.read(homeShelfPreferencesProvider.notifier);
+      final order = ref.read(homeShelfOrderProvider.notifier);
+      await controller.resetAppearanceAndNavigation();
+      await shelves.reset();
+      await order.reset();
+    }
+
     Widget customizationPanel(
       Set<_CustomizationSection> visibleSections, {
       required bool showReset,
@@ -2727,6 +2978,7 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       displaySectionFocusNode: _displaySectionFocus,
       homeNavigationSectionFocusNode: _homeNavigationSectionFocus,
       featuredHomeContentFocusNode: _featuredHomeContentFocus,
+      posterMetadataFocusNode: _posterMetadataFocus,
       topNavigationRowFocusNodes: _topNavigationRowFocusNodes,
       inputFeedbackSectionFocusNode: _inputFeedbackSectionFocus,
       closedCaptionsSectionFocusNode: _closedCaptionsSectionFocus,
@@ -2741,22 +2993,10 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       expandedSections: _expandedCustomizationSections,
       onSectionExpandedChanged: _setCustomizationSectionExpanded,
       onOpenThemeStudio: () => context.push(ThemeStudioScreen.routePath),
-      onReset: () async {
-        final controller = ref.read(settingsPreferencesProvider.notifier);
-        await controller.resetAppearanceAndNavigation();
-        await ref.read(homeShelfPreferencesProvider.notifier).reset();
-        await ref.read(homeShelfOrderProvider.notifier).reset();
-      },
+      onReset: resetAppearance,
       visibleSections: visibleSections,
       showReset: showReset,
     );
-
-    Future<void> resetAppearance() async {
-      final controller = ref.read(settingsPreferencesProvider.notifier);
-      await controller.resetAppearanceAndNavigation();
-      await ref.read(homeShelfPreferencesProvider.notifier).reset();
-      await ref.read(homeShelfOrderProvider.notifier).reset();
-    }
 
     Widget offlineDownloadsPanel() => Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2866,20 +3106,21 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
                 .read(settingsPreferencesProvider.notifier)
                 .setShowWatchTogether,
           ),
-          _AppearanceToggleRow(
-            key: const ValueKey('settings-manga-reader-toggle'),
-            label: 'Manga reader',
-            subtitle: preferences.mangaReaderEnabled
-                ? 'Available in navigation with your library, sources, downloads, and reader settings.'
-                : 'Hidden from navigation. Your manga library and downloads stay safely on this device.',
-            icon: Icons.menu_book_rounded,
-            value: preferences.mangaReaderEnabled,
-            focusNode: _mangaReaderFocus,
-            showDivider: true,
-            onChanged: ref
-                .read(settingsPreferencesProvider.notifier)
-                .setMangaReaderEnabled,
-          ),
+          if (FeatureAvailability.manga)
+            _AppearanceToggleRow(
+              key: const ValueKey('settings-manga-reader-toggle'),
+              label: 'Manga reader',
+              subtitle: preferences.mangaReaderEnabled
+                  ? 'Available in navigation with your library, sources, downloads, and reader settings.'
+                  : 'Hidden from navigation. Your manga library and downloads stay safely on this device.',
+              icon: Icons.menu_book_rounded,
+              value: preferences.mangaReaderEnabled,
+              focusNode: _mangaReaderFocus,
+              showDivider: true,
+              onChanged: ref
+                  .read(settingsPreferencesProvider.notifier)
+                  .setMangaReaderEnabled,
+            ),
           offlineDownloadsPanel(),
         ],
       ),
@@ -2947,10 +3188,24 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       key: const ValueKey('settings-card-system-storage'),
       section: _SettingsSection.storageReset,
       subtitle: 'Remove temporary files or return TetoTV to first-time setup.',
-      child: _StorageResetPanel(
-        forceSingleColumn: isTelevision,
-        clearCacheFocusNode: _clearCacheFocus,
-        resetAppFocusNode: _resetAppFocus,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _SettingsPanelActionRow(
+            key: const ValueKey('storage-backup-transfer'),
+            label: 'Backup & transfer',
+            subtitle:
+                'Transfer settings and saved accounts over private Wi-Fi, or use a local file with optional password protection.',
+            icon: Icons.inventory_2_outlined,
+            focusNode: _backupTransferFocus,
+            onPressed: () => context.push(SettingsBackupScreen.routePath),
+          ),
+          _StorageResetPanel(
+            forceSingleColumn: isTelevision,
+            clearCacheFocusNode: _clearCacheFocus,
+            resetAppFocusNode: _resetAppFocus,
+          ),
+        ],
       ),
     );
 
@@ -2968,15 +3223,15 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       key: const ValueKey('settings-card-system-privacy-diagnostics'),
       section: _SettingsSection.privacyDiagnostics,
       subtitle:
-          'Control optional privacy-safe reporting and Beta activity signals.',
+          'Review device health and control optional anonymous reporting.',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           _AppearanceToggleRow(
             key: const ValueKey('settings-anonymous-crash-reports'),
-            label: 'Anonymous crash reports',
+            label: 'Automatic error and crash reports',
             subtitle:
-                'Send a redacted technical report after an unexpected crash.',
+                'Send redacted advanced reports for errors and crashes, with impact-based severity and recent technical history. Repeated errors are rate-limited.',
             icon: Icons.monitor_heart_outlined,
             value: preferences.anonymousCrashReportingEnabled,
             focusNode: _anonymousCrashReportingFocus,
@@ -2999,6 +3254,15 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
                   .read(settingsPreferencesProvider.notifier)
                   .setAnonymousUsageCountEnabled,
             ),
+          _AppearanceActionRow(
+            label: 'Diagnostics',
+            subtitle:
+                'Review system health and export troubleshooting details.',
+            icon: Icons.monitor_heart_rounded,
+            focusNode: _diagnosticsFocus,
+            showDivider: true,
+            onPressed: () => context.push('/settings/diagnostics'),
+          ),
           Padding(
             padding: EdgeInsets.symmetric(
               horizontal: _usesTvSettingsScale(context) ? 10 : 13,
@@ -3006,7 +3270,7 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
             ),
             child: Text(
               context.tr(
-                    'Anonymous crash reports start enabled on new installs and are optional. Existing installs keep their current choice. You can turn them off here or anytime in Settings. Reports contain only the app/build, error type and time, Android version, CPU architecture, device class, and a redacted technical trace. They never include a show, episode, account, device ID, source, or URL.',
+                    'Automatic crash reports start enabled on new installs and are optional. Existing installs keep their current choice. You can turn them off here or anytime in Settings. Every report uses advanced diagnostics: crash details, device capabilities, technical settings, extension details and up to 48 hours of saved technical history. Accounts, credentials, private links, media titles and files are excluded. Fatal crashes are sent after reopening the app when possible.',
                   ) +
                   (showAnonymousUsageCount
                       ? ' ${context.tr('The Beta live count shares only whether TetoTV is active or has an MPV player open. It contains no profile or media details; normal HTTPS delivery and short-lived abuse limits may process an IP address, but the presence record does not store it.')}'
@@ -3022,7 +3286,55 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
       ),
     );
 
-    return TetoTopLevelShell(
+    Widget experimentalOptionsCard() => settingsSectionCard(
+      key: const ValueKey('settings-card-system-experimental'),
+      section: _SettingsSection.experimentalOptions,
+      subtitle: 'Optional unfinished features and advanced build tools.',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _AppearanceToggleRow(
+            key: const ValueKey('settings-experimental-features-toggle'),
+            label: 'Experimental options',
+            subtitle: appUpdate.developerMode
+                ? 'Enabled. Experimental options may be unfinished or unstable.'
+                : 'Turn on to access advanced build tools. These options may be unstable.',
+            icon: Icons.science_outlined,
+            value: appUpdate.developerMode,
+            focusNode: _experimentalFeaturesFocus,
+            onChanged: (enabled) async {
+              await ref
+                  .read(appUpdateControllerProvider.notifier)
+                  .setDeveloperMode(enabled);
+              if (!context.mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: LocalizedText(
+                    enabled
+                        ? 'Experimental options enabled. Advanced build tools are available.'
+                        : 'Experimental options disabled. Standard features remain available.',
+                  ),
+                ),
+              );
+            },
+          ),
+          if (PlatformCapabilities.apkInstallation &&
+              appUpdate.loaded &&
+              appUpdate.developerMode)
+            _SettingsPanelActionRow(
+              key: const ValueKey('settings-test-apk'),
+              label: 'Install test APK',
+              subtitle:
+                  'Enter a Downloader code to download and install a signed TetoTV test build.',
+              icon: Icons.install_mobile_rounded,
+              focusNode: _testApkFocus,
+              onPressed: () => context.push(TestApkScreen.routePath),
+            ),
+        ],
+      ),
+    );
+
+    final shell = TetoTopLevelShell(
       preferences: preferences,
       activeDestination: TopNavigationDestination.settings,
       firstContentFocusNode: collapsibleSettings
@@ -3094,925 +3406,1159 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
         focusNode: _contentFocus,
         canRequestFocus: false,
         onKeyEvent: (node, event) => _handleKey(node, event, layout: layout),
-        child: Column(
+        child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (!layout.usesTvRail) ...[
-              LayoutBuilder(
-                builder: (context, constraints) => Row(
+            Expanded(
+              child: _DesktopSettingsContentWidth(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    if (preferences.interfaceMode == InterfaceMode.phone) ...[
-                      _TvIconButton(
-                        focusNode: _backFocus,
-                        icon: Icons.arrow_back_rounded,
-                        onPressed: () => _returnToPreviousOrHome(context),
+                    if (!layout.usesTvRail) ...[
+                      LayoutBuilder(
+                        builder: (context, constraints) => Row(
+                          children: [
+                            if (preferences.interfaceMode ==
+                                InterfaceMode.phone) ...[
+                              TetoBackButton(
+                                focusNode: _backFocus,
+                                onPressed: () =>
+                                    _returnToPreviousOrHome(context),
+                              ),
+                              SizedBox(
+                                width: constraints.maxWidth < 620 ? 12 : 18,
+                              ),
+                            ],
+                            Expanded(
+                              child: LocalizedText(
+                                'Settings',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.headlineSmall
+                                    ?.copyWith(fontWeight: FontWeight.w700),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Tooltip(
+                              message: 'Secrets stay encrypted on this device',
+                              child: Icon(
+                                Icons.lock_rounded,
+                                size: 18,
+                                color: context.appPalette.secondaryAccent,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
-                      SizedBox(width: constraints.maxWidth < 620 ? 12 : 18),
+                      const SizedBox(height: 12),
                     ],
-                    Expanded(
-                      child: LocalizedText(
-                        'Settings',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.headlineSmall
-                            ?.copyWith(fontWeight: FontWeight.w800),
-                      ),
+                    _SettingsAreaTabs(
+                      selected: _activeArea,
+                      focusNodes: _areaFocusNodes,
+                      autofocusSelected: collapsibleSettings,
+                      onSelected: _selectSettingsArea,
                     ),
-                    const SizedBox(width: 12),
-                    Tooltip(
-                      message: 'Secrets stay encrypted on this device',
-                      child: Icon(
-                        Icons.lock_rounded,
-                        size: 18,
-                        color: context.appPalette.secondaryAccent,
+                    SizedBox(
+                      height: layout.usesTvRail
+                          ? 6
+                          : (_activeArea == _SettingsArea.appearance ? 16 : 12),
+                    ),
+                    if (PlatformCapabilities.windows && !layout.usesTvRail)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 12),
+                        child: _SettingsSearchHeader(
+                          controller: _settingsSearchController,
+                          searchFocusNode: _settingsSearchFocus,
+                          toggleAllFocusNode: _settingsToggleAllFocus,
+                          resultFocusNodes: _settingsSearchResultFocusNodes,
+                          results: _settingsSearchMatches,
+                          resultsVisible: _settingsSearchResultsVisible,
+                          editing: _settingsSearchEditing,
+                          activeArea: _activeArea,
+                          allExpanded: _allActiveSettingsSectionsExpanded,
+                          onChanged: _handleSettingsSearchChanged,
+                          onEditingChanged: _handleSettingsSearchEditingChanged,
+                          onToggleAll: _toggleAllSettingsSections,
+                          onResultSelected: (match) =>
+                              unawaited(_openSettingsSearchMatch(match)),
+                          onExitLeft: layout.focusRail,
+                          onExitRight: _settingsToggleAllFocus.requestFocus,
+                          onExitDown: _exitSettingsSearchHeaderDown,
+                        ),
+                      ),
+                    Expanded(
+                      child: FocusScope(
+                        node: _settingsListFocusScope,
+                        skipTraversal: true,
+                        child: FocusTraversalGroup(
+                          policy: WidgetOrderTraversalPolicy(),
+                          child: Scrollbar(
+                            controller: _settingsScrollController,
+                            thumbVisibility: PlatformCapabilities.windows,
+                            interactive: PlatformCapabilities.windows,
+                            child: ListView(
+                              key: const ValueKey('settings-content-list'),
+                              controller: _settingsScrollController,
+                              scrollCacheExtent: const ScrollCacheExtent.pixels(
+                                5000,
+                              ),
+                              keyboardDismissBehavior:
+                                  ScrollViewKeyboardDismissBehavior.onDrag,
+                              padding: EdgeInsets.only(
+                                bottom:
+                                    MediaQuery.viewInsetsOf(context).bottom +
+                                    (layout.usesTvRail ? 16 : 24),
+                              ),
+                              children: [
+                                if (_activeArea ==
+                                    _SettingsArea.appearance) ...[
+                                  if (!layout.usesTvRail) ...[
+                                    const _SectionHeader(
+                                      icon: Icons.palette_rounded,
+                                      title: 'Appearance & language',
+                                      subtitle:
+                                          'Personalize TetoTV, the Home screen, navigation, and feedback.',
+                                    ),
+                                    const SizedBox(height: 8),
+                                  ],
+                                  _AppearanceSettingsLayout(
+                                    usesTvListLayout: layout.usesTvRail,
+                                    preferences: preferences,
+                                    titlePreference: titlePreference,
+                                    controller: ref.read(
+                                      settingsPreferencesProvider.notifier,
+                                    ),
+                                    themeStudioFocusNode: _customizationFocus,
+                                    interfaceLanguageFocusNode:
+                                        _interfaceLanguageFocus,
+                                    titleLanguageFocusNode: _titleLanguageFocus,
+                                    showTitleStyleFocusNode:
+                                        _showTitleStyleFocus,
+                                    navigationSizeFocusNode:
+                                        _navigationSizeFocus,
+                                    menuOrderFocusNode: _menuOrderFocus,
+                                    resetFocusNode: _customizationResetFocus,
+                                    featuredFocusNode:
+                                        _featuredHomeContentFocus,
+                                    posterMetadataFocusNode:
+                                        _posterMetadataFocus,
+                                    displayOptionsFirstFocusNode:
+                                        _displaySectionFocus,
+                                    cardDetailsFocusNode: _cardDetailsFocus,
+                                    inputFeedbackFirstFocusNode:
+                                        _inputFeedbackSectionFocus,
+                                    keyboardShortcutsFocusNode:
+                                        _keyboardShortcutsFocus,
+                                    clickSoundsFocusNode: _clickSoundsFocus,
+                                    expandedSections: _expandedSettingsSections,
+                                    sectionFocusNodes:
+                                        _settingsSectionFocusNodes,
+                                    onSectionExpandedChanged:
+                                        _setSettingsSectionExpanded,
+                                    onOpenThemeStudio: () => context.push(
+                                      ThemeStudioScreen.routePath,
+                                    ),
+                                    onOpenMenuOrder: _openMenuOrderDialog,
+                                    onOpenHomeShelves: _openHomeShelvesDialog,
+                                    onTitleLanguageChanged: (preference) => ref
+                                        .read(
+                                          titleLanguagePreferenceProvider
+                                              .notifier,
+                                        )
+                                        .setPreference(preference),
+                                    onReset: resetAppearance,
+                                  ),
+                                  SizedBox(height: layout.usesTvRail ? 5 : 10),
+                                ],
+                                if (_activeArea == _SettingsArea.playback) ...[
+                                  if (!layout.usesTvRail) ...[
+                                    const _SectionHeader(
+                                      icon: Icons.play_circle_rounded,
+                                      title: 'Playback & captions',
+                                      subtitle:
+                                          'Tune captions, player behavior, audio, skipping, and seeking.',
+                                    ),
+                                    const SizedBox(height: 8),
+                                  ],
+                                  _SettingsResponsiveColumns(
+                                    forceSingleColumn: layout.usesTvRail,
+                                    left: settingsSectionCard(
+                                      key: const ValueKey(
+                                        'settings-card-playback-captions',
+                                      ),
+                                      section: _SettingsSection.closedCaptions,
+                                      subtitle:
+                                          'Style subtitles for comfortable viewing on every screen.',
+                                      child: _AppearanceActionRow(
+                                        key: const ValueKey(
+                                          'open-caption-studio',
+                                        ),
+                                        label: 'Caption Studio',
+                                        subtitle:
+                                            'Preview caption language, colors, and size before applying.',
+                                        icon: Icons.closed_caption_rounded,
+                                        focusNode: _preferredCaptionsFocus,
+                                        onPressed: () => context.push(
+                                          CaptionStudioScreen.routePath,
+                                        ),
+                                      ),
+                                    ),
+                                    right: settingsSectionCard(
+                                      key: const ValueKey(
+                                        'settings-card-playback-player',
+                                      ),
+                                      section: _SettingsSection.playerControls,
+                                      subtitle:
+                                          'Choose audio, skipping, seeking, and playback behavior.',
+                                      child: customizationPanel(const {
+                                        _CustomizationSection.playerControls,
+                                      }, showReset: false),
+                                    ),
+                                  ),
+                                  SizedBox(height: layout.usesTvRail ? 5 : 10),
+                                ],
+                                if (_activeArea == _SettingsArea.services) ...[
+                                  if (!layout.usesTvRail) ...[
+                                    const _SectionHeader(
+                                      icon: Icons.hub_rounded,
+                                      title: 'Sources & library',
+                                      subtitle:
+                                          'Connect providers and choose how episode sources are found.',
+                                    ),
+                                    const SizedBox(height: 8),
+                                  ],
+                                  _SettingsResponsiveColumns(
+                                    forceSingleColumn: layout.usesTvRail,
+                                    left: _SettingsCardLane(
+                                      children: [
+                                        settingsSectionCard(
+                                          key: const ValueKey(
+                                            'settings-card-services-debrid',
+                                          ),
+                                          section:
+                                              _SettingsSection.debridStreaming,
+                                          subtitle:
+                                              'Choose and securely connect the provider used to resolve streams.',
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.stretch,
+                                            children: [
+                                              _SettingsSelection<DebridService>(
+                                                focusNode: _debridProviderFocus,
+                                                label: 'Debrid provider',
+                                                value:
+                                                    preferences.debridProvider,
+                                                options: [
+                                                  for (final service
+                                                      in DebridService.values)
+                                                    _SettingsOption(
+                                                      value: service,
+                                                      label:
+                                                          service.displayName,
+                                                      detail:
+                                                          switch (service) {
+                                                            DebridService
+                                                                .realDebrid =>
+                                                              debrid
+                                                                  .hasSavedToken,
+                                                            DebridService
+                                                                .torBox =>
+                                                              torBox
+                                                                  .hasSavedToken,
+                                                            DebridService
+                                                                .allDebrid =>
+                                                              allDebrid
+                                                                  .hasSavedToken,
+                                                            DebridService
+                                                                .premiumize =>
+                                                              premiumize
+                                                                  .hasSavedToken,
+                                                          }
+                                                          ? 'Connected'
+                                                          : 'Not connected',
+                                                    ),
+                                                ],
+                                                onSelected: ref
+                                                    .read(
+                                                      settingsPreferencesProvider
+                                                          .notifier,
+                                                    )
+                                                    .setDebridProvider,
+                                                showDivider: true,
+                                              ),
+                                              switch (preferences
+                                                  .debridProvider) {
+                                                DebridService.realDebrid =>
+                                                  _RealDebridPanel(
+                                                    state: debrid,
+                                                    onDisconnect: () => ref
+                                                        .read(
+                                                          realDebridSettingsControllerProvider
+                                                              .notifier,
+                                                        )
+                                                        .disconnect(),
+                                                    onDeviceConnect: () =>
+                                                        context.push(
+                                                          '/pair/realdebrid',
+                                                        ),
+                                                    connectFocusNode:
+                                                        _debridConnectFocus,
+                                                  ),
+                                                DebridService.torBox => _TorBoxPanel(
+                                                  state: torBox,
+                                                  tokenController:
+                                                      _torBoxTokenController,
+                                                  onSave: () async {
+                                                    final saved = await ref
+                                                        .read(
+                                                          torBoxSettingsControllerProvider
+                                                              .notifier,
+                                                        )
+                                                        .saveAndValidate(
+                                                          _torBoxTokenController
+                                                              .text,
+                                                        );
+                                                    if (saved) {
+                                                      _torBoxTokenController
+                                                          .clear();
+                                                    }
+                                                  },
+                                                  onDisconnect: () => ref
+                                                      .read(
+                                                        torBoxSettingsControllerProvider
+                                                            .notifier,
+                                                      )
+                                                      .disconnect(),
+                                                  onDeviceConnect: () async {
+                                                    await context.push(
+                                                      '/pair/torbox',
+                                                    );
+                                                    await ref
+                                                        .read(
+                                                          torBoxSettingsControllerProvider
+                                                              .notifier,
+                                                        )
+                                                        .load();
+                                                  },
+                                                  actionFocusNode:
+                                                      _torBoxActionFocus,
+                                                  tokenFocusNode:
+                                                      _torBoxTokenFocus,
+                                                  saveFocusNode:
+                                                      _torBoxSaveFocus,
+                                                ),
+                                                DebridService.allDebrid => _ApiKeyDebridPanel(
+                                                  title: 'AllDebrid',
+                                                  icon:
+                                                      Icons.cloud_sync_rounded,
+                                                  gradient: [
+                                                    context.appPalette.accent,
+                                                    context
+                                                        .appPalette
+                                                        .secondaryAccent,
+                                                  ],
+                                                  connected:
+                                                      allDebrid.account != null,
+                                                  hasSavedToken:
+                                                      allDebrid.hasSavedToken,
+                                                  connectedLabel: 'PREMIUM',
+                                                  description:
+                                                      allDebrid.account == null
+                                                      ? 'Authorize with AllDebrid PIN, or enter a personal API key.'
+                                                      : 'Connected as ${allDebrid.account!.username}. '
+                                                            'Torrent files resolve through AllDebrid only.',
+                                                  errorMessage:
+                                                      allDebrid.errorMessage,
+                                                  isLoading:
+                                                      allDebrid.isLoading,
+                                                  tokenController:
+                                                      _allDebridTokenController,
+                                                  tokenTitle:
+                                                      'AllDebrid API key',
+                                                  keyboardTitle:
+                                                      'Enter AllDebrid API key',
+                                                  connectLabel:
+                                                      'Connect by PIN',
+                                                  connectIcon:
+                                                      Icons.qr_code_rounded,
+                                                  onSave: () async {
+                                                    final saved = await ref
+                                                        .read(
+                                                          allDebridSettingsControllerProvider
+                                                              .notifier,
+                                                        )
+                                                        .saveAndValidate(
+                                                          _allDebridTokenController
+                                                              .text,
+                                                        );
+                                                    if (saved) {
+                                                      _allDebridTokenController
+                                                          .clear();
+                                                    }
+                                                  },
+                                                  onDisconnect: () => ref
+                                                      .read(
+                                                        allDebridSettingsControllerProvider
+                                                            .notifier,
+                                                      )
+                                                      .disconnect(),
+                                                  onConnect: () async {
+                                                    await context.push(
+                                                      '/pair/alldebrid',
+                                                    );
+                                                    await ref
+                                                        .read(
+                                                          allDebridSettingsControllerProvider
+                                                              .notifier,
+                                                        )
+                                                        .load();
+                                                  },
+                                                  actionFocusNode:
+                                                      _allDebridActionFocus,
+                                                  tokenFocusNode:
+                                                      _allDebridTokenFocus,
+                                                  saveFocusNode:
+                                                      _allDebridSaveFocus,
+                                                ),
+                                                DebridService.premiumize => _ApiKeyDebridPanel(
+                                                  title: 'Premiumize',
+                                                  icon:
+                                                      Icons.cloud_queue_rounded,
+                                                  gradient: [
+                                                    context
+                                                        .appPalette
+                                                        .secondaryAccent,
+                                                    context
+                                                        .appPalette
+                                                        .accentBright,
+                                                  ],
+                                                  connected:
+                                                      premiumize.account !=
+                                                      null,
+                                                  hasSavedToken:
+                                                      premiumize.hasSavedToken,
+                                                  connectedLabel: 'PREMIUM',
+                                                  description:
+                                                      premiumize.account == null
+                                                      ? 'Enter the API key from your Premiumize account page.'
+                                                      : 'Connected as customer '
+                                                            '${premiumize.account!.customerId}. '
+                                                            'Torrent files resolve through Premiumize only.',
+                                                  errorMessage:
+                                                      premiumize.errorMessage,
+                                                  isLoading:
+                                                      premiumize.isLoading,
+                                                  tokenController:
+                                                      _premiumizeTokenController,
+                                                  tokenTitle:
+                                                      'Premiumize API key',
+                                                  keyboardTitle:
+                                                      'Enter Premiumize API key',
+                                                  connectLabel:
+                                                      'Connection help',
+                                                  connectIcon:
+                                                      Icons.key_rounded,
+                                                  onSave: () async {
+                                                    final saved = await ref
+                                                        .read(
+                                                          premiumizeSettingsControllerProvider
+                                                              .notifier,
+                                                        )
+                                                        .saveAndValidate(
+                                                          _premiumizeTokenController
+                                                              .text,
+                                                        );
+                                                    if (saved) {
+                                                      _premiumizeTokenController
+                                                          .clear();
+                                                    }
+                                                  },
+                                                  onDisconnect: () => ref
+                                                      .read(
+                                                        premiumizeSettingsControllerProvider
+                                                            .notifier,
+                                                      )
+                                                      .disconnect(),
+                                                  onConnect: () async {
+                                                    await context.push(
+                                                      '/pair/premiumize',
+                                                    );
+                                                    await ref
+                                                        .read(
+                                                          premiumizeSettingsControllerProvider
+                                                              .notifier,
+                                                        )
+                                                        .load();
+                                                  },
+                                                  actionFocusNode:
+                                                      _premiumizeActionFocus,
+                                                  tokenFocusNode:
+                                                      _premiumizeTokenFocus,
+                                                  saveFocusNode:
+                                                      _premiumizeSaveFocus,
+                                                ),
+                                              },
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    right: _SettingsCardLane(
+                                      children: [
+                                        settingsSectionCard(
+                                          key: const ValueKey(
+                                            'settings-card-services-sources',
+                                          ),
+                                          section: _SettingsSection
+                                              .sourcesStreamOrder,
+                                          subtitle:
+                                              'Choose which source types are searched and how results are ranked.',
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.stretch,
+                                            children: [
+                                              _StreamingSourcesPanel(
+                                                preferences: preferences,
+                                                debridFocusNode:
+                                                    _debridStreamsFocus,
+                                                webFocusNode: _webStreamsFocus,
+                                                directTorrentFocusNode:
+                                                    _directTorrentFocus,
+                                                marketplaceFocusNode:
+                                                    _marketplaceFocus,
+                                                onDebridChanged: ref
+                                                    .read(
+                                                      settingsPreferencesProvider
+                                                          .notifier,
+                                                    )
+                                                    .setDebridStreamsEnabled,
+                                                onWebChanged: ref
+                                                    .read(
+                                                      settingsPreferencesProvider
+                                                          .notifier,
+                                                    )
+                                                    .setWebStreamsEnabled,
+                                                onDirectTorrentChanged:
+                                                    _setDirectTorrentEnabled,
+                                                onMarketplace: () =>
+                                                    context.push(
+                                                      '/settings/marketplace',
+                                                    ),
+                                              ),
+                                              const SizedBox(height: 8),
+                                              _StreamRankingPanel(
+                                                preferences: preferences,
+                                                debridSortFocusNode:
+                                                    _debridSortFocus,
+                                                sourcePriorityFocusNode:
+                                                    _sourcePriorityFocus,
+                                                webQualityFocusNode:
+                                                    _webQualityFocus,
+                                                onDebridSortSelected: ref
+                                                    .read(
+                                                      settingsPreferencesProvider
+                                                          .notifier,
+                                                    )
+                                                    .setDebridStreamSort,
+                                                onSourcePrioritySelected: ref
+                                                    .read(
+                                                      settingsPreferencesProvider
+                                                          .notifier,
+                                                    )
+                                                    .setStreamSourcePriority,
+                                                onWebQualitySelected: ref
+                                                    .read(
+                                                      settingsPreferencesProvider
+                                                          .notifier,
+                                                    )
+                                                    .setWebStreamQuality,
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        if (layout.usesTvRail)
+                                          automaticSourceSelectionCard(),
+                                        if (layout.usesTvRail)
+                                          librariesAndFeaturesCard(),
+                                        if (layout.usesTvRail)
+                                          streamingPrivacyCard(),
+                                      ],
+                                    ),
+                                  ),
+                                  if (!layout.usesTvRail) ...[
+                                    const SizedBox(height: 8),
+                                    automaticSourceSelectionCard(),
+                                    const SizedBox(height: 10),
+                                  ],
+                                ],
+                                if (_activeArea == _SettingsArea.services &&
+                                    !layout.usesTvRail) ...[
+                                  _SettingsResponsiveColumns(
+                                    left: librariesAndFeaturesCard(),
+                                    right: streamingPrivacyCard(),
+                                  ),
+                                  const SizedBox(height: 10),
+                                ],
+                                if (_activeArea == _SettingsArea.accounts) ...[
+                                  if (!layout.usesTvRail) ...[
+                                    const _SectionHeader(
+                                      icon: Icons.sync_alt_rounded,
+                                      title: 'Accounts & activity',
+                                      subtitle:
+                                          'Profiles, anime tracking, notifications, and linked services.',
+                                    ),
+                                    const SizedBox(height: 8),
+                                  ],
+                                  _SettingsResponsiveColumns(
+                                    forceSingleColumn: layout.usesTvRail,
+                                    left: _SettingsCardLane(
+                                      children: [
+                                        settingsSectionCard(
+                                          key: const ValueKey(
+                                            'settings-card-accounts-tracking',
+                                          ),
+                                          section:
+                                              _SettingsSection.animeTracking,
+                                          subtitle:
+                                              'Connect a list provider and keep episode progress synchronized.',
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.stretch,
+                                            children: [
+                                              _SettingsSelection<
+                                                TrackingProvider
+                                              >(
+                                                focusNode:
+                                                    _trackingProviderFocus,
+                                                label: 'Anime-list provider',
+                                                value: preferences
+                                                    .trackingProvider,
+                                                options: [
+                                                  for (final provider
+                                                      in TrackingProvider
+                                                          .values)
+                                                    _SettingsOption(
+                                                      value: provider,
+                                                      label:
+                                                          provider.displayName,
+                                                      detail:
+                                                          tracking.isConnected(
+                                                            provider,
+                                                          )
+                                                          ? 'Connected as ${tracking.usernames[provider]}'
+                                                          : 'Not connected',
+                                                    ),
+                                                ],
+                                                onSelected: ref
+                                                    .read(
+                                                      settingsPreferencesProvider
+                                                          .notifier,
+                                                    )
+                                                    .setTrackingProvider,
+                                                showDivider: true,
+                                              ),
+                                              if (preferences
+                                                      .trackingProvider !=
+                                                  TrackingProvider.simkl)
+                                                _TrackingPanel(
+                                                  provider: preferences
+                                                      .trackingProvider,
+                                                  color: switch (preferences
+                                                      .trackingProvider) {
+                                                    TrackingProvider.anilist =>
+                                                      context
+                                                          .appPalette
+                                                          .accentBright,
+                                                    TrackingProvider
+                                                        .myAnimeList =>
+                                                      const Color(0xFFB41F3D),
+                                                    TrackingProvider.kitsu =>
+                                                      const Color(0xFFFD8320),
+                                                    TrackingProvider.simkl =>
+                                                      const Color(0xFF32C8FF),
+                                                  },
+                                                  description: switch (preferences
+                                                      .trackingProvider) {
+                                                    TrackingProvider.anilist =>
+                                                      'Seasonal discovery, lists, and automatic episode progress.',
+                                                    TrackingProvider
+                                                        .myAnimeList =>
+                                                      'Sync watch progress and MAL statuses automatically.',
+                                                    TrackingProvider.kitsu =>
+                                                      'Sync Kitsu lists, episode progress, and status securely.',
+                                                    TrackingProvider.simkl =>
+                                                      'Sync watch progress and SIMKL statuses automatically.',
+                                                  },
+                                                  username:
+                                                      tracking
+                                                          .usernames[preferences
+                                                          .trackingProvider],
+                                                  error:
+                                                      tracking
+                                                          .errors[preferences
+                                                          .trackingProvider],
+                                                  isLoading: tracking.isLoading,
+                                                  onConnect: () async {
+                                                    await context.push(
+                                                      switch (preferences
+                                                          .trackingProvider) {
+                                                        TrackingProvider
+                                                            .anilist =>
+                                                          '/pair/anilist',
+                                                        TrackingProvider
+                                                            .myAnimeList =>
+                                                          '/pair/myanimelist',
+                                                        TrackingProvider
+                                                            .kitsu =>
+                                                          '/pair/kitsu',
+                                                        TrackingProvider
+                                                            .simkl =>
+                                                          '/pair/simkl',
+                                                      },
+                                                    );
+                                                    await ref
+                                                        .read(
+                                                          trackingAccountsControllerProvider
+                                                              .notifier,
+                                                        )
+                                                        .load();
+                                                  },
+                                                  onDisconnect: () => ref
+                                                      .read(
+                                                        trackingAccountsControllerProvider
+                                                            .notifier,
+                                                      )
+                                                      .disconnect(
+                                                        preferences
+                                                            .trackingProvider,
+                                                      ),
+                                                  onSaveToken: (token) => ref
+                                                      .read(
+                                                        trackingAccountsControllerProvider
+                                                            .notifier,
+                                                      )
+                                                      .save(
+                                                        preferences
+                                                            .trackingProvider,
+                                                        token,
+                                                      ),
+                                                  focusNode: switch (preferences
+                                                      .trackingProvider) {
+                                                    TrackingProvider.anilist =>
+                                                      _anilistFocus,
+                                                    TrackingProvider
+                                                        .myAnimeList =>
+                                                      _malFocus,
+                                                    TrackingProvider.kitsu =>
+                                                      _kitsuFocus,
+                                                    TrackingProvider.simkl =>
+                                                      _simklFocus,
+                                                  },
+                                                  tokenFocusNode:
+                                                      preferences
+                                                              .trackingProvider ==
+                                                          TrackingProvider
+                                                              .anilist
+                                                      ? _anilistTokenFocus
+                                                      : _malTokenFocus,
+                                                  saveFocusNode:
+                                                      preferences
+                                                              .trackingProvider ==
+                                                          TrackingProvider
+                                                              .anilist
+                                                      ? _anilistSaveFocus
+                                                      : _malSaveFocus,
+                                                  allowManualToken:
+                                                      preferences
+                                                          .trackingProvider !=
+                                                      TrackingProvider.kitsu,
+                                                  disconnectFocusNode:
+                                                      _trackingDisconnectFocus,
+                                                ),
+                                              _SimklPanel(
+                                                state: simkl,
+                                                focusNode: _simklFocus,
+                                                onConnect: () async {
+                                                  await context.push(
+                                                    '/pair/simkl',
+                                                  );
+                                                  await ref
+                                                      .read(
+                                                        trackingAccountsControllerProvider
+                                                            .notifier,
+                                                      )
+                                                      .load();
+                                                  await ref
+                                                      .read(
+                                                        simklAccountControllerProvider
+                                                            .notifier,
+                                                      )
+                                                      .load(force: true);
+                                                },
+                                                onDisconnect: () async {
+                                                  await ref
+                                                      .read(
+                                                        trackingAccountsControllerProvider
+                                                            .notifier,
+                                                      )
+                                                      .disconnect(
+                                                        TrackingProvider.simkl,
+                                                      );
+                                                  await ref
+                                                      .read(
+                                                        simklAccountControllerProvider
+                                                            .notifier,
+                                                      )
+                                                      .disconnect();
+                                                },
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        settingsSectionCard(
+                                          key: const ValueKey(
+                                            'settings-card-accounts-profiles',
+                                          ),
+                                          section: _SettingsSection.profiles,
+                                          subtitle:
+                                              'Manage local viewers and their separate preferences.',
+                                          child: _LocalProfilesPanel(
+                                            state: localProfiles,
+                                            focusNode: _localProfilesFocus,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    right: _SettingsCardLane(
+                                      children: [
+                                        settingsSectionCard(
+                                          key: const ValueKey(
+                                            'settings-card-accounts-behavior',
+                                          ),
+                                          section: _SettingsSection
+                                              .progressNotifications,
+                                          subtitle:
+                                              'Choose when progress syncs and which episode alerts appear.',
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.stretch,
+                                            children: [
+                                              _SettingsSelection<
+                                                TrackerUpdateThreshold
+                                              >(
+                                                key: const ValueKey(
+                                                  'settings-tracking-update-threshold',
+                                                ),
+                                                focusNode:
+                                                    _trackingThresholdFocus,
+                                                label:
+                                                    'When to update episode progress',
+                                                value: preferences
+                                                    .trackerUpdateThreshold,
+                                                options: [
+                                                  for (final threshold
+                                                      in TrackerUpdateThreshold
+                                                          .values)
+                                                    _SettingsOption(
+                                                      value: threshold,
+                                                      label:
+                                                          threshold.displayName,
+                                                      detail:
+                                                          threshold.description,
+                                                    ),
+                                                ],
+                                                onSelected: ref
+                                                    .read(
+                                                      settingsPreferencesProvider
+                                                          .notifier,
+                                                    )
+                                                    .setTrackerUpdateThreshold,
+                                                showDivider: true,
+                                              ),
+                                              const _SettingsSupportingText(
+                                                'Watch status and episode progress follow the same timing. '
+                                                'Trackers count the current episode as watched at the selected point.',
+                                              ),
+                                              _AppearanceToggleRow(
+                                                key: const ValueKey(
+                                                  'settings-sub-episode-notifications',
+                                                ),
+                                                label: 'Sub & simulcast alerts',
+                                                subtitle:
+                                                    'Notify when a subtitled or simulcast episode reaches its normal airtime.',
+                                                icon: Icons.subtitles_outlined,
+                                                value: preferences
+                                                    .subEpisodeNotificationsEnabled,
+                                                focusNode:
+                                                    _subEpisodeNotificationsFocus,
+                                                showDivider: true,
+                                                onChanged: ref
+                                                    .read(
+                                                      settingsPreferencesProvider
+                                                          .notifier,
+                                                    )
+                                                    .setSubEpisodeNotificationsEnabled,
+                                              ),
+                                              _AppearanceToggleRow(
+                                                key: const ValueKey(
+                                                  'settings-dub-episode-notifications',
+                                                ),
+                                                label: 'Verified dub alerts',
+                                                subtitle:
+                                                    'Notify only when a dubbed episode has a verified release schedule.',
+                                                icon: Icons
+                                                    .record_voice_over_outlined,
+                                                value: preferences
+                                                    .dubEpisodeNotificationsEnabled,
+                                                focusNode:
+                                                    _dubEpisodeNotificationsFocus,
+                                                onChanged: ref
+                                                    .read(
+                                                      settingsPreferencesProvider
+                                                          .notifier,
+                                                    )
+                                                    .setDubEpisodeNotificationsEnabled,
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        if (layout.usesTvRail)
+                                          discordPresenceCard(),
+                                      ],
+                                    ),
+                                  ),
+                                  if (!layout.usesTvRail)
+                                    const SizedBox(height: 10),
+                                ],
+                                if (_activeArea == _SettingsArea.system) ...[
+                                  if (PlatformCapabilities.windows) ...[
+                                    settingsSectionCard(
+                                      key: const ValueKey(
+                                        'settings-windows-controls',
+                                      ),
+                                      section: _SettingsSection.windowsControls,
+                                      subtitle:
+                                          'Keyboard, interface size and background downloads on this PC.',
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.stretch,
+                                        children: [
+                                          _AppearanceActionRow(
+                                            key: const ValueKey(
+                                              'settings-keyboard-shortcuts',
+                                            ),
+                                            label: 'Keyboard shortcuts',
+                                            focusNode: _keyboardShortcutsFocus,
+                                            subtitle:
+                                                'View, reassign or reset Windows keyboard controls.',
+                                            icon: Icons
+                                                .keyboard_command_key_rounded,
+                                            onPressed: () => context.push(
+                                              KeyboardShortcutsScreen.routePath,
+                                            ),
+                                          ),
+                                          const DesktopPreferencesPanel(),
+                                          const _WindowsControllerHelp(),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(height: 10),
+                                  ],
+                                  if (!layout.usesTvRail) ...[
+                                    const _SectionHeader(
+                                      icon: Icons.settings_rounded,
+                                      title: 'App & support',
+                                      subtitle:
+                                          'Manage this device, updates, diagnostics, privacy, storage, and legal information.',
+                                    ),
+                                    const SizedBox(height: 8),
+                                  ],
+                                  _SettingsResponsiveColumns(
+                                    forceSingleColumn: layout.usesTvRail,
+                                    left: _SettingsCardLane(
+                                      children: [
+                                        settingsSectionCard(
+                                          key: const ValueKey(
+                                            'settings-card-system-support',
+                                          ),
+                                          section:
+                                              _SettingsSection.deviceSupport,
+                                          subtitle:
+                                              'Run setup again or calibrate this device.',
+                                          child: Column(
+                                            children: [
+                                              _AppearanceActionRow(
+                                                key: const ValueKey(
+                                                  'settings-run-setup-again',
+                                                ),
+                                                label: 'Run setup again',
+                                                subtitle:
+                                                    'Change setup method or reconnect your services.',
+                                                icon:
+                                                    Icons.auto_awesome_rounded,
+                                                focusNode: _setupFocus,
+                                                showDivider: true,
+                                                onPressed: () => context.push(
+                                                  SetupMethodScreen
+                                                      .restartLocation,
+                                                ),
+                                              ),
+                                              _AppearanceActionRow(
+                                                label: 'Device calibration',
+                                                subtitle:
+                                                    'Adjust display fit, input, and playback compatibility.',
+                                                icon: Icons.tune_rounded,
+                                                focusNode: _calibrationFocus,
+                                                onPressed: () => context.push(
+                                                  '/settings/device-setup',
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    right: _SettingsCardLane(
+                                      children: [
+                                        settingsSectionCard(
+                                          key: const ValueKey(
+                                            'settings-card-system-updates',
+                                          ),
+                                          section: _SettingsSection.appUpdates,
+                                          subtitle:
+                                              'Stable public releases download directly to this device.',
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.stretch,
+                                            children: [
+                                              _AppUpdatePanel(
+                                                forceSingleColumn: isTelevision,
+                                                state: appUpdate,
+                                                automaticFocusNode:
+                                                    _automaticUpdatesFocus,
+                                                checkFocusNode:
+                                                    _checkUpdatesFocus,
+                                                onToggleAutomatic: () => ref
+                                                    .read(
+                                                      appUpdateControllerProvider
+                                                          .notifier,
+                                                    )
+                                                    .setAutomaticUpdates(
+                                                      !appUpdate
+                                                          .automaticUpdates,
+                                                    ),
+                                                onCheckOrInstall: () {
+                                                  final controller = ref.read(
+                                                    appUpdateControllerProvider
+                                                        .notifier,
+                                                  );
+                                                  if (appUpdate
+                                                          .downloadedPath !=
+                                                      null) {
+                                                    controller
+                                                        .installDownloadedUpdate();
+                                                  } else if (appUpdate.phase ==
+                                                          AppUpdatePhase
+                                                              .available &&
+                                                      appUpdate.release !=
+                                                          null) {
+                                                    controller.downloadUpdate(
+                                                      launchInstaller: true,
+                                                    );
+                                                  } else {
+                                                    controller.checkForUpdates(
+                                                      launchInstaller: true,
+                                                    );
+                                                  }
+                                                },
+                                              ),
+                                              const SizedBox(height: 8),
+                                              _DeveloperUpdatePanel(
+                                                state: appUpdate,
+                                                channelFocusNode:
+                                                    _updateChannelFocus,
+                                                releaseHistoryFocusNode:
+                                                    _releaseHistoryFocus,
+                                                onChannelSelected: ref
+                                                    .read(
+                                                      appUpdateControllerProvider
+                                                          .notifier,
+                                                    )
+                                                    .setUpdateChannel,
+                                                onRefreshHistory: () async {
+                                                  final controller = ref.read(
+                                                    appUpdateControllerProvider
+                                                        .notifier,
+                                                  );
+                                                  await controller
+                                                      .refreshReleaseHistory();
+                                                  if (!mounted) {
+                                                    return const <
+                                                      AppReleaseInfo
+                                                    >[];
+                                                  }
+                                                  return ref
+                                                      .read(
+                                                        appUpdateControllerProvider,
+                                                      )
+                                                      .releaseHistory;
+                                                },
+                                                onReleaseSelected: ref
+                                                    .read(
+                                                      appUpdateControllerProvider
+                                                          .notifier,
+                                                    )
+                                                    .installReleaseFromHistory,
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        if (layout.usesTvRail)
+                                          experimentalOptionsCard(),
+                                        if (layout.usesTvRail) communityCard(),
+                                        if (layout.usesTvRail)
+                                          storageAndResetCard(),
+                                        if (layout.usesTvRail)
+                                          legalNoticesCard(),
+                                        if (layout.usesTvRail)
+                                          privacyAndDiagnosticsCard(),
+                                      ],
+                                    ),
+                                  ),
+                                  if (!layout.usesTvRail)
+                                    const SizedBox(height: 12),
+                                ],
+                                if (_activeArea == _SettingsArea.accounts &&
+                                    !layout.usesTvRail) ...[
+                                  discordPresenceCard(),
+                                  const SizedBox(height: 12),
+                                ],
+                                if (_activeArea == _SettingsArea.system &&
+                                    !layout.usesTvRail) ...[
+                                  _SettingsResponsiveColumns(
+                                    left: communityCard(),
+                                    right: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.stretch,
+                                      children: [
+                                        experimentalOptionsCard(),
+                                        const SizedBox(height: 12),
+                                        storageAndResetCard(),
+                                        const SizedBox(height: 12),
+                                        legalNoticesCard(),
+                                        const SizedBox(height: 12),
+                                        privacyAndDiagnosticsCard(),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
                       ),
                     ),
                   ],
-                ),
-              ),
-              const SizedBox(height: 12),
-            ],
-            _SettingsAreaTabs(
-              selected: _activeArea,
-              focusNodes: _areaFocusNodes,
-              autofocusSelected: collapsibleSettings,
-              onSelected: _selectSettingsArea,
-            ),
-            SizedBox(
-              height: layout.usesTvRail
-                  ? 6
-                  : (_activeArea == _SettingsArea.appearance ? 16 : 12),
-            ),
-            Expanded(
-              child: FocusScope(
-                node: _settingsListFocusScope,
-                skipTraversal: true,
-                child: FocusTraversalGroup(
-                  policy: WidgetOrderTraversalPolicy(),
-                  child: ListView(
-                    key: const ValueKey('settings-content-list'),
-                    controller: _settingsScrollController,
-                    scrollCacheExtent: const ScrollCacheExtent.pixels(5000),
-                    keyboardDismissBehavior:
-                        ScrollViewKeyboardDismissBehavior.onDrag,
-                    padding: EdgeInsets.only(
-                      bottom:
-                          MediaQuery.viewInsetsOf(context).bottom +
-                          (layout.usesTvRail ? 16 : 24),
-                    ),
-                    children: [
-                      if (_activeArea == _SettingsArea.appearance) ...[
-                        if (!layout.usesTvRail) ...[
-                          const _SectionHeader(
-                            icon: Icons.palette_rounded,
-                            title: 'APPEARANCE',
-                            subtitle:
-                                'Personalize TetoTV, the Home screen, navigation, and feedback.',
-                          ),
-                          const SizedBox(height: 8),
-                        ],
-                        _AppearanceSettingsLayout(
-                          usesTvListLayout: layout.usesTvRail,
-                          preferences: preferences,
-                          titlePreference: titlePreference,
-                          homeShelves: homeShelves,
-                          homeShelfOrder: homeShelfOrder,
-                          controller: ref.read(
-                            settingsPreferencesProvider.notifier,
-                          ),
-                          themeStudioFocusNode: _customizationFocus,
-                          interfaceLanguageFocusNode: _interfaceLanguageFocus,
-                          titleLanguageFocusNode: _titleLanguageFocus,
-                          showTitleStyleFocusNode: _showTitleStyleFocus,
-                          navigationSizeFocusNode: _navigationSizeFocus,
-                          menuOrderFocusNode: _menuOrderFocus,
-                          resetFocusNode: _customizationResetFocus,
-                          featuredFocusNode: _featuredHomeContentFocus,
-                          posterMetadataFocusNode: _posterMetadataFocus,
-                          continueWatchingFocusNode: _continueWatchingFocus,
-                          displayOptionsFirstFocusNode: _displaySectionFocus,
-                          cardDetailsFocusNode: _cardDetailsFocus,
-                          inputFeedbackFirstFocusNode:
-                              _inputFeedbackSectionFocus,
-                          clickSoundsFocusNode: _clickSoundsFocus,
-                          shelfFocusNodes: _shelfFocusNodes,
-                          expandedSections: _expandedSettingsSections,
-                          sectionFocusNodes: _settingsSectionFocusNodes,
-                          onSectionExpandedChanged: _setSettingsSectionExpanded,
-                          onOpenThemeStudio: () =>
-                              context.push(ThemeStudioScreen.routePath),
-                          onOpenMenuOrder: _openMenuOrderDialog,
-                          onTitleLanguageChanged: (preference) => ref
-                              .read(titleLanguagePreferenceProvider.notifier)
-                              .setPreference(preference),
-                          onReset: resetAppearance,
-                          onShelfToggle: (shelf) => ref
-                              .read(homeShelfPreferencesProvider.notifier)
-                              .toggle(shelf),
-                          onShelfMove: (shelf, offset) => ref
-                              .read(homeShelfOrderProvider.notifier)
-                              .move(shelf, offset),
-                        ),
-                        SizedBox(height: layout.usesTvRail ? 5 : 10),
-                      ],
-                      if (_activeArea == _SettingsArea.playback) ...[
-                        if (!layout.usesTvRail) ...[
-                          const _SectionHeader(
-                            icon: Icons.play_circle_rounded,
-                            title: 'PLAYBACK',
-                            subtitle:
-                                'Tune captions, player behavior, audio, skipping, and seeking.',
-                          ),
-                          const SizedBox(height: 8),
-                        ],
-                        _SettingsResponsiveColumns(
-                          forceSingleColumn: layout.usesTvRail,
-                          left: settingsSectionCard(
-                            key: const ValueKey(
-                              'settings-card-playback-captions',
-                            ),
-                            section: _SettingsSection.closedCaptions,
-                            subtitle:
-                                'Style subtitles for comfortable viewing on every screen.',
-                            child: customizationPanel(const {
-                              _CustomizationSection.closedCaptions,
-                            }, showReset: false),
-                          ),
-                          right: settingsSectionCard(
-                            key: const ValueKey(
-                              'settings-card-playback-player',
-                            ),
-                            section: _SettingsSection.playerControls,
-                            subtitle:
-                                'Choose audio, skipping, seeking, and playback behavior.',
-                            child: customizationPanel(const {
-                              _CustomizationSection.playerControls,
-                            }, showReset: false),
-                          ),
-                        ),
-                        SizedBox(height: layout.usesTvRail ? 5 : 10),
-                      ],
-                      if (_activeArea == _SettingsArea.services) ...[
-                        if (!layout.usesTvRail) ...[
-                          const _SectionHeader(
-                            icon: Icons.hub_rounded,
-                            title: 'SERVICES',
-                            subtitle:
-                                'Connect providers and choose how episode sources are found.',
-                          ),
-                          const SizedBox(height: 8),
-                        ],
-                        _SettingsResponsiveColumns(
-                          forceSingleColumn: layout.usesTvRail,
-                          left: _SettingsCardLane(
-                            children: [
-                              settingsSectionCard(
-                                key: const ValueKey(
-                                  'settings-card-services-debrid',
-                                ),
-                                section: _SettingsSection.debridStreaming,
-                                subtitle:
-                                    'Choose and securely connect the provider used to resolve streams.',
-                                child: Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: [
-                                    _SettingsSelection<DebridService>(
-                                      focusNode: _debridProviderFocus,
-                                      label: 'Debrid provider',
-                                      value: preferences.debridProvider,
-                                      options: [
-                                        for (final service
-                                            in DebridService.values)
-                                          _SettingsOption(
-                                            value: service,
-                                            label: service.displayName,
-                                            detail:
-                                                switch (service) {
-                                                  DebridService.realDebrid =>
-                                                    debrid.hasSavedToken,
-                                                  DebridService.torBox =>
-                                                    torBox.hasSavedToken,
-                                                  DebridService.allDebrid =>
-                                                    allDebrid.hasSavedToken,
-                                                  DebridService.premiumize =>
-                                                    premiumize.hasSavedToken,
-                                                }
-                                                ? 'Connected'
-                                                : 'Not connected',
-                                          ),
-                                      ],
-                                      onSelected: ref
-                                          .read(
-                                            settingsPreferencesProvider
-                                                .notifier,
-                                          )
-                                          .setDebridProvider,
-                                      showDivider: true,
-                                    ),
-                                    switch (preferences.debridProvider) {
-                                      DebridService.realDebrid =>
-                                        _RealDebridPanel(
-                                          state: debrid,
-                                          onDisconnect: () => ref
-                                              .read(
-                                                realDebridSettingsControllerProvider
-                                                    .notifier,
-                                              )
-                                              .disconnect(),
-                                          onDeviceConnect: () =>
-                                              context.push('/pair/realdebrid'),
-                                          connectFocusNode: _debridConnectFocus,
-                                        ),
-                                      DebridService.torBox => _TorBoxPanel(
-                                        state: torBox,
-                                        tokenController: _torBoxTokenController,
-                                        onSave: () async {
-                                          final saved = await ref
-                                              .read(
-                                                torBoxSettingsControllerProvider
-                                                    .notifier,
-                                              )
-                                              .saveAndValidate(
-                                                _torBoxTokenController.text,
-                                              );
-                                          if (saved) {
-                                            _torBoxTokenController.clear();
-                                          }
-                                        },
-                                        onDisconnect: () => ref
-                                            .read(
-                                              torBoxSettingsControllerProvider
-                                                  .notifier,
-                                            )
-                                            .disconnect(),
-                                        onDeviceConnect: () async {
-                                          await context.push('/pair/torbox');
-                                          await ref
-                                              .read(
-                                                torBoxSettingsControllerProvider
-                                                    .notifier,
-                                              )
-                                              .load();
-                                        },
-                                        actionFocusNode: _torBoxActionFocus,
-                                        tokenFocusNode: _torBoxTokenFocus,
-                                        saveFocusNode: _torBoxSaveFocus,
-                                      ),
-                                      DebridService.allDebrid => _ApiKeyDebridPanel(
-                                        title: 'AllDebrid',
-                                        icon: Icons.cloud_sync_rounded,
-                                        gradient: [
-                                          context.appPalette.accent,
-                                          context.appPalette.secondaryAccent,
-                                        ],
-                                        connected: allDebrid.account != null,
-                                        hasSavedToken: allDebrid.hasSavedToken,
-                                        connectedLabel: 'PREMIUM',
-                                        description: allDebrid.account == null
-                                            ? 'Authorize with AllDebrid PIN, or enter a personal API key.'
-                                            : 'Connected as ${allDebrid.account!.username}. '
-                                                  'Torrent files resolve through AllDebrid only.',
-                                        errorMessage: allDebrid.errorMessage,
-                                        isLoading: allDebrid.isLoading,
-                                        tokenController:
-                                            _allDebridTokenController,
-                                        tokenTitle: 'AllDebrid API key',
-                                        keyboardTitle:
-                                            'Enter AllDebrid API key',
-                                        connectLabel: 'Connect by PIN',
-                                        connectIcon: Icons.qr_code_rounded,
-                                        onSave: () async {
-                                          final saved = await ref
-                                              .read(
-                                                allDebridSettingsControllerProvider
-                                                    .notifier,
-                                              )
-                                              .saveAndValidate(
-                                                _allDebridTokenController.text,
-                                              );
-                                          if (saved) {
-                                            _allDebridTokenController.clear();
-                                          }
-                                        },
-                                        onDisconnect: () => ref
-                                            .read(
-                                              allDebridSettingsControllerProvider
-                                                  .notifier,
-                                            )
-                                            .disconnect(),
-                                        onConnect: () async {
-                                          await context.push('/pair/alldebrid');
-                                          await ref
-                                              .read(
-                                                allDebridSettingsControllerProvider
-                                                    .notifier,
-                                              )
-                                              .load();
-                                        },
-                                        actionFocusNode: _allDebridActionFocus,
-                                        tokenFocusNode: _allDebridTokenFocus,
-                                        saveFocusNode: _allDebridSaveFocus,
-                                      ),
-                                      DebridService.premiumize => _ApiKeyDebridPanel(
-                                        title: 'Premiumize',
-                                        icon: Icons.cloud_queue_rounded,
-                                        gradient: [
-                                          context.appPalette.secondaryAccent,
-                                          context.appPalette.accentBright,
-                                        ],
-                                        connected: premiumize.account != null,
-                                        hasSavedToken: premiumize.hasSavedToken,
-                                        connectedLabel: 'PREMIUM',
-                                        description: premiumize.account == null
-                                            ? 'Enter the API key from your Premiumize account page.'
-                                            : 'Connected as customer '
-                                                  '${premiumize.account!.customerId}. '
-                                                  'Torrent files resolve through Premiumize only.',
-                                        errorMessage: premiumize.errorMessage,
-                                        isLoading: premiumize.isLoading,
-                                        tokenController:
-                                            _premiumizeTokenController,
-                                        tokenTitle: 'Premiumize API key',
-                                        keyboardTitle:
-                                            'Enter Premiumize API key',
-                                        connectLabel: 'Connection help',
-                                        connectIcon: Icons.key_rounded,
-                                        onSave: () async {
-                                          final saved = await ref
-                                              .read(
-                                                premiumizeSettingsControllerProvider
-                                                    .notifier,
-                                              )
-                                              .saveAndValidate(
-                                                _premiumizeTokenController.text,
-                                              );
-                                          if (saved) {
-                                            _premiumizeTokenController.clear();
-                                          }
-                                        },
-                                        onDisconnect: () => ref
-                                            .read(
-                                              premiumizeSettingsControllerProvider
-                                                  .notifier,
-                                            )
-                                            .disconnect(),
-                                        onConnect: () async {
-                                          await context.push(
-                                            '/pair/premiumize',
-                                          );
-                                          await ref
-                                              .read(
-                                                premiumizeSettingsControllerProvider
-                                                    .notifier,
-                                              )
-                                              .load();
-                                        },
-                                        actionFocusNode: _premiumizeActionFocus,
-                                        tokenFocusNode: _premiumizeTokenFocus,
-                                        saveFocusNode: _premiumizeSaveFocus,
-                                      ),
-                                    },
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                          right: _SettingsCardLane(
-                            children: [
-                              settingsSectionCard(
-                                key: const ValueKey(
-                                  'settings-card-services-sources',
-                                ),
-                                section: _SettingsSection.sourcesStreamOrder,
-                                subtitle:
-                                    'Choose which source types are searched and how results are ranked.',
-                                child: Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: [
-                                    _StreamingSourcesPanel(
-                                      preferences: preferences,
-                                      debridFocusNode: _debridStreamsFocus,
-                                      webFocusNode: _webStreamsFocus,
-                                      directTorrentFocusNode:
-                                          _directTorrentFocus,
-                                      marketplaceFocusNode: _marketplaceFocus,
-                                      onDebridChanged: ref
-                                          .read(
-                                            settingsPreferencesProvider
-                                                .notifier,
-                                          )
-                                          .setDebridStreamsEnabled,
-                                      onWebChanged: ref
-                                          .read(
-                                            settingsPreferencesProvider
-                                                .notifier,
-                                          )
-                                          .setWebStreamsEnabled,
-                                      onDirectTorrentChanged:
-                                          _setDirectTorrentEnabled,
-                                      onMarketplace: () =>
-                                          context.push('/settings/marketplace'),
-                                    ),
-                                    const SizedBox(height: 8),
-                                    _StreamRankingPanel(
-                                      preferences: preferences,
-                                      debridSortFocusNode: _debridSortFocus,
-                                      sourcePriorityFocusNode:
-                                          _sourcePriorityFocus,
-                                      webQualityFocusNode: _webQualityFocus,
-                                      onDebridSortSelected: ref
-                                          .read(
-                                            settingsPreferencesProvider
-                                                .notifier,
-                                          )
-                                          .setDebridStreamSort,
-                                      onSourcePrioritySelected: ref
-                                          .read(
-                                            settingsPreferencesProvider
-                                                .notifier,
-                                          )
-                                          .setStreamSourcePriority,
-                                      onWebQualitySelected: ref
-                                          .read(
-                                            settingsPreferencesProvider
-                                                .notifier,
-                                          )
-                                          .setWebStreamQuality,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              if (layout.usesTvRail)
-                                automaticSourceSelectionCard(),
-                              if (layout.usesTvRail) librariesAndFeaturesCard(),
-                              if (layout.usesTvRail) streamingPrivacyCard(),
-                            ],
-                          ),
-                        ),
-                        if (!layout.usesTvRail) ...[
-                          const SizedBox(height: 8),
-                          automaticSourceSelectionCard(),
-                          const SizedBox(height: 10),
-                        ],
-                      ],
-                      if (_activeArea == _SettingsArea.services &&
-                          !layout.usesTvRail) ...[
-                        _SettingsResponsiveColumns(
-                          left: librariesAndFeaturesCard(),
-                          right: streamingPrivacyCard(),
-                        ),
-                        const SizedBox(height: 10),
-                      ],
-                      if (_activeArea == _SettingsArea.accounts) ...[
-                        if (!layout.usesTvRail) ...[
-                          const _SectionHeader(
-                            icon: Icons.sync_alt_rounded,
-                            title: 'ACCOUNTS',
-                            subtitle:
-                                'Profiles, anime tracking, notifications, and linked services.',
-                          ),
-                          const SizedBox(height: 8),
-                        ],
-                        _SettingsResponsiveColumns(
-                          forceSingleColumn: layout.usesTvRail,
-                          left: _SettingsCardLane(
-                            children: [
-                              settingsSectionCard(
-                                key: const ValueKey(
-                                  'settings-card-accounts-tracking',
-                                ),
-                                section: _SettingsSection.animeTracking,
-                                subtitle:
-                                    'Connect a list provider and keep episode progress synchronized.',
-                                child: Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: [
-                                    _SettingsSelection<TrackingProvider>(
-                                      focusNode: _trackingProviderFocus,
-                                      label: 'Anime-list provider',
-                                      value: preferences.trackingProvider,
-                                      options: [
-                                        for (final provider
-                                            in TrackingProvider.values)
-                                          _SettingsOption(
-                                            value: provider,
-                                            label: provider.displayName,
-                                            detail:
-                                                tracking.isConnected(provider)
-                                                ? 'Connected as ${tracking.usernames[provider]}'
-                                                : 'Not connected',
-                                          ),
-                                      ],
-                                      onSelected: ref
-                                          .read(
-                                            settingsPreferencesProvider
-                                                .notifier,
-                                          )
-                                          .setTrackingProvider,
-                                      showDivider: true,
-                                    ),
-                                    if (preferences.trackingProvider !=
-                                        TrackingProvider.simkl)
-                                      _TrackingPanel(
-                                        provider: preferences.trackingProvider,
-                                        color: switch (preferences
-                                            .trackingProvider) {
-                                          TrackingProvider.anilist =>
-                                            context.appPalette.accentBright,
-                                          TrackingProvider.myAnimeList =>
-                                            const Color(0xFFB41F3D),
-                                          TrackingProvider.kitsu => const Color(
-                                            0xFFFD8320,
-                                          ),
-                                          TrackingProvider.simkl => const Color(
-                                            0xFF32C8FF,
-                                          ),
-                                        },
-                                        description: switch (preferences
-                                            .trackingProvider) {
-                                          TrackingProvider.anilist =>
-                                            'Seasonal discovery, lists, and automatic episode progress.',
-                                          TrackingProvider.myAnimeList =>
-                                            'Sync watch progress and MAL statuses automatically.',
-                                          TrackingProvider.kitsu =>
-                                            'Sync Kitsu lists, episode progress, and status securely.',
-                                          TrackingProvider.simkl =>
-                                            'Sync watch progress and SIMKL statuses automatically.',
-                                        },
-                                        username:
-                                            tracking.usernames[preferences
-                                                .trackingProvider],
-                                        error:
-                                            tracking.errors[preferences
-                                                .trackingProvider],
-                                        isLoading: tracking.isLoading,
-                                        onConnect: () async {
-                                          await context.push(switch (preferences
-                                              .trackingProvider) {
-                                            TrackingProvider.anilist =>
-                                              '/pair/anilist',
-                                            TrackingProvider.myAnimeList =>
-                                              '/pair/myanimelist',
-                                            TrackingProvider.kitsu =>
-                                              '/pair/kitsu',
-                                            TrackingProvider.simkl =>
-                                              '/pair/simkl',
-                                          });
-                                          await ref
-                                              .read(
-                                                trackingAccountsControllerProvider
-                                                    .notifier,
-                                              )
-                                              .load();
-                                        },
-                                        onDisconnect: () => ref
-                                            .read(
-                                              trackingAccountsControllerProvider
-                                                  .notifier,
-                                            )
-                                            .disconnect(
-                                              preferences.trackingProvider,
-                                            ),
-                                        onSaveToken: (token) => ref
-                                            .read(
-                                              trackingAccountsControllerProvider
-                                                  .notifier,
-                                            )
-                                            .save(
-                                              preferences.trackingProvider,
-                                              token,
-                                            ),
-                                        focusNode: switch (preferences
-                                            .trackingProvider) {
-                                          TrackingProvider.anilist =>
-                                            _anilistFocus,
-                                          TrackingProvider.myAnimeList =>
-                                            _malFocus,
-                                          TrackingProvider.kitsu => _kitsuFocus,
-                                          TrackingProvider.simkl => _simklFocus,
-                                        },
-                                        tokenFocusNode:
-                                            preferences.trackingProvider ==
-                                                TrackingProvider.anilist
-                                            ? _anilistTokenFocus
-                                            : _malTokenFocus,
-                                        saveFocusNode:
-                                            preferences.trackingProvider ==
-                                                TrackingProvider.anilist
-                                            ? _anilistSaveFocus
-                                            : _malSaveFocus,
-                                        allowManualToken:
-                                            preferences.trackingProvider !=
-                                            TrackingProvider.kitsu,
-                                        disconnectFocusNode:
-                                            _trackingDisconnectFocus,
-                                      ),
-                                    _SimklPanel(
-                                      state: simkl,
-                                      focusNode: _simklFocus,
-                                      onConnect: () async {
-                                        await context.push('/pair/simkl');
-                                        await ref
-                                            .read(
-                                              trackingAccountsControllerProvider
-                                                  .notifier,
-                                            )
-                                            .load();
-                                        await ref
-                                            .read(
-                                              simklAccountControllerProvider
-                                                  .notifier,
-                                            )
-                                            .load(force: true);
-                                      },
-                                      onDisconnect: () async {
-                                        await ref
-                                            .read(
-                                              trackingAccountsControllerProvider
-                                                  .notifier,
-                                            )
-                                            .disconnect(TrackingProvider.simkl);
-                                        await ref
-                                            .read(
-                                              simklAccountControllerProvider
-                                                  .notifier,
-                                            )
-                                            .disconnect();
-                                      },
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              settingsSectionCard(
-                                key: const ValueKey(
-                                  'settings-card-accounts-profiles',
-                                ),
-                                section: _SettingsSection.profiles,
-                                subtitle:
-                                    'Manage local viewers and their separate preferences.',
-                                child: _LocalProfilesPanel(
-                                  state: localProfiles,
-                                  focusNode: _localProfilesFocus,
-                                ),
-                              ),
-                            ],
-                          ),
-                          right: _SettingsCardLane(
-                            children: [
-                              settingsSectionCard(
-                                key: const ValueKey(
-                                  'settings-card-accounts-behavior',
-                                ),
-                                section: _SettingsSection.progressNotifications,
-                                subtitle:
-                                    'Choose when progress syncs and which episode alerts appear.',
-                                child: Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: [
-                                    _SettingsSelection<TrackerUpdateThreshold>(
-                                      key: const ValueKey(
-                                        'settings-tracking-update-threshold',
-                                      ),
-                                      focusNode: _trackingThresholdFocus,
-                                      label: 'When to update episode progress',
-                                      value: preferences.trackerUpdateThreshold,
-                                      options: [
-                                        for (final threshold
-                                            in TrackerUpdateThreshold.values)
-                                          _SettingsOption(
-                                            value: threshold,
-                                            label: threshold.displayName,
-                                            detail: threshold.description,
-                                          ),
-                                      ],
-                                      onSelected: ref
-                                          .read(
-                                            settingsPreferencesProvider
-                                                .notifier,
-                                          )
-                                          .setTrackerUpdateThreshold,
-                                      showDivider: true,
-                                    ),
-                                    const _SettingsSupportingText(
-                                      'Trackers store whole completed episodes, so the '
-                                      'selected percentage marks the current episode watched.',
-                                    ),
-                                    _AppearanceToggleRow(
-                                      key: const ValueKey(
-                                        'settings-sub-episode-notifications',
-                                      ),
-                                      label: 'Sub & simulcast alerts',
-                                      subtitle:
-                                          'Notify when a subtitled or simulcast episode reaches its normal airtime.',
-                                      icon: Icons.subtitles_outlined,
-                                      value: preferences
-                                          .subEpisodeNotificationsEnabled,
-                                      focusNode: _subEpisodeNotificationsFocus,
-                                      showDivider: true,
-                                      onChanged: ref
-                                          .read(
-                                            settingsPreferencesProvider
-                                                .notifier,
-                                          )
-                                          .setSubEpisodeNotificationsEnabled,
-                                    ),
-                                    _AppearanceToggleRow(
-                                      key: const ValueKey(
-                                        'settings-dub-episode-notifications',
-                                      ),
-                                      label: 'Verified dub alerts',
-                                      subtitle:
-                                          'Notify only when a dubbed episode has a verified release schedule.',
-                                      icon: Icons.record_voice_over_outlined,
-                                      value: preferences
-                                          .dubEpisodeNotificationsEnabled,
-                                      focusNode: _dubEpisodeNotificationsFocus,
-                                      onChanged: ref
-                                          .read(
-                                            settingsPreferencesProvider
-                                                .notifier,
-                                          )
-                                          .setDubEpisodeNotificationsEnabled,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              if (layout.usesTvRail) discordPresenceCard(),
-                            ],
-                          ),
-                        ),
-                        if (!layout.usesTvRail) const SizedBox(height: 10),
-                      ],
-                      if (_activeArea == _SettingsArea.system) ...[
-                        if (!layout.usesTvRail) ...[
-                          const _SectionHeader(
-                            icon: Icons.settings_rounded,
-                            title: 'SYSTEM',
-                            subtitle:
-                                'Manage this device, updates, diagnostics, privacy, storage, and legal information.',
-                          ),
-                          const SizedBox(height: 8),
-                        ],
-                        _SettingsResponsiveColumns(
-                          forceSingleColumn: layout.usesTvRail,
-                          left: _SettingsCardLane(
-                            children: [
-                              settingsSectionCard(
-                                key: const ValueKey(
-                                  'settings-card-system-support',
-                                ),
-                                section: _SettingsSection.deviceSupport,
-                                subtitle:
-                                    'Setup, device compatibility, calibration, and diagnostics.',
-                                child: Column(
-                                  children: [
-                                    _AppearanceActionRow(
-                                      label: 'Run setup again',
-                                      subtitle:
-                                          'Change setup method or reconnect your services.',
-                                      icon: Icons.auto_awesome_rounded,
-                                      focusNode: _setupFocus,
-                                      showDivider: true,
-                                      onPressed: () =>
-                                          context.push('/setup/start'),
-                                    ),
-                                    _AppearanceActionRow(
-                                      label: 'Device calibration',
-                                      subtitle:
-                                          'Adjust display fit, input, and playback compatibility.',
-                                      icon: Icons.tune_rounded,
-                                      focusNode: _calibrationFocus,
-                                      showDivider: true,
-                                      onPressed: () => context.push(
-                                        '/settings/device-setup',
-                                      ),
-                                    ),
-                                    _AppearanceActionRow(
-                                      label: 'Diagnostics',
-                                      subtitle:
-                                          'Review system health and export troubleshooting details.',
-                                      icon: Icons.monitor_heart_rounded,
-                                      focusNode: _diagnosticsFocus,
-                                      onPressed: () =>
-                                          context.push('/settings/diagnostics'),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                          right: _SettingsCardLane(
-                            children: [
-                              settingsSectionCard(
-                                key: const ValueKey(
-                                  'settings-card-system-updates',
-                                ),
-                                section: _SettingsSection.appUpdates,
-                                subtitle:
-                                    'Stable public releases download directly to this device.',
-                                child: Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: [
-                                    _AppUpdatePanel(
-                                      forceSingleColumn: isTelevision,
-                                      state: appUpdate,
-                                      automaticFocusNode:
-                                          _automaticUpdatesFocus,
-                                      checkFocusNode: _checkUpdatesFocus,
-                                      onToggleAutomatic: () => ref
-                                          .read(
-                                            appUpdateControllerProvider
-                                                .notifier,
-                                          )
-                                          .setAutomaticUpdates(
-                                            !appUpdate.automaticUpdates,
-                                          ),
-                                      onCheckOrInstall: () {
-                                        final controller = ref.read(
-                                          appUpdateControllerProvider.notifier,
-                                        );
-                                        if (appUpdate.downloadedPath != null) {
-                                          controller.installDownloadedUpdate();
-                                        } else {
-                                          controller.checkForUpdates(
-                                            launchInstaller: true,
-                                          );
-                                        }
-                                      },
-                                    ),
-                                    const SizedBox(height: 8),
-                                    _DeveloperUpdatePanel(
-                                      state: appUpdate,
-                                      channelFocusNode: _updateChannelFocus,
-                                      releaseHistoryFocusNode:
-                                          _releaseHistoryFocus,
-                                      onChannelSelected: ref
-                                          .read(
-                                            appUpdateControllerProvider
-                                                .notifier,
-                                          )
-                                          .setUpdateChannel,
-                                      onRefreshHistory: () async {
-                                        final controller = ref.read(
-                                          appUpdateControllerProvider.notifier,
-                                        );
-                                        await controller
-                                            .refreshReleaseHistory();
-                                        if (!mounted) {
-                                          return const <AppReleaseInfo>[];
-                                        }
-                                        return ref
-                                            .read(appUpdateControllerProvider)
-                                            .releaseHistory;
-                                      },
-                                      onReleaseSelected: ref
-                                          .read(
-                                            appUpdateControllerProvider
-                                                .notifier,
-                                          )
-                                          .installReleaseFromHistory,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              if (layout.usesTvRail) communityCard(),
-                              if (layout.usesTvRail) storageAndResetCard(),
-                              if (layout.usesTvRail) legalNoticesCard(),
-                              if (layout.usesTvRail)
-                                privacyAndDiagnosticsCard(),
-                            ],
-                          ),
-                        ),
-                        if (!layout.usesTvRail) const SizedBox(height: 12),
-                      ],
-                      if (_activeArea == _SettingsArea.accounts &&
-                          !layout.usesTvRail) ...[
-                        discordPresenceCard(),
-                        const SizedBox(height: 12),
-                      ],
-                      if (_activeArea == _SettingsArea.system &&
-                          !layout.usesTvRail) ...[
-                        _SettingsResponsiveColumns(
-                          left: communityCard(),
-                          right: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              storageAndResetCard(),
-                              const SizedBox(height: 12),
-                              legalNoticesCard(),
-                              const SizedBox(height: 12),
-                              privacyAndDiagnosticsCard(),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
                 ),
               ),
             ),
@@ -4020,7 +4566,38 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
         ),
       ),
     );
+    return FocusScope(
+      node: _settingsScreenFocusScope,
+      onKeyEvent: _handleSettingsPageKey,
+      child: PlatformCapabilities.windows
+          ? DesktopInteractionScope(
+              enabled: true,
+              child: Theme(
+                data: Theme.of(
+                  context,
+                ).copyWith(visualDensity: VisualDensity.compact),
+                child: SelectionArea(child: shell),
+              ),
+            )
+          : shell,
+    );
   }
+}
+
+class _DesktopSettingsContentWidth extends StatelessWidget {
+  const _DesktopSettingsContentWidth({required this.child});
+  final Widget child;
+  @override
+  Widget build(BuildContext context) =>
+      DesktopInteractionScope.enabledOf(context)
+      ? Align(
+          alignment: Alignment.topLeft,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 1000),
+            child: child,
+          ),
+        )
+      : child;
 }
 
 class _SettingsAreaTabs extends StatelessWidget {
@@ -4039,16 +4616,48 @@ class _SettingsAreaTabs extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tvScale = _usesTvSettingsScale(context);
+    if (PlatformCapabilities.windows) {
+      return Wrap(
+        key: const ValueKey('windows-settings-tabs'),
+        runSpacing: 4,
+        children: [
+          for (final area in _SettingsArea.values)
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: TextButton.icon(
+                key: ValueKey('settings-area-${area.name}'),
+                focusNode: focusNodes[area],
+                autofocus: autofocusSelected && area == selected,
+                onPressed: () => onSelected(area),
+                icon: Icon(area.icon, size: 17),
+                label: Text(
+                  context.tr(area.label),
+                  style: const TextStyle(fontSize: 13),
+                ),
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
+                  ),
+                  foregroundColor: selected == area
+                      ? context.appPalette.accentBright
+                      : context.appPalette.mutedText,
+                  backgroundColor: selected == area
+                      ? context.appPalette.accent.withValues(alpha: .12)
+                      : null,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      );
+    }
 
     Widget tab(_SettingsArea area, {required bool compact}) {
       final active = area == selected;
-      final label = switch (area) {
-        _SettingsArea.appearance => 'Appearance',
-        _SettingsArea.playback => 'Playback',
-        _SettingsArea.services => 'Services',
-        _SettingsArea.accounts => 'Accounts',
-        _SettingsArea.system => 'System',
-      };
+      final label = area.label;
       return TvFocusable(
         key: ValueKey('settings-area-${area.name}'),
         focusNode: focusNodes[area],
@@ -4068,6 +4677,18 @@ class _SettingsAreaTabs extends StatelessWidget {
             vertical: compact ? 10 : (tvScale ? 4 : 10),
           ),
           decoration: BoxDecoration(
+            gradient: active
+                ? LinearGradient(
+                    begin: Alignment.bottomCenter,
+                    end: Alignment.topCenter,
+                    colors: [
+                      context.appPalette.accent.withValues(alpha: .34),
+                      context.appPalette.accent.withValues(alpha: .12),
+                      Colors.transparent,
+                    ],
+                    stops: const [0, .56, 1],
+                  )
+                : null,
             border: Border(
               bottom: BorderSide(
                 color: active
@@ -4631,7 +5252,7 @@ class _SettingsResponsiveColumns extends StatelessWidget {
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
-      if (forceSingleColumn) {
+      if (forceSingleColumn || DesktopInteractionScope.enabledOf(context)) {
         return _SettingsCardLane(children: [left, right]);
       }
       if (constraints.maxWidth < _breakpoint) {
@@ -4743,15 +5364,11 @@ class _SettingsCardFrame extends StatelessWidget {
           ),
         ],
         SizedBox(height: tvScale ? 5 : 10),
-        DecoratedBox(
+        SizedBox(
+          width: double.infinity,
           key: section == null
               ? null
               : ValueKey('settings-section-content-${section!.slug}'),
-          decoration: BoxDecoration(
-            color: context.appPalette.surface.withValues(alpha: .35),
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: _settingsBorderColor(context, .14)),
-          ),
           child: _SettingsCardScope(child: child),
         ),
       ],
@@ -4841,8 +5458,6 @@ class _AppearanceSettingsLayout extends StatelessWidget {
     required this.usesTvListLayout,
     required this.preferences,
     required this.titlePreference,
-    required this.homeShelves,
-    required this.homeShelfOrder,
     required this.controller,
     required this.themeStudioFocusNode,
     required this.interfaceLanguageFocusNode,
@@ -4853,28 +5468,24 @@ class _AppearanceSettingsLayout extends StatelessWidget {
     required this.resetFocusNode,
     required this.featuredFocusNode,
     required this.posterMetadataFocusNode,
-    required this.continueWatchingFocusNode,
     required this.displayOptionsFirstFocusNode,
     required this.cardDetailsFocusNode,
     required this.inputFeedbackFirstFocusNode,
+    required this.keyboardShortcutsFocusNode,
     required this.clickSoundsFocusNode,
-    required this.shelfFocusNodes,
     required this.expandedSections,
     required this.sectionFocusNodes,
     required this.onSectionExpandedChanged,
     required this.onOpenThemeStudio,
     required this.onOpenMenuOrder,
+    required this.onOpenHomeShelves,
     required this.onTitleLanguageChanged,
     required this.onReset,
-    required this.onShelfToggle,
-    required this.onShelfMove,
   });
 
   final bool usesTvListLayout;
   final SettingsPreferences preferences;
   final TitleLanguagePreference titlePreference;
-  final Set<HomeShelf> homeShelves;
-  final List<HomeShelf> homeShelfOrder;
   final SettingsPreferencesController controller;
   final FocusNode themeStudioFocusNode;
   final FocusNode interfaceLanguageFocusNode;
@@ -4885,22 +5496,20 @@ class _AppearanceSettingsLayout extends StatelessWidget {
   final FocusNode resetFocusNode;
   final FocusNode featuredFocusNode;
   final FocusNode posterMetadataFocusNode;
-  final FocusNode continueWatchingFocusNode;
   final FocusNode displayOptionsFirstFocusNode;
   final FocusNode cardDetailsFocusNode;
   final FocusNode inputFeedbackFirstFocusNode;
+  final FocusNode keyboardShortcutsFocusNode;
   final FocusNode clickSoundsFocusNode;
-  final Map<HomeShelf, FocusNode> shelfFocusNodes;
   final Set<_SettingsSection> expandedSections;
   final Map<_SettingsSection, FocusNode> sectionFocusNodes;
   final void Function(_SettingsSection section, bool expanded)
   onSectionExpandedChanged;
   final VoidCallback onOpenThemeStudio;
   final VoidCallback onOpenMenuOrder;
+  final VoidCallback onOpenHomeShelves;
   final ValueChanged<TitleLanguagePreference> onTitleLanguageChanged;
   final VoidCallback onReset;
-  final ValueChanged<HomeShelf> onShelfToggle;
-  final void Function(HomeShelf shelf, int offset) onShelfMove;
 
   @override
   Widget build(BuildContext context) {
@@ -4932,6 +5541,7 @@ class _AppearanceSettingsLayout extends StatelessWidget {
       key: const ValueKey('appearance-theme-display-card'),
       section: _SettingsSection.themeDisplay,
       title: 'Theme & display',
+      subtitle: 'Colors, screen layout, and home navigation.',
       collapsible: usesTvListLayout,
       expanded: expandedSections.contains(_SettingsSection.themeDisplay),
       focusNode: sectionFocusNodes[_SettingsSection.themeDisplay],
@@ -4950,6 +5560,39 @@ class _AppearanceSettingsLayout extends StatelessWidget {
           showDivider: true,
           onPressed: onOpenThemeStudio,
         ),
+        _AppearanceActionRow(
+          key: const ValueKey('open-display-studio'),
+          label: 'Display Studio',
+          subtitle:
+              'Preview size, layout, cards, and navigation before applying.',
+          icon: Icons.tune_rounded,
+          focusNode: featuredFocusNode,
+          showDivider: true,
+          onPressed: () => context.push(DisplayStudioScreen.routePath),
+        ),
+        _AppearanceActionRow(
+          key: const ValueKey('settings-appearance-reset'),
+          label: 'Reset appearance and navigation',
+          icon: Icons.refresh_rounded,
+          focusNode: resetFocusNode,
+          showChevron: false,
+          destructive: true,
+          onPressed: onReset,
+        ),
+      ],
+    );
+
+    final languageAndTitles = _AppearanceCard(
+      key: const ValueKey('appearance-language-titles-card'),
+      section: _SettingsSection.languageTitles,
+      title: 'Language & titles',
+      subtitle: 'Choose the app language and how show names appear.',
+      collapsible: usesTvListLayout,
+      expanded: expandedSections.contains(_SettingsSection.languageTitles),
+      focusNode: sectionFocusNodes[_SettingsSection.languageTitles],
+      onExpandedChanged: (expanded) =>
+          onSectionExpandedChanged(_SettingsSection.languageTitles, expanded),
+      children: [
         _AppearanceSelectionRow<AppLanguage>(
           key: const ValueKey('settings-app-language'),
           label: 'App language',
@@ -5001,221 +5644,31 @@ class _AppearanceSettingsLayout extends StatelessWidget {
       ],
     );
 
-    final navigation = _AppearanceCard(
-      key: const ValueKey('appearance-navigation-card'),
-      section: _SettingsSection.navigation,
-      title: 'Navigation',
-      collapsible: usesTvListLayout,
-      expanded: expandedSections.contains(_SettingsSection.navigation),
-      focusNode: sectionFocusNodes[_SettingsSection.navigation],
-      onExpandedChanged: (expanded) =>
-          onSectionExpandedChanged(_SettingsSection.navigation, expanded),
-      children: [
-        _AppearanceSelectionRow<NavigationChromeSize>(
-          key: const ValueKey('settings-appearance-navigation-size'),
-          label: 'Navigation size',
-          icon: Icons.open_with_rounded,
-          value: preferences.navigationChromeSize,
-          valueLabel: preferences.navigationChromeSize.displayName,
-          focusNode: navigationSizeFocusNode,
-          options: [
-            for (final size in NavigationChromeSize.values)
-              _SettingsOption(value: size, label: size.displayName),
-          ],
-          onSelected: controller.setNavigationChromeSize,
-          showDivider: true,
-        ),
-        _AppearanceActionRow(
-          key: const ValueKey('settings-appearance-menu-order'),
-          label: 'Menu order',
-          value: 'Customize',
-          icon: Icons.menu_rounded,
-          focusNode: menuOrderFocusNode,
-          showDivider: true,
-          onPressed: onOpenMenuOrder,
-        ),
-        _AppearanceActionRow(
-          key: const ValueKey('settings-appearance-reset'),
-          label: 'Reset appearance and navigation',
-          icon: Icons.refresh_rounded,
-          focusNode: resetFocusNode,
-          showChevron: false,
-          destructive: true,
-          onPressed: onReset,
-        ),
-      ],
-    );
-
-    final homeScreen = _AppearanceCard(
-      key: const ValueKey('appearance-home-screen-card'),
-      section: _SettingsSection.homeScreen,
-      title: 'Home screen',
-      collapsible: usesTvListLayout,
-      expanded: expandedSections.contains(_SettingsSection.homeScreen),
-      focusNode: sectionFocusNodes[_SettingsSection.homeScreen],
-      onExpandedChanged: (expanded) =>
-          onSectionExpandedChanged(_SettingsSection.homeScreen, expanded),
-      children: [
-        _AppearanceToggleRow(
-          key: const ValueKey('settings-appearance-featured-hero'),
-          label: 'Featured hero',
-          icon: Icons.star_border_rounded,
-          value: preferences.showHero,
-          focusNode: featuredFocusNode,
-          showDivider: true,
-          onChanged: controller.setShowHero,
-        ),
-        _AppearanceToggleRow(
-          key: const ValueKey('settings-appearance-poster-metadata'),
-          label: 'Poster metadata',
-          icon: Icons.info_outline_rounded,
-          value: preferences.showPosterMetadata,
-          focusNode: posterMetadataFocusNode,
-          showDivider: true,
-          onChanged: controller.setShowPosterMetadata,
-        ),
-        _AppearanceToggleRow(
-          key: const ValueKey('settings-appearance-continue-watching'),
-          label: 'Continue watching',
-          icon: Icons.history_rounded,
-          value: homeShelves.contains(HomeShelf.tracking),
-          focusNode: continueWatchingFocusNode,
-          onChanged: (_) => onShelfToggle(HomeShelf.tracking),
-        ),
-      ],
-    );
-
-    final displayOptions = _AppearanceCard(
-      key: const ValueKey('appearance-display-options-card'),
-      section: _SettingsSection.displayOptions,
-      title: 'Display options',
-      collapsible: usesTvListLayout,
-      expanded: expandedSections.contains(_SettingsSection.displayOptions),
-      focusNode: sectionFocusNodes[_SettingsSection.displayOptions],
-      onExpandedChanged: (expanded) =>
-          onSectionExpandedChanged(_SettingsSection.displayOptions, expanded),
-      children: [
-        _AppearanceSelectionRow<double>(
-          label: 'Interface scale',
-          icon: Icons.zoom_out_map_rounded,
-          value: preferences.interfaceScale,
-          valueLabel: '${(preferences.interfaceScale * 100).round()}%',
-          focusNode: displayOptionsFirstFocusNode,
-          options: [
-            for (final option in const [
-              (.8, '80%'),
-              (.9, '90%'),
-              (1.0, '100%'),
-              (1.1, '110%'),
-              (1.2, '120%'),
-            ])
-              _SettingsOption(value: option.$1, label: option.$2),
-          ],
-          showDivider: true,
-          onSelected: controller.setInterfaceScale,
-        ),
-        _AppearanceSelectionRow<ContentDensity>(
-          label: 'Content density',
-          icon: Icons.view_compact_alt_rounded,
-          value: preferences.contentDensity,
-          valueLabel: preferences.contentDensity.displayName,
-          options: [
-            for (final density in ContentDensity.values)
-              _SettingsOption(value: density, label: density.displayName),
-          ],
-          showDivider: true,
-          onSelected: controller.setContentDensity,
-        ),
-        _AppearanceSelectionRow<double>(
-          label: 'Thumbnail size',
-          icon: Icons.photo_size_select_large_rounded,
-          value: preferences.thumbnailScale,
-          valueLabel: switch (preferences.thumbnailScale) {
-            <= .9 => 'Small',
-            >= 1.1 => 'Large',
-            _ => 'Medium',
-          },
-          options: [
-            for (final option in const [
-              (.85, 'Small'),
-              (1.0, 'Medium'),
-              (1.15, 'Large'),
-            ])
-              _SettingsOption(value: option.$1, label: option.$2),
-          ],
-          showDivider: true,
-          onSelected: controller.setThumbnailScale,
-        ),
-        _AppearanceSelectionRow<HomeLayout>(
-          label: 'Layout style',
-          icon: Icons.dashboard_customize_rounded,
-          value: preferences.homeLayout,
-          valueLabel: preferences.homeLayout.displayName,
-          options: [
-            for (final layout in HomeLayout.values)
-              _SettingsOption(value: layout, label: layout.displayName),
-          ],
-          showDivider: true,
-          onSelected: controller.setHomeLayout,
-        ),
-        _AppearanceSelectionRow<LandingPage>(
-          label: 'Default landing page',
-          icon: Icons.home_work_outlined,
-          value: preferences.defaultLandingPage,
-          valueLabel: preferences.defaultLandingPage.displayName,
-          options: [
-            for (final page in LandingPage.values.where(
-              (page) => switch (page) {
-                LandingPage.home => true,
-                LandingPage.search => preferences.showSearch,
-                LandingPage.myList => preferences.showMyList,
-                LandingPage.discover => preferences.showDiscover,
-                LandingPage.calendar => preferences.showCalendar,
-              },
-            ))
-              _SettingsOption(
-                value: page,
-                label: page.displayName,
-                detail: page.route,
-              ),
-          ],
-          showDivider: true,
-          onSelected: controller.setDefaultLandingPage,
-        ),
-        _AppearanceToggleRow(
-          label: 'Card details',
-          subtitle: 'Show supporting text beneath posters and media cards.',
-          icon: Icons.subtitles_outlined,
-          value: preferences.showCardSubtitles,
-          focusNode: cardDetailsFocusNode,
-          onChanged: controller.setShowCardSubtitles,
-        ),
-      ],
-    );
-
     final inputAndFeedback = _AppearanceCard(
       key: const ValueKey('appearance-input-feedback-card'),
       section: _SettingsSection.inputFeedback,
       title: 'Input & feedback',
+      subtitle: 'Keyboard, navigation sounds, and click feedback.',
       collapsible: usesTvListLayout,
       expanded: expandedSections.contains(_SettingsSection.inputFeedback),
       focusNode: sectionFocusNodes[_SettingsSection.inputFeedback],
       onExpandedChanged: (expanded) =>
           onSectionExpandedChanged(_SettingsSection.inputFeedback, expanded),
       children: [
-        _AppearanceSelectionRow<bool>(
-          label: 'On-screen keyboard',
-          icon: Icons.keyboard_alt_outlined,
-          value: preferences.useBuiltInKeyboard,
-          valueLabel: preferences.useBuiltInKeyboard ? 'Built-in' : 'Device',
-          focusNode: inputFeedbackFirstFocusNode,
-          options: const [
-            _SettingsOption(value: true, label: 'Built-in'),
-            _SettingsOption(value: false, label: 'Device keyboard'),
-          ],
-          showDivider: true,
-          onSelected: controller.setUseBuiltInKeyboard,
-        ),
+        if (!PlatformCapabilities.windows)
+          _AppearanceSelectionRow<bool>(
+            label: 'On-screen keyboard',
+            icon: Icons.keyboard_alt_outlined,
+            value: preferences.useBuiltInKeyboard,
+            valueLabel: preferences.useBuiltInKeyboard ? 'Built-in' : 'Device',
+            focusNode: inputFeedbackFirstFocusNode,
+            options: const [
+              _SettingsOption(value: true, label: 'Built-in'),
+              _SettingsOption(value: false, label: 'Device keyboard'),
+            ],
+            showDivider: true,
+            onSelected: controller.setUseBuiltInKeyboard,
+          ),
         _AppearanceToggleRow(
           label: 'Navigation sounds',
           subtitle: 'Play feedback while moving between controls.',
@@ -5235,44 +5688,9 @@ class _AppearanceSettingsLayout extends StatelessWidget {
       ],
     );
 
-    final homeShelvesPanel = _AppearanceCard(
-      key: const ValueKey('appearance-home-shelves-card'),
-      section: _SettingsSection.homeShelves,
-      title: 'Home shelves',
-      subtitle:
-          'Choose what appears on Home and move favorites toward the top.',
-      collapsible: usesTvListLayout,
-      expanded: expandedSections.contains(_SettingsSection.homeShelves),
-      focusNode: sectionFocusNodes[_SettingsSection.homeShelves],
-      onExpandedChanged: (expanded) =>
-          onSectionExpandedChanged(_SettingsSection.homeShelves, expanded),
-      children: [
-        for (var index = 0; index < homeShelfOrder.length; index++) ...[
-          _HomeShelfRow(
-            index: index,
-            total: homeShelfOrder.length,
-            shelf: homeShelfOrder[index],
-            enabled: homeShelves.contains(homeShelfOrder[index]),
-            focusNode: shelfFocusNodes[homeShelfOrder[index]]!,
-            onToggle: () => onShelfToggle(homeShelfOrder[index]),
-            onMoveUp: () => onShelfMove(homeShelfOrder[index], -1),
-            onMoveDown: () => onShelfMove(homeShelfOrder[index], 1),
-          ),
-          if (index != homeShelfOrder.length - 1) const SizedBox(height: 6),
-        ],
-      ],
-    );
-
     if (usesTvListLayout) {
       return _SettingsCardLane(
-        children: [
-          themeAndDisplay,
-          homeScreen,
-          displayOptions,
-          inputAndFeedback,
-          homeShelvesPanel,
-          navigation,
-        ],
+        children: [themeAndDisplay, languageAndTitles, inputAndFeedback],
       );
     }
 
@@ -5285,24 +5703,16 @@ class _AppearanceSettingsLayout extends StatelessWidget {
           gap: 20,
           left: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [themeAndDisplay, const SizedBox(height: 18), navigation],
-          ),
-          right: homeScreen,
-        ),
-        const SizedBox(height: 12),
-        _SettingsResponsiveColumns(
-          leftFlex: 51,
-          rightFlex: 49,
-          gap: 20,
-          left: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              displayOptions,
-              const SizedBox(height: 12),
-              inputAndFeedback,
+              themeAndDisplay,
+              const SizedBox(height: 18),
+              languageAndTitles,
             ],
           ),
-          right: homeShelvesPanel,
+          right: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [inputAndFeedback],
+          ),
         ),
       ],
     );
@@ -5358,8 +5768,14 @@ class _AppearanceCardTitle extends StatelessWidget {
       title,
       style: TextStyle(
         color: _settingsPrimaryText(context),
-        fontSize: tvScale ? 18 : 16,
-        fontWeight: FontWeight.w800,
+        fontSize: DesktopInteractionScope.enabledOf(context)
+            ? 15
+            : tvScale
+            ? 18
+            : 16,
+        fontWeight: DesktopInteractionScope.enabledOf(context)
+            ? FontWeight.w700
+            : FontWeight.w800,
       ),
     );
   }
@@ -5404,14 +5820,17 @@ class _AppearanceActionRowState extends State<_AppearanceActionRow> {
 
   @override
   Widget build(BuildContext context) {
+    final desktop = DesktopInteractionScope.enabledOf(context);
     final mediaSize = MediaQuery.sizeOf(context);
     final tvScale =
-        mediaSize.width >= 900 && mediaSize.width > mediaSize.height;
+        !desktop &&
+        mediaSize.width >= 900 &&
+        mediaSize.width > mediaSize.height;
     return Padding(
       // The TV focus ring and glow render outside the option bounds. Keep a
       // small lane around every row so the selected outline remains visually
       // separate from the options immediately above and below it.
-      padding: EdgeInsets.symmetric(vertical: tvScale ? 3 : 0),
+      padding: EdgeInsets.symmetric(vertical: widget.showDivider ? 5 : 4),
       child: TvFocusable(
         focusNode: widget.focusNode,
         autofocus: widget.autofocus,
@@ -5420,24 +5839,37 @@ class _AppearanceActionRowState extends State<_AppearanceActionRow> {
         },
         onPressed: widget.onPressed,
         focusScale: 1.005,
-        borderRadius: BorderRadius.circular(7),
+        borderRadius: BorderRadius.circular(TetoBoxStyle.radius),
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 100),
-          constraints: BoxConstraints(minHeight: tvScale ? 48 : 64),
+          constraints: BoxConstraints(
+            minHeight: desktop
+                ? 44
+                : tvScale
+                ? 48
+                : 64,
+          ),
           padding: EdgeInsets.symmetric(
             horizontal: tvScale ? 10 : 13,
-            vertical: tvScale ? 5 : 11,
+            vertical: desktop
+                ? 7
+                : tvScale
+                ? 5
+                : 11,
           ),
-          decoration: BoxDecoration(
-            color: context.appPalette.surface,
-            border: Border(
-              bottom: BorderSide(
-                color: widget.showDivider
-                    ? _settingsBorderColor(context, .14)
-                    : Colors.transparent,
-              ),
-            ),
-          ),
+          decoration: desktop
+              ? BoxDecoration(
+                  border: widget.showDivider
+                      ? Border(
+                          bottom: BorderSide(
+                            color: context.appPalette.mutedText.withValues(
+                              alpha: .12,
+                            ),
+                          ),
+                        )
+                      : null,
+                )
+              : TetoBoxStyle.decoration(context.appPalette),
           child: Row(
             children: [
               Icon(
@@ -5463,8 +5895,12 @@ class _AppearanceActionRowState extends State<_AppearanceActionRow> {
                         color: widget.destructive
                             ? context.appPalette.mutedText
                             : _settingsPrimaryText(context),
-                        fontSize: tvScale ? 16 : 14,
-                        fontWeight: FontWeight.w700,
+                        fontSize: desktop
+                            ? 14
+                            : tvScale
+                            ? 16
+                            : 14,
+                        fontWeight: desktop ? FontWeight.w500 : FontWeight.w700,
                       ),
                     ),
                     if (widget.subtitle case final subtitle?) ...[
@@ -5637,33 +6073,9 @@ class _AppearanceToggleRow extends StatelessWidget {
       focusNode: focusNode,
       showDivider: showDivider,
       showChevron: false,
-      trailing: AnimatedContainer(
-        duration: const Duration(milliseconds: 130),
-        width: tvScale ? 36 : 48,
-        height: tvScale ? 20 : 26,
-        padding: EdgeInsets.all(tvScale ? 2 : 3),
-        decoration: BoxDecoration(
-          color: value
-              ? context.appPalette.accentBright
-              : context.appPalette.surfaceRaised,
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: _settingsBorderColor(context, .18)),
-        ),
-        child: AnimatedAlign(
-          duration: const Duration(milliseconds: 130),
-          alignment: value ? Alignment.centerRight : Alignment.centerLeft,
-          child: Container(
-            width: tvScale ? 16 : 20,
-            height: tvScale ? 16 : 20,
-            decoration: BoxDecoration(
-              color: value
-                  ? context.appPalette.primaryText
-                  : context.appPalette.mutedText,
-              shape: BoxShape.circle,
-            ),
-          ),
-        ),
-      ),
+      trailing: PlatformCapabilities.windows
+          ? Switch(value: value, onChanged: onChanged)
+          : TetoSwitchIndicator(value: value, compact: tvScale),
       onPressed: () => onChanged(!value),
     );
   }
@@ -5692,7 +6104,7 @@ Future<T?> _showSettingsSelectionDialog<T>({
   required String label,
   required T value,
   required List<_SettingsOption<T>> options,
-}) => showDialog<T>(
+}) => showTetoDialog<T>(
   context: context,
   barrierDismissible: true,
   builder: (context) =>
@@ -5788,18 +6200,31 @@ class _SettingsSelectionDialogState<T>
         : widget.options.indexWhere(
             (option) => option.enabled || option.focusableWhenDisabled,
           );
+    if (PlatformCapabilities.windows) {
+      return TetoCompactMenu<T>(
+        title: context.tr(widget.label),
+        icon: _settingsIconForLabel(widget.label),
+        playerMenu: false,
+        selectedValue: widget.value,
+        entries: [
+          for (final option in widget.options)
+            TetoCompactMenuEntry(
+              value: option.value,
+              label: option.translateLabel
+                  ? context.tr(option.label)
+                  : option.label,
+              detail: option.detail == null ? null : context.tr(option.detail!),
+              enabled: option.enabled,
+            ),
+        ],
+      );
+    }
     return Dialog(
       backgroundColor: Colors.transparent,
       child: Container(
         width: tvScale ? 430 : 560,
         padding: EdgeInsets.all(tvScale ? 11 : 22),
-        decoration: BoxDecoration(
-          color: context.appPalette.surface,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(
-            color: context.appPalette.accent.withValues(alpha: .7),
-          ),
-        ),
+        decoration: TetoBoxStyle.decoration(context.appPalette),
         child: ConstrainedBox(
           constraints: BoxConstraints(
             maxHeight: MediaQuery.sizeOf(context).height * .78,
@@ -5861,11 +6286,14 @@ class _SettingsSelectionDialogState<T>
           horizontal: tvScale ? 9 : 16,
           vertical: tvScale ? 6 : 13,
         ),
-        decoration: BoxDecoration(
+        decoration: TetoBoxStyle.decoration(
+          context.appPalette,
           color: option.value == widget.value
-              ? context.appPalette.accent.withValues(alpha: .28)
-              : context.appPalette.surfaceRaised,
-          borderRadius: BorderRadius.circular(9),
+              ? Color.alphaBlend(
+                  context.appPalette.accent.withValues(alpha: .05),
+                  TetoBoxStyle.fill(context.appPalette),
+                )
+              : null,
         ),
         child: Row(
           children: [
@@ -5916,7 +6344,7 @@ class _SettingsSelectionDialogState<T>
       onPressed: option.enabled
           ? () => Navigator.of(context).pop(option.value)
           : () {},
-      borderRadius: BorderRadius.circular(9),
+      borderRadius: BorderRadius.circular(TetoBoxStyle.radius),
       child: optionContent,
     );
     if (canFocus) return optionControl;
@@ -6006,6 +6434,7 @@ class _CustomizationPanel extends StatelessWidget {
     required this.displaySectionFocusNode,
     required this.homeNavigationSectionFocusNode,
     required this.featuredHomeContentFocusNode,
+    required this.posterMetadataFocusNode,
     required this.topNavigationRowFocusNodes,
     required this.inputFeedbackSectionFocusNode,
     required this.closedCaptionsSectionFocusNode,
@@ -6041,6 +6470,7 @@ class _CustomizationPanel extends StatelessWidget {
   final FocusNode displaySectionFocusNode;
   final FocusNode homeNavigationSectionFocusNode;
   final FocusNode featuredHomeContentFocusNode;
+  final FocusNode posterMetadataFocusNode;
   final Map<TopNavigationDestination, FocusNode> topNavigationRowFocusNodes;
   final FocusNode inputFeedbackSectionFocusNode;
   final FocusNode closedCaptionsSectionFocusNode;
@@ -6099,6 +6529,26 @@ class _CustomizationPanel extends StatelessWidget {
                   focusNode: firstFocusNode,
                   onPressed: onOpenThemeStudio,
                 ),
+                _SettingsNavigationRow(
+                  key: const ValueKey('open-display-studio'),
+                  label: 'Display Studio',
+                  detail:
+                      'Preview size, layout, cards, and navigation before applying.',
+                  icon: Icons.tune_rounded,
+                  focusNode: featuredHomeContentFocusNode,
+                  onPressed: () => context.push(DisplayStudioScreen.routePath),
+                ),
+                _PreferenceRow(
+                  label: 'Poster metadata',
+                  children: [
+                    toggle(
+                      label: 'Poster badges',
+                      value: preferences.showPosterMetadata,
+                      focusNode: posterMetadataFocusNode,
+                      onChanged: controller.setShowPosterMetadata,
+                    ),
+                  ],
+                ),
                 _PreferenceRow(
                   label: 'Navigation & logo size',
                   children: [
@@ -6112,24 +6562,6 @@ class _CustomizationPanel extends StatelessWidget {
                   ],
                 ),
                 _PreferenceRow(
-                  label: 'Interface scale',
-                  children: [
-                    for (final option in const [
-                      (.8, '80%'),
-                      (.9, '90%'),
-                      (1.0, '100%'),
-                      (1.1, '110%'),
-                      (1.2, '120%'),
-                    ])
-                      _PreferenceChip(
-                        label: option.$2,
-                        selected: preferences.interfaceScale == option.$1,
-                        onPressed: () =>
-                            controller.setInterfaceScale(option.$1),
-                      ),
-                  ],
-                ),
-                _PreferenceRow(
                   label: 'Content density',
                   children: [
                     for (final density in ContentDensity.values)
@@ -6137,22 +6569,6 @@ class _CustomizationPanel extends StatelessWidget {
                         label: density.displayName,
                         selected: preferences.contentDensity == density,
                         onPressed: () => controller.setContentDensity(density),
-                      ),
-                  ],
-                ),
-                _PreferenceRow(
-                  label: 'Thumbnail size',
-                  children: [
-                    for (final option in const [
-                      (.85, 'Small'),
-                      (1.0, 'Medium'),
-                      (1.15, 'Large'),
-                    ])
-                      _PreferenceChip(
-                        label: option.$2,
-                        selected: preferences.thumbnailScale == option.$1,
-                        onPressed: () =>
-                            controller.setThumbnailScale(option.$1),
                       ),
                   ],
                 ),
@@ -6241,19 +6657,8 @@ class _CustomizationPanel extends StatelessWidget {
                   showDivider: true,
                 ),
                 _PreferenceRow(
-                  label: 'Home content',
+                  label: 'Card details',
                   children: [
-                    toggle(
-                      label: 'Featured',
-                      value: preferences.showHero,
-                      focusNode: featuredHomeContentFocusNode,
-                      onChanged: controller.setShowHero,
-                    ),
-                    toggle(
-                      label: 'Poster badges',
-                      value: preferences.showPosterMetadata,
-                      onChanged: controller.setShowPosterMetadata,
-                    ),
                     toggle(
                       label: 'Card details',
                       value: preferences.showCardSubtitles,
@@ -6316,6 +6721,8 @@ class _CustomizationPanel extends StatelessWidget {
                     ),
                   ],
                 ),
+                if (PlatformCapabilities.windows)
+                  const _WindowsControllerHelp(),
                 _PreferenceRow(
                   label: 'Interface sounds',
                   children: [
@@ -6459,7 +6866,14 @@ class _CustomizationPanel extends StatelessWidget {
                   focusNode: captionTextSizeFocusNode,
                   valueLabel: '${preferences.captionTextSize.round()}',
                   options: [
-                    for (final size in const [28.0, 34.0, 42.0, 50.0])
+                    for (final size in const [
+                      12.0,
+                      18.0,
+                      28.0,
+                      34.0,
+                      42.0,
+                      50.0,
+                    ])
                       _SettingsOption(value: size, label: '${size.round()}'),
                   ],
                   onSelected: controller.setCaptionTextSize,
@@ -6681,8 +7095,9 @@ class _ExternalPlayerDefaultSelectionState
         final savedLabel = widget.preferences.selectedExternalPlayerLabel;
         final selectedValue = switch (widget.preferences.preferredPlayer) {
           PreferredPlayer.mpv => _mpvValue,
-          PreferredPlayer.media3 => _media3Value,
-          PreferredPlayer.external => savedPackage ?? _media3Value,
+          PreferredPlayer.media3 =>
+            PlatformCapabilities.media3 ? _media3Value : _mpvValue,
+          PreferredPlayer.external => savedPackage ?? _mpvValue,
         };
         final hasSavedPlayer = installed.any(
           (player) => player.packageName == savedPackage,
@@ -6693,11 +7108,12 @@ class _ExternalPlayerDefaultSelectionState
             label: 'MPV (Built in)',
             detail: 'Compatibility engine with full TetoTV controls',
           ),
-          const _SettingsOption(
-            value: _media3Value,
-            label: 'Media3 (Built in)',
-            detail: 'Default Android engine with the same TetoTV controls',
-          ),
+          if (PlatformCapabilities.android)
+            const _SettingsOption(
+              value: _media3Value,
+              label: 'Media3 (Built in)',
+              detail: 'Default Android engine with the same TetoTV controls',
+            ),
           for (final player in installed)
             _SettingsOption(
               value: player.packageName,
@@ -6710,7 +7126,9 @@ class _ExternalPlayerDefaultSelectionState
             _SettingsOption(
               value: selectedValue,
               label: savedLabel ?? 'Unavailable player',
-              detail: 'Not installed — TetoTV will fall back to Media3',
+              detail: PlatformCapabilities.windows
+                  ? 'Not installed — TetoTV will fall back to built-in MPV'
+                  : 'Not installed — TetoTV will fall back to Media3',
             ),
         ];
         return Column(
@@ -7022,15 +7440,16 @@ class _StreamingSourcesPanel extends StatelessWidget {
           showDivider: true,
           onChanged: onDebridChanged,
         ),
-        _AppearanceToggleRow(
-          label: 'Web streams',
-          subtitle: 'Include streams supplied by installed web addons.',
-          icon: Icons.language_rounded,
-          value: preferences.webStreamsEnabled,
-          focusNode: webFocusNode,
-          showDivider: true,
-          onChanged: onWebChanged,
-        ),
+        if (FeatureAvailability.webStreams)
+          _AppearanceToggleRow(
+            label: 'Web streams',
+            subtitle: 'Include streams from your connected HTTPS add-ons.',
+            icon: Icons.language_rounded,
+            value: preferences.webStreamsEnabled,
+            focusNode: webFocusNode,
+            showDivider: true,
+            onChanged: onWebChanged,
+          ),
         _AppearanceToggleRow(
           key: const ValueKey('settings-direct-torrent-toggle'),
           label: 'Direct peer streaming',
@@ -7043,7 +7462,9 @@ class _StreamingSourcesPanel extends StatelessWidget {
         ),
         _AppearanceActionRow(
           label: 'Manage sources',
-          subtitle: 'Install, remove, and organize streaming addons.',
+          subtitle: FeatureAvailability.webStreams
+              ? 'Manage torrent manifests and HTTPS stream add-ons.'
+              : 'Add and manage torrent manifests.',
           icon: Icons.hub_rounded,
           focusNode: marketplaceFocusNode,
           onPressed: onMarketplace,
@@ -7093,38 +7514,40 @@ class _StreamRankingPanel extends StatelessWidget {
           onSelected: onDebridSortSelected,
           showDivider: true,
         ),
-        _SettingsSelection<StreamSourcePriority>(
-          key: const ValueKey('settings-stream-source-priority'),
-          focusNode: sourcePriorityFocusNode,
-          label: 'Source priority',
-          value: preferences.streamSourcePriority,
-          options: [
-            for (final value in StreamSourcePriority.values)
-              _SettingsOption(
-                value: value,
-                label: value.displayName,
-                detail: value.description,
-              ),
-          ],
-          onSelected: onSourcePrioritySelected,
-          showDivider: true,
-        ),
-        _SettingsSelection<WebStreamQualityPreference>(
-          key: const ValueKey('settings-web-stream-quality'),
-          focusNode: webQualityFocusNode,
-          label: 'Preferred Web quality',
-          value: preferences.webStreamQuality,
-          options: [
-            for (final value in WebStreamQualityPreference.values)
-              _SettingsOption(
-                value: value,
-                label: value.displayName,
-                detail: value.description,
-              ),
-          ],
-          onSelected: onWebQualitySelected,
-          showDivider: true,
-        ),
+        if (FeatureAvailability.webStreams)
+          _SettingsSelection<StreamSourcePriority>(
+            key: const ValueKey('settings-stream-source-priority'),
+            focusNode: sourcePriorityFocusNode,
+            label: 'Source priority',
+            value: preferences.streamSourcePriority,
+            options: [
+              for (final value in StreamSourcePriority.values)
+                _SettingsOption(
+                  value: value,
+                  label: value.displayName,
+                  detail: value.description,
+                ),
+            ],
+            onSelected: onSourcePrioritySelected,
+            showDivider: true,
+          ),
+        if (FeatureAvailability.webStreams)
+          _SettingsSelection<WebStreamQualityPreference>(
+            key: const ValueKey('settings-web-stream-quality'),
+            focusNode: webQualityFocusNode,
+            label: 'Preferred Web quality',
+            value: preferences.webStreamQuality,
+            options: [
+              for (final value in WebStreamQualityPreference.values)
+                _SettingsOption(
+                  value: value,
+                  label: value.displayName,
+                  detail: value.description,
+                ),
+            ],
+            onSelected: onWebQualitySelected,
+            showDivider: true,
+          ),
         const SizedBox(height: 5),
         LocalizedText(
           'Preferences change ranking only. Other usable streams remain '
@@ -7195,7 +7618,12 @@ class _AutoPickSourcePanel extends StatelessWidget {
             key: const ValueKey('settings-auto-pick-source-priority'),
             label: 'Source priority',
             description: 'TetoTV tries each source class from top to bottom.',
-            values: preferences.autoPickSourcePriority,
+            values: [
+              for (final source in preferences.autoPickSourcePriority)
+                if (FeatureAvailability.webStreams ||
+                    source != AutoPickSourcePriority.web)
+                  source,
+            ],
             sectionFocusNode: sourceSectionFocusNode,
             rowFocusNodes: sourceRowFocusNodes,
             expanded: sourceExpanded,
@@ -7646,16 +8074,40 @@ class _DeveloperUpdatePanel extends StatelessWidget {
     final installedVersion = normalizeAppVersion(
       state.currentVersion,
     ).split('+').first;
-    if (installedVersion == release.version) return 'Currently installed';
     final installedBuild = appVersionCode(state.currentVersion);
     final targetBuild = release.androidVersionCode;
+    if (PlatformCapabilities.windows) {
+      if (targetBuild == null || installedBuild == null) {
+        return 'Windows manifest build required';
+      }
+      if (targetBuild < installedBuild) {
+        return 'Older Windows build • cannot be selected';
+      }
+      return targetBuild == installedBuild
+          ? 'Currently installed build'
+          : 'Newer Windows release • manifest and SHA-256 checked before install';
+    }
+    if (installedVersion == release.version &&
+        (installedBuild == null ||
+            targetBuild == null ||
+            installedBuild == targetBuild)) {
+      return 'Currently installed';
+    }
     if (installedBuild != null &&
         targetBuild != null &&
         targetBuild < installedBuild) {
-      return 'Blocked by Android • build $targetBuild is lower than installed build $installedBuild';
+      return 'Older Android build • backup and reinstall required';
     }
     if (installedBuild != null && targetBuild == installedBuild) {
       return 'Same build number • package and signature checked before install';
+    }
+    if (installedBuild != null &&
+        targetBuild != null &&
+        targetBuild > installedBuild) {
+      return 'Newer release • package and signature checked before install';
+    }
+    if (_requiresAndroidReinstall(release)) {
+      return 'Older Android build • backup and reinstall required';
     }
     if (compareAppVersions(release.version, state.currentVersion) < 0) {
       return 'Older release • Android build compatibility checked before download';
@@ -7668,7 +8120,9 @@ class _DeveloperUpdatePanel extends StatelessWidget {
     if (!context.mounted || releases.isEmpty) return;
     final selected = await _showSettingsSelectionDialog<AppReleaseInfo>(
       context: context,
-      label: 'Choose a compatible signed release',
+      label: PlatformCapabilities.windows
+          ? 'Verified Windows release'
+          : 'Choose a compatible signed release',
       value: releases.first,
       options: [
         for (final release in releases)
@@ -7680,15 +8134,43 @@ class _DeveloperUpdatePanel extends StatelessWidget {
               state.updateChannel,
             ),
             detail: _releaseCompatibilityDetail(release),
-            enabled: !isKnownAndroidVersionDowngrade(
-              currentVersion: state.currentVersion,
-              releaseVersionCode: release.androidVersionCode,
-            ),
+            enabled:
+                !PlatformCapabilities.windows ||
+                !isKnownAndroidVersionDowngrade(
+                  currentVersion: state.currentVersion,
+                  releaseVersionCode: release.androidVersionCode,
+                ),
             focusableWhenDisabled: true,
           ),
       ],
     );
-    if (selected != null) onReleaseSelected(selected);
+    if (selected != null && context.mounted) _selectRelease(context, selected);
+  }
+
+  bool _requiresAndroidReinstall(AppReleaseInfo release) =>
+      isKnownAndroidVersionDowngrade(
+        currentVersion: state.currentVersion,
+        releaseVersionCode: release.androidVersionCode,
+      ) ||
+      isSupersededAppRelease(
+        currentVersion: state.currentVersion,
+        releaseVersion: release.version,
+        releaseVersionCode: release.androidVersionCode,
+        channel: state.updateChannel,
+      );
+
+  void _selectRelease(BuildContext context, AppReleaseInfo release) {
+    if (!PlatformCapabilities.windows && _requiresAndroidReinstall(release)) {
+      unawaited(
+        showAppReleaseReinstallGuide(
+          context,
+          release: release,
+          channel: state.updateChannel,
+        ),
+      );
+    } else {
+      onReleaseSelected(release);
+    }
   }
 
   @override
@@ -7712,16 +8194,18 @@ class _DeveloperUpdatePanel extends StatelessWidget {
       children: [
         _SettingsPanelSummary(
           title: state.developerMode
-              ? 'Developer update tools'
+              ? 'Experimental update tools'
               : 'Update channel',
-          subtitle: state.developerMode
+          subtitle: PlatformCapabilities.windows
+              ? 'Choose Public or Beta for Windows x64. Only the current verified Windows release is offered; unsigned test installers still require approval.'
+              : state.developerMode
               ? 'Switch channels or inspect signed release history. Android only installs the same or a higher build code.'
               : 'Choose Public or Beta. Beta builds may be less stable.',
           icon: state.developerMode
-              ? Icons.developer_mode_rounded
+              ? Icons.science_outlined
               : Icons.new_releases_rounded,
           status: state.developerMode
-              ? const _StatusPill(connected: true, label: 'HISTORY ENABLED')
+              ? const _StatusPill(connected: true, label: 'EXPERIMENTS ON')
               : null,
         ),
         _SettingsSelection<AppUpdateChannel>(
@@ -7742,7 +8226,9 @@ class _DeveloperUpdatePanel extends StatelessWidget {
         if (state.developerMode) ...[
           if (state.releaseHistory.isNotEmpty)
             _SettingsSelection<AppReleaseInfo>(
-              label: 'Choose a compatible signed release',
+              label: PlatformCapabilities.windows
+                  ? 'Verified Windows release'
+                  : 'Choose a compatible signed release',
               value: state.releaseHistory.first,
               focusNode: releaseHistoryFocusNode,
               options: [
@@ -7755,14 +8241,16 @@ class _DeveloperUpdatePanel extends StatelessWidget {
                       state.updateChannel,
                     ),
                     detail: _releaseCompatibilityDetail(release),
-                    enabled: !isKnownAndroidVersionDowngrade(
-                      currentVersion: state.currentVersion,
-                      releaseVersionCode: release.androidVersionCode,
-                    ),
+                    enabled:
+                        !PlatformCapabilities.windows ||
+                        !isKnownAndroidVersionDowngrade(
+                          currentVersion: state.currentVersion,
+                          releaseVersionCode: release.androidVersionCode,
+                        ),
                     focusableWhenDisabled: true,
                   ),
               ],
-              onSelected: onReleaseSelected,
+              onSelected: (release) => _selectRelease(context, release),
               showDivider: true,
             )
           else
@@ -7771,8 +8259,9 @@ class _DeveloperUpdatePanel extends StatelessWidget {
               label: state.releaseHistoryLoading
                   ? 'Loading releases…'
                   : 'Load release history',
-              subtitle:
-                  'Fetch the signed release list for the selected update channel.',
+              subtitle: PlatformCapabilities.windows
+                  ? 'Fetch the current verified Windows installer for this channel.'
+                  : 'Fetch the signed release list for the selected update channel.',
               icon: Icons.history_rounded,
               focusNode: releaseHistoryFocusNode,
               onPressed: state.isBusy || state.releaseHistoryLoading
@@ -7781,10 +8270,9 @@ class _DeveloperUpdatePanel extends StatelessWidget {
             ),
           SizedBox(height: _usesTvSettingsScale(context) ? 4 : 7),
           LocalizedText(
-            'Entries marked Blocked by Android remain visible for reference '
-            'but cannot be selected. Android cannot replace this installation '
-            'with a lower build code; Developer Mode cannot bypass that rule. '
-            'A same-or-higher-code rebuild can roll back while preserving data.',
+            PlatformCapabilities.windows
+                ? 'Windows only offers the verified current release. Older installers and Android APKs cannot be installed through this updater. SHA-256 checks are not a publisher signature.'
+                : 'Older Android builds require a backup and reinstall. Select one for instructions. TetoTV will not uninstall itself.',
             style: TextStyle(
               color: context.appPalette.mutedText,
               fontSize: _usesTvSettingsScale(context) ? 11 : 10,
@@ -7857,6 +8345,7 @@ class _AppUpdatePanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final latest = state.latestVersion;
+    final numberingNotice = appVersionNumberingNotice(state.currentVersion);
     final currentRelease = _releaseForVersion(state, state.currentVersion);
     final currentReleaseDate = currentRelease?.releasedAtUtc == null
         ? null
@@ -7868,12 +8357,14 @@ class _AppUpdatePanel extends StatelessWidget {
       state.currentVersion,
     ).split('+').first;
     final showSeparateLatestRelease =
-        latestRelease != null && latestRelease.version != currentVersionName;
+        latestRelease != null &&
+        !state.publishedReleaseIsSuperseded &&
+        latestRelease.version != currentVersionName;
     final status =
         state.message ??
         context.tr('Current {version}{latest}', {
           'version': state.currentVersion,
-          'latest': latest == null
+          'latest': latest == null || state.publishedReleaseIsSuperseded
               ? ''
               : ' • ${context.tr('Latest {version}', {'version': _releaseLabelForVersion(context, state, latest)})}',
         });
@@ -7884,12 +8375,23 @@ class _AppUpdatePanel extends StatelessWidget {
       }),
       AppUpdatePhase.installing => 'Opening installer…',
       AppUpdatePhase.ready => 'Install update',
+      AppUpdatePhase.available => 'Download update',
       _ => 'Check for updates',
     };
     final tvScale = _usesTvSettingsScale(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (numberingNotice != null)
+          Padding(
+            key: const ValueKey('app-version-numbering-notice'),
+            padding: const EdgeInsets.fromLTRB(10, 8, 10, 12),
+            child: _SettingsPanelSummary(
+              title: 'New version numbering',
+              subtitle: numberingNotice,
+              icon: Icons.info_outline_rounded,
+            ),
+          ),
         Padding(
           padding: EdgeInsets.symmetric(
             horizontal: tvScale ? 10 : 13,
@@ -7949,13 +8451,17 @@ class _AppUpdatePanel extends StatelessWidget {
                               ),
                             _StatusPill(
                               connected: true,
-                              label: 'SECURE UPDATES READY',
+                              label: PlatformCapabilities.windows
+                                  ? 'WINDOWS TEST UPDATES'
+                                  : 'SECURE UPDATES READY',
                             ),
                           ],
                         ),
                         const SizedBox(height: 3),
                         LocalizedText(
-                          'Signed releases download securely from the official TetoTV repository.',
+                          PlatformCapabilities.windows
+                              ? 'Windows installers are checked against the official release manifest and SHA-256 digest. Test installers are unsigned; Windows may show a publisher warning.'
+                              : 'Signed releases download securely from the official TetoTV repository.',
                           style: TextStyle(
                             color: context.appPalette.mutedText,
                             fontSize: tvScale ? 12 : 11,
@@ -7980,7 +8486,8 @@ class _AppUpdatePanel extends StatelessWidget {
                   height: 1.25,
                 ),
               ),
-              if (state.release?.notes.trim().isNotEmpty == true) ...[
+              if (!state.publishedReleaseIsSuperseded &&
+                  state.release?.notes.trim().isNotEmpty == true) ...[
                 SizedBox(height: tvScale ? 5 : 10),
                 Divider(color: _settingsBorderColor(context, .14), height: 1),
                 SizedBox(height: tvScale ? 5 : 10),
@@ -8008,8 +8515,9 @@ class _AppUpdatePanel extends StatelessWidget {
               label: state.automaticUpdates
                   ? 'Automatic: ON'
                   : 'Automatic: OFF',
-              subtitle:
-                  'Download signed updates automatically when a newer build is available.',
+              subtitle: PlatformCapabilities.windows
+                  ? 'Download verified Windows updates automatically. Installing always requires your approval.'
+                  : 'Download signed updates automatically when a newer build is available.',
               icon: state.automaticUpdates
                   ? Icons.autorenew_rounded
                   : Icons.update_disabled_rounded,
@@ -8019,11 +8527,14 @@ class _AppUpdatePanel extends StatelessWidget {
             );
             final check = _SettingsPanelActionRow(
               label: checkLabel,
-              subtitle:
-                  'Check this channel and open Android’s installer when the package is ready.',
-              icon: state.downloadedPath == null
-                  ? Icons.refresh_rounded
-                  : Icons.install_mobile_rounded,
+              subtitle: PlatformCapabilities.windows
+                  ? 'Check this channel and open the Windows installer when ready. Settings and downloads are kept.'
+                  : 'Check this channel and open Android’s installer when the package is ready.',
+              icon: state.downloadedPath != null
+                  ? Icons.install_mobile_rounded
+                  : state.phase == AppUpdatePhase.available
+                  ? Icons.download_rounded
+                  : Icons.refresh_rounded,
               onPressed: state.isBusy ? null : onCheckOrInstall,
               focusNode: checkFocusNode,
             );
@@ -8111,8 +8622,10 @@ class _TopNavigationOrganizer extends StatelessWidget {
     final order = preferences.topNavigationOrder
         .where(
           (destination) =>
-              preferences.offlineDownloadsEnabled ||
-              destination != TopNavigationDestination.downloads,
+              (FeatureAvailability.manga ||
+                  destination != TopNavigationDestination.manga) &&
+              (preferences.offlineDownloadsEnabled ||
+                  destination != TopNavigationDestination.downloads),
         )
         .toList(growable: false);
     return Padding(
@@ -8318,6 +8831,7 @@ class _HomeShelfRow extends StatelessWidget {
     required this.shelf,
     required this.enabled,
     required this.focusNode,
+    this.autofocus = false,
     required this.onToggle,
     required this.onMoveUp,
     required this.onMoveDown,
@@ -8328,6 +8842,7 @@ class _HomeShelfRow extends StatelessWidget {
   final HomeShelf shelf;
   final bool enabled;
   final FocusNode focusNode;
+  final bool autofocus;
   final VoidCallback onToggle;
   final VoidCallback onMoveUp;
   final VoidCallback onMoveDown;
@@ -8353,6 +8868,7 @@ class _HomeShelfRow extends StatelessWidget {
         Expanded(
           child: TvFocusable(
             focusNode: focusNode,
+            autofocus: autofocus,
             onPressed: onToggle,
             focusScale: 1.005,
             borderRadius: BorderRadius.circular(8),
@@ -8904,6 +9420,40 @@ class _DiscordCommunityPanel extends StatelessWidget {
   }
 }
 
+class _WindowsControllerHelp extends StatelessWidget {
+  const _WindowsControllerHelp();
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Icon(
+              Icons.sports_esports_rounded,
+              color: context.appPalette.secondaryAccent,
+            ),
+            const SizedBox(width: 10),
+            const Expanded(
+              child: LocalizedText('Xbox, PlayStation & Switch controllers'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        const LocalizedText(
+          'Connect by USB or pair in Windows Bluetooth settings. Controllers work automatically while TetoTV is the active window.',
+        ),
+        const SizedBox(height: 8),
+        const LocalizedText(
+          'D-pad / left stick: navigate. A / Cross: select. B / Circle: back. Switch uses A to select and B to go back. Options / Menu / +: options. LB / RB (L1 / R1, L / R): previous / next Settings page; seek in video. Right-stick click: play or pause.',
+        ),
+      ],
+    ),
+  );
+}
+
 class _DiscordPresencePanel extends StatelessWidget {
   const _DiscordPresencePanel({
     required this.state,
@@ -8934,7 +9484,12 @@ class _DiscordPresencePanel extends StatelessWidget {
         : state.connected
         ? 'CONNECTED'
         : state.enabled
-        ? state.connectionStatus.toUpperCase()
+        ? switch (state.connectionStatus) {
+            'waiting_for_discord' => 'OPEN DISCORD',
+            'activity_error' => 'ACTIVITY REJECTED',
+            'connecting' => 'CONNECTING',
+            _ => state.connectionStatus.replaceAll('_', ' ').toUpperCase(),
+          }
         : 'DISABLED';
     final primaryLabel = !state.loaded
         ? 'Checking Discord'
@@ -8942,6 +9497,10 @@ class _DiscordPresencePanel extends StatelessWidget {
         ? 'Unavailable on this device'
         : !state.linked
         ? 'Connect Discord'
+        : state.desktopClient
+        ? state.enabled
+              ? 'Disable Rich Presence'
+              : 'Enable Rich Presence'
         : state.enabled && !state.connected
         ? 'Retry connection'
         : state.enabled
@@ -8956,6 +9515,8 @@ class _DiscordPresencePanel extends StatelessWidget {
         ? null
         : !state.linked
         ? onLink
+        : state.desktopClient
+        ? onToggle
         : state.enabled && !state.connected
         ? onRetry
         : onToggle;
@@ -8963,9 +9524,14 @@ class _DiscordPresencePanel extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _SettingsPanelSummary(
-          title: state.linked ? 'Discord account linked' : 'Discord account',
-          subtitle:
-              'Optional. When enabled, Discord can show the anime title, episode, playing or paused state, and playback timer. TetoTV never asks for or stores your Discord password.',
+          title: state.desktopClient
+              ? 'Discord desktop presence'
+              : state.linked
+              ? 'Discord account linked'
+              : 'Discord account',
+          subtitle: state.desktopClient
+              ? 'Optional. Uses the signed-in Discord desktop app on this PC. No separate account linking is needed. Open Discord and allow activity sharing to show what you watch or read.'
+              : 'Optional. When enabled, Discord can show the anime title, episode, playing or paused state, and playback timer. TetoTV never asks for or stores your Discord password.',
           icon: Icons.sports_esports_rounded,
           iconColor: const Color(0xFFB7BCFF),
           status: _StatusPill(connected: state.connected, label: statusLabel),
@@ -8977,18 +9543,20 @@ class _DiscordPresencePanel extends StatelessWidget {
           children: [
             _SettingsPanelActionRow(
               label: state.busy ? 'Please wait…' : primaryLabel,
-              subtitle: !state.linked
+              subtitle: state.desktopClient
+                  ? 'Turn local Discord activity sharing on or off. Discord reconnects automatically when opened.'
+                  : !state.linked
                   ? 'Authorize TetoTV through Discord’s secure account-linking flow.'
                   : state.enabled
                   ? 'Control whether your current playback appears on Discord.'
                   : 'Turn Rich Presence back on for this linked account.',
               icon: primaryIcon,
               focusNode: primaryFocusNode,
-              showDivider: state.linked,
+              showDivider: state.linked && !state.desktopClient,
               showChevron: !state.linked,
               onPressed: primaryAction,
             ),
-            if (state.linked)
+            if (state.linked && !state.desktopClient)
               _SettingsPanelActionRow(
                 label: 'Unlink Discord',
                 subtitle:
@@ -9514,7 +10082,7 @@ class _LocalProfilesPanel extends StatelessWidget {
   final LocalProfilesState state;
   final FocusNode focusNode;
 
-  Future<void> _openManager(BuildContext context) => showDialog<void>(
+  Future<void> _openManager(BuildContext context) => showTetoDialog<void>(
     context: context,
     barrierColor: const Color(0xD9000000),
     builder: (_) => const _LocalProfilesDialog(),
@@ -9694,28 +10262,16 @@ class _LocalProfilesDialogState extends ConsumerState<_LocalProfilesDialog> {
     final deletedIndex = profilesBeforeDelete.indexWhere(
       (candidate) => candidate.id == profile.id,
     );
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showTetoDialog<bool>(
       context: context,
       barrierColor: const Color(0xCC000000),
-      builder: (context) => AlertDialog(
-        title: LocalizedText(
-          'Delete {name}?',
-          arguments: {'name': profile.displayName},
-        ),
-        content: const LocalizedText(
-          'This removes only the local profile name. Shared history, settings, and connected trackers stay saved.',
-        ),
-        actions: [
-          TextButton(
-            autofocus: true,
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const LocalizedText('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const LocalizedText('Delete'),
-          ),
-        ],
+      builder: (context) => TetoConfirmationDialog(
+        title: context.tr('Delete {name}?', {'name': profile.displayName}),
+        message:
+            'This removes only the local profile name. Shared history, settings, and connected trackers stay saved.',
+        confirmLabel: 'Delete',
+        icon: Icons.person_remove_outlined,
+        confirmIcon: Icons.delete_outline_rounded,
       ),
     );
     if (!mounted || confirmed != true) return;
@@ -9752,13 +10308,7 @@ class _LocalProfilesDialogState extends ConsumerState<_LocalProfilesDialog> {
             maxHeight: MediaQuery.sizeOf(context).height * .86,
           ),
           child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: context.appPalette.surface,
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(
-                color: context.appPalette.accent.withValues(alpha: .55),
-              ),
-            ),
+            decoration: TetoBoxStyle.decoration(context.appPalette),
             child: SingleChildScrollView(
               padding: EdgeInsets.all(_usesTvSettingsScale(context) ? 10 : 20),
               child: Column(
@@ -9767,10 +10317,9 @@ class _LocalProfilesDialogState extends ConsumerState<_LocalProfilesDialog> {
                 children: [
                   Row(
                     children: [
-                      _TvIconButton(
+                      TetoBackButton(
                         key: const ValueKey('local-profiles-back'),
                         focusNode: _backFocus,
-                        icon: Icons.arrow_back_rounded,
                         onPressed: () => Navigator.of(context).pop(),
                       ),
                       SizedBox(width: _usesTvSettingsScale(context) ? 6 : 10),
@@ -10269,42 +10818,33 @@ class _Panel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final inset = _SettingsCardScope.isInset(context);
+    final desktop = DesktopInteractionScope.enabledOf(context);
     return Container(
       padding: EdgeInsets.all(
-        inset
+        desktop
+            ? (inset ? 0 : 16)
+            : inset
             ? (_usesTvSettingsScale(context) ? 6 : 12)
             : (_usesTvSettingsScale(context) ? 8 : 14),
       ),
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            inset
-                ? context.appPalette.surfaceRaised
-                : context.appPalette.surface,
-            Color.alphaBlend(
-              context.appPalette.accent.withValues(alpha: inset ? .04 : .025),
-              inset
+      decoration: desktop
+          ? (inset
+                ? null
+                : BoxDecoration(
+                    color: context.appPalette.surface,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: context.appPalette.mutedText.withValues(
+                        alpha: .14,
+                      ),
+                    ),
+                  ))
+          : TetoBoxStyle.decoration(
+              context.appPalette,
+              color: inset
                   ? context.appPalette.surfaceRaised
                   : context.appPalette.surface,
             ),
-          ],
-        ),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: _settingsBorderColor(context, inset ? .14 : .18),
-        ),
-        boxShadow: inset
-            ? const []
-            : [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: .22),
-                  blurRadius: _usesTvSettingsScale(context) ? 9 : 18,
-                  offset: Offset(0, _usesTvSettingsScale(context) ? 4 : 8),
-                ),
-              ],
-      ),
       child: child,
     );
   }
@@ -10372,13 +10912,13 @@ class _StorageResetPanelState extends State<_StorageResetPanel> {
 
   Future<void> _confirmReset() async {
     if (_clearingCache || _resetting) return;
-    final firstConfirmed = await showDialog<bool>(
+    final firstConfirmed = await showTetoDialog<bool>(
       context: context,
       barrierDismissible: true,
       builder: (_) => const _ResetWarningDialog(),
     );
     if (firstConfirmed != true || !mounted) return;
-    final finalConfirmed = await showDialog<bool>(
+    final finalConfirmed = await showTetoDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder: (_) => const _ResetFinalDialog(),
@@ -10456,28 +10996,18 @@ class _ResetWarningDialog extends StatelessWidget {
   const _ResetWarningDialog();
 
   @override
-  Widget build(BuildContext context) => _ResetDialogFrame(
+  Widget build(BuildContext context) => TetoConfirmationDialog(
     key: const ValueKey('reset-warning-dialog'),
     icon: Icons.warning_amber_rounded,
     title: 'Reset all TetoTV data?',
-    message:
-        'This erases linked accounts, encrypted credentials, preferences, Marketplace sources, and local watch history. It cannot be undone.',
-    actions: [
-      _DialogAction(
-        key: const ValueKey('reset-warning-cancel'),
-        autofocus: true,
-        label: 'Keep my data',
-        icon: Icons.arrow_back_rounded,
-        onPressed: () => Navigator.of(context).pop(false),
-      ),
-      _DialogAction(
-        key: const ValueKey('reset-warning-continue'),
-        label: 'Continue',
-        icon: Icons.warning_rounded,
-        dangerous: true,
-        onPressed: () => Navigator.of(context).pop(true),
-      ),
-    ],
+    message: PlatformCapabilities.windows
+        ? 'This erases linked accounts, encrypted credentials, preferences, sources, history, and downloads in TetoTV private app storage. Files in custom download folders are kept, but their library entries are reset. It cannot be undone.'
+        : 'This erases linked accounts, encrypted credentials, preferences, Marketplace sources, and local watch history. It cannot be undone.',
+    cancelKey: const ValueKey('reset-warning-cancel'),
+    confirmKey: const ValueKey('reset-warning-continue'),
+    cancelLabel: 'Keep my data',
+    confirmLabel: 'Continue',
+    confirmIcon: Icons.warning_rounded,
   );
 }
 
@@ -10485,167 +11015,17 @@ class _ResetFinalDialog extends StatelessWidget {
   const _ResetFinalDialog();
 
   @override
-  Widget build(BuildContext context) => _ResetDialogFrame(
-    key: const ValueKey('reset-final-dialog'),
+  Widget build(BuildContext context) => const TetoConfirmationDialog(
+    key: ValueKey('reset-final-dialog'),
     icon: Icons.delete_forever_rounded,
     title: 'Final confirmation',
     message:
         'TetoTV will close immediately. When you reopen it, first-time setup begins with no saved data.',
-    actions: [
-      _DialogAction(
-        key: const ValueKey('reset-final-cancel'),
-        autofocus: true,
-        label: 'Cancel reset',
-        icon: Icons.close_rounded,
-        onPressed: () => Navigator.of(context).pop(false),
-      ),
-      _DialogAction(
-        key: const ValueKey('reset-final-confirm'),
-        label: 'Erase everything',
-        icon: Icons.delete_forever_rounded,
-        dangerous: true,
-        onPressed: () => Navigator.of(context).pop(true),
-      ),
-    ],
-  );
-}
-
-class _ResetDialogFrame extends StatelessWidget {
-  const _ResetDialogFrame({
-    required this.icon,
-    required this.title,
-    required this.message,
-    required this.actions,
-    super.key,
-  });
-
-  final IconData icon;
-  final String title;
-  final String message;
-  final List<Widget> actions;
-
-  @override
-  Widget build(BuildContext context) => Dialog(
-    backgroundColor: Colors.transparent,
-    child: Container(
-      width: _usesTvSettingsScale(context) ? 460 : 620,
-      padding: EdgeInsets.all(_usesTvSettingsScale(context) ? 11 : 22),
-      decoration: BoxDecoration(
-        color: context.appPalette.surface,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: context.appPalette.accentBright, width: 2),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(
-                icon,
-                color: context.appPalette.accentBright,
-                size: _usesTvSettingsScale(context) ? 20 : 28,
-              ),
-              SizedBox(width: _usesTvSettingsScale(context) ? 7 : 12),
-              Expanded(
-                child: LocalizedText(
-                  title,
-                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                    fontSize: _usesTvSettingsScale(context) ? 18 : null,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          SizedBox(height: _usesTvSettingsScale(context) ? 7 : 14),
-          LocalizedText(
-            message,
-            style: TextStyle(color: context.appPalette.mutedText),
-          ),
-          SizedBox(height: _usesTvSettingsScale(context) ? 10 : 20),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              if (constraints.maxWidth < 480) {
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    for (var index = 0; index < actions.length; index++) ...[
-                      if (index > 0)
-                        SizedBox(
-                          height: _usesTvSettingsScale(context) ? 5 : 10,
-                        ),
-                      actions[index],
-                    ],
-                  ],
-                );
-              }
-              return Row(
-                children: [
-                  for (var index = 0; index < actions.length; index++) ...[
-                    if (index > 0)
-                      SizedBox(width: _usesTvSettingsScale(context) ? 5 : 10),
-                    Expanded(child: actions[index]),
-                  ],
-                ],
-              );
-            },
-          ),
-        ],
-      ),
-    ),
-  );
-}
-
-class _DialogAction extends StatelessWidget {
-  const _DialogAction({
-    required this.label,
-    required this.icon,
-    required this.onPressed,
-    this.autofocus = false,
-    this.dangerous = false,
-    super.key,
-  });
-
-  final String label;
-  final IconData icon;
-  final VoidCallback onPressed;
-  final bool autofocus;
-  final bool dangerous;
-
-  @override
-  Widget build(BuildContext context) => TvFocusable(
-    autofocus: autofocus,
-    onPressed: onPressed,
-    borderRadius: BorderRadius.circular(9),
-    child: Container(
-      constraints: BoxConstraints(
-        minHeight: _usesTvSettingsScale(context) ? 36 : 52,
-      ),
-      padding: EdgeInsets.symmetric(
-        horizontal: _usesTvSettingsScale(context) ? 8 : 14,
-        vertical: _usesTvSettingsScale(context) ? 6 : 12,
-      ),
-      decoration: BoxDecoration(
-        color: dangerous
-            ? context.appPalette.accent
-            : context.appPalette.surfaceRaised,
-        borderRadius: BorderRadius.circular(9),
-      ),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(icon, size: _usesTvSettingsScale(context) ? 16 : 19),
-          SizedBox(width: _usesTvSettingsScale(context) ? 5 : 8),
-          Flexible(
-            child: LocalizedText(
-              label,
-              textAlign: TextAlign.center,
-              style: const TextStyle(fontWeight: FontWeight.w900),
-            ),
-          ),
-        ],
-      ),
-    ),
+    cancelKey: ValueKey('reset-final-cancel'),
+    confirmKey: ValueKey('reset-final-confirm'),
+    cancelLabel: 'Cancel reset',
+    confirmLabel: 'Erase everything',
+    confirmIcon: Icons.delete_forever_rounded,
   );
 }
 
@@ -10653,6 +11033,7 @@ bool _usesDefaultSettingsPalette(BuildContext context) =>
     context.appPalette == AppThemePalette.defaults;
 
 bool _usesTvSettingsScale(BuildContext context) {
+  if (PlatformCapabilities.windows) return false;
   final size = MediaQuery.sizeOf(context);
   return size.width >= 900 && size.width > size.height;
 }
@@ -10813,33 +11194,6 @@ void _returnToPreviousOrHome(BuildContext context) {
     return;
   }
   context.go('/');
-}
-
-class _TvIconButton extends StatelessWidget {
-  const _TvIconButton({
-    required this.icon,
-    required this.onPressed,
-    this.focusNode,
-    super.key,
-  });
-
-  final IconData icon;
-  final VoidCallback onPressed;
-  final FocusNode? focusNode;
-
-  @override
-  Widget build(BuildContext context) => TvFocusable(
-    focusNode: focusNode,
-    onPressed: onPressed,
-    borderRadius: BorderRadius.circular(10),
-    child: ColoredBox(
-      color: context.appPalette.surface,
-      child: Padding(
-        padding: EdgeInsets.all(_usesTvSettingsScale(context) ? 6 : 10),
-        child: Icon(icon, size: _usesTvSettingsScale(context) ? 17 : 20),
-      ),
-    ),
-  );
 }
 
 class _TvTextButton extends StatelessWidget {

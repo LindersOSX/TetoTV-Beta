@@ -9,6 +9,10 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$ChecksumsPath,
 
+    [string]$WindowsInstallerPath = "",
+
+    [string]$AppSourcePath = "",
+
     [string]$ReleaseNotesPath = "",
 
     [string]$NativeLicenseReviewPath = "",
@@ -21,6 +25,8 @@ param(
 
     [string]$UnreviewedBetaAcknowledgement = "",
 
+    [switch]$KeepBetaBridgeLatest,
+
     [switch]$Publish
 )
 
@@ -29,7 +35,10 @@ $arguments = @{
     ApkPath = $ApkPath
     NativeSourcePath = $NativeSourcePath
     ChecksumsPath = $ChecksumsPath
+    WindowsInstallerPath = $WindowsInstallerPath
+    AppSourcePath = $AppSourcePath
     Publish = $Publish
+    KeepBetaBridgeLatest = $KeepBetaBridgeLatest
 }
 if (-not [string]::IsNullOrWhiteSpace($ReleaseNotesPath)) {
     $arguments.ReleaseNotesPath = $ReleaseNotesPath

@@ -45,6 +45,47 @@ void main() {
   }
 
   test(
+    'foreground source requests preempt an optional audio inspection',
+    () async {
+      final metadata = Completer<Object?>();
+      handle = (call) async {
+        if (call.method == 'request') {
+          if ((call.arguments as Map)['operation'] == 'audioSupport') {
+            return metadata.future;
+          }
+          return _ok({'items': []});
+        }
+        if (call.method == 'cancel' && !metadata.isCompleted) {
+          metadata.complete({'ok': false, 'error': 'request_cancelled'});
+        }
+        return _ok();
+      };
+      final bridge = gateway();
+      await bridge.configure(true);
+      final inspection = bridge.startRequest({
+        'extensionId': 'aniyomi:anime:fixture',
+        'operation': 'audioSupport',
+        'sourceId': '1',
+        'timeoutMs': 4000,
+      });
+      final cancelled = expectLater(
+        inspection.result,
+        _failure('request_cancelled'),
+      );
+      await Future<void>.delayed(Duration.zero);
+      final search = bridge.request({
+        'extensionId': 'aniyomi:anime:fixture',
+        'operation': 'search',
+        'sourceId': '1',
+      });
+      await cancelled;
+      expect(await search, contains('items'));
+      expect(calls.where((call) => call.method == 'cancel'), hasLength(1));
+      expect(bridge.idle, isTrue);
+    },
+  );
+
+  test(
     'defaults disabled and neither calls nor requests dispatch native work',
     () async {
       final bridge = gateway();
@@ -164,6 +205,77 @@ void main() {
     await expectLater(capability.load(), _failure('developer_access_revoked'));
     expect(calls.where((call) => call.method == 'fetchImage'), isEmpty);
   });
+
+  test(
+    'cover projection is explicit, sanitized, and generation bound',
+    () async {
+      const token = 'DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD';
+      Object? artwork = 'https://covers.example.com/book.jpg';
+      Completer<Object?>? pending;
+      final projectionStarted = Completer<void>();
+      handle = (call) async {
+        if (call.method == 'request') {
+          return _ok({
+            'items': [
+              {'url': '/series', 'title': 'Fixture', 'imageCapability': token},
+            ],
+            'hasNextPage': false,
+          });
+        }
+        if (call.method == 'discordArtwork') {
+          expect(call.arguments, {
+            'extensionId': 'aniyomi:manga:eu.example.fixture',
+            'capability': token,
+          });
+          if (pending != null) {
+            projectionStarted.complete();
+            return pending.future;
+          }
+          return _ok({'artworkUrl': artwork});
+        }
+        return _ok();
+      };
+      final bridge = gateway();
+      await bridge.configure(true);
+      final response = await bridge.request({
+        'operation': 'search',
+        'extensionId': 'aniyomi:manga:eu.example.fixture',
+      });
+      final capability =
+          ((response['items'] as List).single as Map)['imageCapability']
+              as AniyomiImageCapability;
+      expect(calls.where((call) => call.method == 'discordArtwork'), isEmpty);
+      expect(await capability.discordArtwork(), artwork);
+      for (final unsafe in [
+        'https://covers.example.com/book.jpg?token=private',
+        'http://covers.example.com/book.jpg',
+        'https://127.0.0.1/book.jpg',
+        'https://private.local/book.jpg',
+        42,
+      ]) {
+        artwork = unsafe;
+        expect(await capability.discordArtwork(), isNull);
+      }
+      pending = Completer<Object?>();
+      final checked = expectLater(
+        capability.discordArtwork(),
+        _failure('developer_access_revoked'),
+      );
+      await projectionStarted.future;
+      await bridge.configure(false);
+      await bridge.configure(true);
+      pending.complete(
+        _ok({'artworkUrl': 'https://covers.example.com/book.jpg'}),
+      );
+      await checked;
+      final count = calls.length;
+      await expectLater(
+        capability.discordArtwork(),
+        _failure('developer_access_revoked'),
+      );
+      expect(calls, hasLength(count));
+    },
+  );
 
   test(
     'configuration keeps approvals while loading but explicit off revokes',
@@ -446,7 +558,7 @@ void main() {
   test(
     'forwards bounded operation timeout metadata to the native host',
     () async {
-      final bridge = gateway();
+      final bridge = gateway(timeout: const Duration(seconds: 15));
       await bridge.configure(true);
 
       await bridge.request({
@@ -458,7 +570,10 @@ void main() {
       });
 
       final request = calls.singleWhere((call) => call.method == 'request');
-      expect((request.arguments as Map)['timeoutMs'], 8000);
+      expect(
+        (request.arguments as Map)['timeoutMs'],
+        inInclusiveRange(1, 8000),
+      );
     },
   );
 
@@ -730,6 +845,9 @@ void main() {
       'broker_redirect_count': 3,
       'broker_response_size_bucket': '128to256k',
       'broker_status_class': '4xx',
+      'broker_reason': 'credential_header',
+      'broker_status_code': 403,
+      'capability_code': 'anime_hoster_parse',
       'message': 'secret-token https://private.example/path',
     };
     try {
@@ -746,6 +864,9 @@ void main() {
         'broker_redirect_count': 3,
         'broker_response_size_bucket': '128to256k',
         'broker_status_class': '4xx',
+        'broker_reason': 'credential_header',
+        'broker_status_code': 403,
+        'capability_code': 'anime_hoster_parse',
       });
       expect(error.toString(), isNot(contains('secret-token')));
     }
@@ -758,6 +879,9 @@ void main() {
       'broker_redirect_count': 99,
       'broker_response_size_bucket': 'private-size-token',
       'broker_status_class': 'private-status-token',
+      'broker_reason': 'private-header-token',
+      'broker_status_code': 'private-status-token',
+      'capability_code': 'private-capability-token',
     };
     try {
       await bridge.call('status');

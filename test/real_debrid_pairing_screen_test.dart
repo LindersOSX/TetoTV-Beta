@@ -90,9 +90,9 @@ void main() {
 
     await tester.pump(const Duration(milliseconds: 2));
 
-    expect(find.text('Could not connect'), findsOneWidget);
+    expect(find.text('Code expired'), findsOneWidget);
     expect(find.text('The authorization code expired.'), findsOneWidget);
-    expect(find.text('Try again'), findsOneWidget);
+    expect(find.text('New code'), findsOneWidget);
     expect(client.polls, 0);
     expect(tester.takeException(), isNull);
   });

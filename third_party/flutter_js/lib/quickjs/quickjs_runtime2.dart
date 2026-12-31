@@ -195,7 +195,10 @@ class QuickJsRuntime2 extends JavascriptRuntime {
 
     if (jsIsException(jsval) != 0) {
       jsFreeValue(ctx, jsval);
-      JSError exception = _parseJSException(ctx);
+      final parsed = _parseJSException(ctx);
+      final exception = parsed is JSError
+          ? parsed
+          : JSError(parsed ?? 'The JavaScript bridge callback failed.');
       return JsEvalResult(exception.toString(), exception, isError: true);
     }
     final result = _jsToDart(ctx, jsval);

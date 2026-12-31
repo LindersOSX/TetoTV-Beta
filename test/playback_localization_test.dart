@@ -152,6 +152,33 @@ void main() {
       );
       expect(reconnecting, contains(locale.text('HOST')));
       expect(reconnecting, contains(locale.text('RECONNECTING')));
+      final now = DateTime.utc(2026, 9, 23);
+      final waiting = watchPartyPlayerStatus(
+        WatchPartyState(
+          session: session.withRole(WatchPartyRole.host),
+          connection: WatchPartyConnection.connected,
+          snapshot: WatchPartySnapshot(
+            roomCode: session.roomCode,
+            role: WatchPartyRole.host,
+            revision: 1,
+            media: const WatchPartyMedia(
+              kind: 'anilist',
+              title: 'Example',
+              anilistId: 1,
+              episode: 1,
+            ),
+            playing: false,
+            position: Duration.zero,
+            effectiveAt: now,
+            serverTime: now,
+            participantCount: 1,
+            readyCount: 0,
+            expiresAt: now.add(const Duration(hours: 6)),
+          ),
+        ),
+        localizations: locale,
+      );
+      expect(waiting, contains(locale.text('WAITING FOR STREAMS')));
       expect(
         watchPartyPlayerStatus(const WatchPartyState(), localizations: locale),
         isNull,
@@ -173,7 +200,6 @@ void main() {
               language,
               TetoPlayerChrome(
                 engineKey: engine,
-                engineLabel: engine == 'mpv' ? 'MPV' : 'Media3 (Built in)',
                 title: 'A title from the provider 日本語',
                 streamLabel: 'Provider original label',
                 position: const Duration(minutes: 3),
@@ -270,10 +296,13 @@ void main() {
         find.text(translations.text('Choose caption size')),
         findsOneWidget,
       );
-      expect(find.text(translations.text('Extra large')), findsOneWidget);
+      for (final size in playerCaptionSizeValues) {
+        expect(find.text(size.round().toString()), findsOneWidget);
+      }
+      expect(find.text(translations.text('Extra large')), findsNothing);
       await tester.tap(find.byKey(const ValueKey('player-track-option-0')));
       await tester.pumpAndSettle();
-      expect(selected, 28);
+      expect(selected, 12);
       expect(tester.takeException(), isNull);
     });
   }

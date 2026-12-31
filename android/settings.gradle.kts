@@ -26,5 +26,3 @@ plugins {
 }
 
 include(":app")
-include(":aniyomi-compat")
-include(":cash-quickjs-android")

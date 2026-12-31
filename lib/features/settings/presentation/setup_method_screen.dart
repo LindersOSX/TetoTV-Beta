@@ -3,11 +3,15 @@ import 'dart:async';
 
 import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
+import 'package:anime_tv/core/theme/teto_ui_tokens.dart';
+import 'package:anime_tv/core/widgets/teto_back_button.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/core/tv/tv_navigation.dart';
 import 'package:anime_tv/features/settings/application/setup_progress_controller.dart';
 import 'package:anime_tv/features/settings/presentation/language_selection_screen.dart';
 import 'package:anime_tv/features/settings/presentation/setup_brand_header.dart';
+import 'package:anime_tv/features/settings/presentation/setup_chrome.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -18,10 +22,16 @@ const setupMethodRoutePath = '/setup/start';
 enum _SetupMethod { television, phone }
 
 class SetupMethodScreen extends ConsumerStatefulWidget {
-  const SetupMethodScreen({this.focusPhoneOnReady = false, super.key});
+  const SetupMethodScreen({
+    this.focusPhoneOnReady = false,
+    this.startWithLanguage = false,
+    super.key,
+  });
 
   static const routePath = setupMethodRoutePath;
+  static const restartLocation = '$setupMethodRoutePath?step=language';
   final bool focusPhoneOnReady;
+  final bool startWithLanguage;
 
   @override
   ConsumerState<SetupMethodScreen> createState() => _SetupMethodScreenState();
@@ -39,12 +49,25 @@ class _SetupMethodScreenState extends ConsumerState<SetupMethodScreen> {
   @override
   void initState() {
     super.initState();
+    _choosingLanguage = widget.startWithLanguage;
     unawaited(_prepare());
   }
 
   Future<void> _prepare() async {
-    await ref.read(setupProgressProvider.notifier).start();
+    final controller = ref.read(setupProgressProvider.notifier);
+    await controller.load();
+    await controller.start();
     if (!mounted) return;
+    final progress = ref.read(setupProgressProvider);
+    // Resume only unfinished on-device setup. Explicit reruns still begin at
+    // language, and returning from phone setup still offers the method choice.
+    if (!widget.startWithLanguage &&
+        !widget.focusPhoneOnReady &&
+        !progress.completed &&
+        progress.step != OnDeviceSetupStep.streaming) {
+      _chooseResumedSetup();
+      return;
+    }
     setState(() => _ready = true);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _choosingLanguage) return;
@@ -55,6 +78,13 @@ class _SetupMethodScreenState extends ConsumerState<SetupMethodScreen> {
         requestTvFocusAndReveal(node, towardEnd: true);
       }
     });
+  }
+
+  void _chooseResumedSetup() {
+    _navigating = true;
+    unawaited(
+      GoRouter.of(context).pushReplacement<void>('/setup?from=method-choice'),
+    );
   }
 
   @override
@@ -195,19 +225,7 @@ class _SetupMethodScreenState extends ConsumerState<SetupMethodScreen> {
               0.0,
               double.infinity,
             );
-            return DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: RadialGradient(
-                  center: const Alignment(.62, -.86),
-                  radius: 1.35,
-                  colors: [
-                    palette.accent.withValues(alpha: .16),
-                    palette.background,
-                    palette.background,
-                  ],
-                  stops: const [0, .46, 1],
-                ),
-              ),
+            return SetupBackdrop(
               child: SingleChildScrollView(
                 padding: padding,
                 child: ConstrainedBox(
@@ -215,7 +233,7 @@ class _SetupMethodScreenState extends ConsumerState<SetupMethodScreen> {
                   child: Align(
                     alignment: Alignment.topCenter,
                     child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 1080),
+                      constraints: const BoxConstraints(maxWidth: 960),
                       child: Column(
                         mainAxisAlignment: MainAxisAlignment.start,
                         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -225,14 +243,13 @@ class _SetupMethodScreenState extends ConsumerState<SetupMethodScreen> {
                               Focus(
                                 canRequestFocus: false,
                                 onKeyEvent: _handleBackButtonKey,
-                                child: IconButton.filledTonal(
+                                child: TetoBackButton(
                                   key: const ValueKey('setup-method-back'),
                                   focusNode: _backFocusNode,
                                   tooltip: context.tr('Back'),
                                   onPressed: _navigating
                                       ? null
                                       : _backToLanguage,
-                                  icon: const Icon(Icons.arrow_back_rounded),
                                 ),
                               ),
                               const SizedBox(width: 16),
@@ -250,177 +267,186 @@ class _SetupMethodScreenState extends ConsumerState<SetupMethodScreen> {
                                 ? 28
                                 : 36,
                           ),
-                          LocalizedText(
-                            'How would you like to set up TetoTV?',
-                            textAlign: horizontal
-                                ? TextAlign.left
-                                : TextAlign.center,
-                            style: Theme.of(context).textTheme.displaySmall
-                                ?.copyWith(
-                                  fontSize: shortLandscape
-                                      ? 31
-                                      : horizontal
-                                      ? 38
-                                      : 32,
-                                  height: 1.08,
-                                ),
-                          ),
-                          SizedBox(height: shortLandscape ? 6 : 10),
-                          LocalizedText(
-                            'Choose the setup method that works best for you.',
-                            textAlign: horizontal
-                                ? TextAlign.left
-                                : TextAlign.center,
-                            style: Theme.of(context).textTheme.bodyLarge,
-                          ),
-                          SizedBox(
-                            height: shortLandscape
-                                ? 16
-                                : horizontal
-                                ? 28
-                                : 26,
-                          ),
-                          if (horizontal)
-                            SizedBox(
-                              height: shortLandscape ? 170 : 226,
-                              child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  Expanded(
-                                    child: _SetupMethodCard(
-                                      key: const ValueKey('setup-method-tv'),
-                                      focusNode: _televisionFocusNode,
-                                      enabled: _ready && !_navigating,
-                                      icon: Icons.tv_rounded,
-                                      title: 'Setup on device',
-                                      description:
-                                          'Complete every setup step directly '
-                                          'on this device.',
-                                      detail: 'Simple D-pad setup',
-                                      compact: shortLandscape,
-                                      onPressed: () =>
-                                          _choose('/setup?from=method-choice'),
-                                      onKeyEvent: (_, event) =>
-                                          _handleChoiceKey(
-                                            _SetupMethod.television,
-                                            event,
-                                            horizontal: true,
-                                          ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 22),
-                                  Expanded(
-                                    child: _SetupMethodCard(
-                                      key: const ValueKey('setup-method-phone'),
-                                      focusNode: _phoneFocusNode,
-                                      enabled: _ready && !_navigating,
-                                      icon: Icons.phone_android_rounded,
-                                      title: 'Setup on another device',
-                                      description:
-                                          'Use a phone, tablet, or computer while '
-                                          'this device stays on the setup screen.',
-                                      detail: 'Phone-friendly setup',
-                                      compact: shortLandscape,
-                                      onPressed: () => _choose('/setup/phone'),
-                                      onKeyEvent: (_, event) =>
-                                          _handleChoiceKey(
-                                            _SetupMethod.phone,
-                                            event,
-                                            horizontal: true,
-                                          ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            )
-                          else
-                            Column(
+                          SetupPanel(
+                            enabled: horizontal,
+                            child: Column(
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
-                                _SetupMethodCard(
-                                  key: const ValueKey('setup-method-tv'),
-                                  focusNode: _televisionFocusNode,
-                                  enabled: _ready && !_navigating,
-                                  icon: Icons.tv_rounded,
-                                  title: 'Setup on device',
-                                  description:
-                                      'Complete every setup step directly '
-                                      'on this device.',
-                                  detail: 'Simple on-device setup',
-                                  compact: true,
-                                  onPressed: () =>
-                                      _choose('/setup?from=method-choice'),
-                                  onKeyEvent: (_, event) => _handleChoiceKey(
-                                    _SetupMethod.television,
-                                    event,
-                                    horizontal: false,
-                                  ),
+                                SetupSectionHeading(
+                                  icon: Icons.settings_suggest_outlined,
+                                  title: 'How would you like to set up TetoTV?',
+                                  subtitle:
+                                      'Choose the setup method that works best for you.',
+                                  compact: shortLandscape || !horizontal,
                                 ),
-                                const SizedBox(height: 16),
-                                _SetupMethodCard(
-                                  key: const ValueKey('setup-method-phone'),
-                                  focusNode: _phoneFocusNode,
-                                  enabled: _ready && !_navigating,
-                                  icon: Icons.phone_android_rounded,
-                                  title: 'Setup on another device',
-                                  description:
-                                      'Use a phone, tablet, or computer while '
-                                      'this device stays on the setup screen.',
-                                  detail: 'Optimized for touch',
-                                  compact: true,
-                                  onPressed: () => _choose('/setup/phone'),
-                                  onKeyEvent: (_, event) => _handleChoiceKey(
-                                    _SetupMethod.phone,
-                                    event,
-                                    horizontal: false,
-                                  ),
+                                SizedBox(
+                                  height: shortLandscape
+                                      ? 16
+                                      : horizontal
+                                      ? 28
+                                      : 26,
                                 ),
-                              ],
-                            ),
-                          SizedBox(
-                            height: shortLandscape
-                                ? 12
-                                : horizontal
-                                ? 22
-                                : 18,
-                          ),
-                          AnimatedSwitcher(
-                            duration: const Duration(milliseconds: 140),
-                            child: _ready
-                                ? LocalizedText(
-                                    'You can adjust these choices later in Settings.',
-                                    key: const ValueKey(
-                                      'setup-method-ready-message',
+                                if (horizontal)
+                                  IntrinsicHeight(
+                                    child: Row(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.stretch,
+                                      children: [
+                                        Expanded(
+                                          child: _SetupMethodCard(
+                                            key: const ValueKey(
+                                              'setup-method-tv',
+                                            ),
+                                            focusNode: _televisionFocusNode,
+                                            enabled: _ready && !_navigating,
+                                            icon: Icons.tv_rounded,
+                                            title: 'Setup on device',
+                                            description:
+                                                'Complete every setup step directly '
+                                                'on this device.',
+                                            detail: 'Simple D-pad setup',
+                                            compact: shortLandscape,
+                                            onPressed: () => _choose(
+                                              '/setup?from=method-choice',
+                                            ),
+                                            onKeyEvent: (_, event) =>
+                                                _handleChoiceKey(
+                                                  _SetupMethod.television,
+                                                  event,
+                                                  horizontal: true,
+                                                ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 22),
+                                        Expanded(
+                                          child: _SetupMethodCard(
+                                            key: const ValueKey(
+                                              'setup-method-phone',
+                                            ),
+                                            focusNode: _phoneFocusNode,
+                                            enabled: _ready && !_navigating,
+                                            icon: Icons.phone_android_rounded,
+                                            title: 'Setup on another device',
+                                            description:
+                                                'Use a phone, tablet, or computer while '
+                                                'this device stays on the setup screen.',
+                                            detail: 'Phone-friendly setup',
+                                            compact: shortLandscape,
+                                            onPressed: () =>
+                                                _choose('/setup/phone'),
+                                            onKeyEvent: (_, event) =>
+                                                _handleChoiceKey(
+                                                  _SetupMethod.phone,
+                                                  event,
+                                                  horizontal: true,
+                                                ),
+                                          ),
+                                        ),
+                                      ],
                                     ),
-                                    textAlign: TextAlign.center,
-                                    style: Theme.of(
-                                      context,
-                                    ).textTheme.bodyMedium,
                                   )
-                                : Row(
-                                    key: const ValueKey(
-                                      'setup-method-preparing',
-                                    ),
-                                    mainAxisAlignment: MainAxisAlignment.center,
+                                else
+                                  Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
                                     children: [
-                                      SizedBox.square(
-                                        dimension: 18,
-                                        child: CircularProgressIndicator(
-                                          strokeWidth: 2,
-                                          color: palette.accentBright,
+                                      _SetupMethodCard(
+                                        key: const ValueKey('setup-method-tv'),
+                                        focusNode: _televisionFocusNode,
+                                        enabled: _ready && !_navigating,
+                                        icon: Icons.tv_rounded,
+                                        title: 'Setup on device',
+                                        description:
+                                            'Complete every setup step directly '
+                                            'on this device.',
+                                        detail: 'Simple on-device setup',
+                                        compact: true,
+                                        onPressed: () => _choose(
+                                          '/setup?from=method-choice',
                                         ),
+                                        onKeyEvent: (_, event) =>
+                                            _handleChoiceKey(
+                                              _SetupMethod.television,
+                                              event,
+                                              horizontal: false,
+                                            ),
                                       ),
-                                      const SizedBox(width: 10),
-                                      Flexible(
-                                        child: LocalizedText(
-                                          'Preparing setup…',
-                                          style: Theme.of(
-                                            context,
-                                          ).textTheme.bodyMedium,
+                                      const SizedBox(height: 16),
+                                      _SetupMethodCard(
+                                        key: const ValueKey(
+                                          'setup-method-phone',
                                         ),
+                                        focusNode: _phoneFocusNode,
+                                        enabled: _ready && !_navigating,
+                                        icon: Icons.phone_android_rounded,
+                                        title: 'Setup on another device',
+                                        description:
+                                            'Use a phone, tablet, or computer while '
+                                            'this device stays on the setup screen.',
+                                        detail: 'Optimized for touch',
+                                        compact: true,
+                                        onPressed: () =>
+                                            _choose('/setup/phone'),
+                                        onKeyEvent: (_, event) =>
+                                            _handleChoiceKey(
+                                              _SetupMethod.phone,
+                                              event,
+                                              horizontal: false,
+                                            ),
                                       ),
                                     ],
                                   ),
+                                SizedBox(
+                                  height: shortLandscape
+                                      ? 12
+                                      : horizontal
+                                      ? 22
+                                      : 18,
+                                ),
+                                AnimatedSwitcher(
+                                  duration: const Duration(milliseconds: 140),
+                                  child: _ready
+                                      ? LocalizedText(
+                                          'You can adjust these choices later in Settings.',
+                                          key: const ValueKey(
+                                            'setup-method-ready-message',
+                                          ),
+                                          textAlign: TextAlign.center,
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .bodyMedium
+                                              ?.copyWith(
+                                                color: palette.mutedText,
+                                              ),
+                                        )
+                                      : Row(
+                                          key: const ValueKey(
+                                            'setup-method-preparing',
+                                          ),
+                                          mainAxisAlignment:
+                                              MainAxisAlignment.center,
+                                          children: [
+                                            SizedBox.square(
+                                              dimension: 18,
+                                              child: CircularProgressIndicator(
+                                                strokeWidth: 2,
+                                                color: palette.accentBright,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 10),
+                                            Flexible(
+                                              child: LocalizedText(
+                                                'Preparing setup…',
+                                                style: Theme.of(
+                                                  context,
+                                                ).textTheme.bodyMedium,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                ),
+                              ],
+                            ),
                           ),
                         ],
                       ),
@@ -463,7 +489,7 @@ class _SetupMethodCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = context.appPalette;
-    final radius = BorderRadius.circular(compact ? 18 : 22);
+    final radius = BorderRadius.circular(TetoBoxStyle.radius);
     return Semantics(
       enabled: enabled,
       label: title,
@@ -474,23 +500,18 @@ class _SetupMethodCard extends StatelessWidget {
           excluding: !enabled,
           child: AnimatedOpacity(
             opacity: enabled ? 1 : .58,
-            duration: const Duration(milliseconds: 140),
+            duration: TetoUiMotion.reveal,
             child: TvFocusable(
               focusNode: focusNode,
               onPressed: onPressed,
               onKeyEvent: onKeyEvent,
-              focusScale: compact ? 1.015 : 1.025,
+              focusScale: 1,
+              showFocusContrastKeyline: false,
               borderRadius: radius,
               child: Container(
-                constraints: BoxConstraints(minHeight: compact ? 158 : 214),
+                constraints: BoxConstraints(minHeight: compact ? 170 : 226),
                 padding: const EdgeInsets.all(20),
-                decoration: BoxDecoration(
-                  color: palette.surface.withValues(alpha: .96),
-                  borderRadius: radius,
-                  border: Border.all(
-                    color: palette.primaryText.withValues(alpha: .1),
-                  ),
-                ),
+                decoration: TetoBoxStyle.decoration(palette),
                 child: compact
                     ? Row(
                         children: [
@@ -587,7 +608,7 @@ class _MethodCopy extends StatelessWidget {
       children: [
         LocalizedText(
           title,
-          maxLines: 1,
+          maxLines: 2,
           overflow: TextOverflow.ellipsis,
           style: Theme.of(context).textTheme.titleLarge?.copyWith(
             fontSize: compact ? 19 : 23,
@@ -597,7 +618,7 @@ class _MethodCopy extends StatelessWidget {
         SizedBox(height: compact ? 6 : 8),
         LocalizedText(
           description,
-          maxLines: compact ? 2 : 3,
+          maxLines: 3,
           overflow: TextOverflow.ellipsis,
           style: Theme.of(
             context,

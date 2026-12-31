@@ -9,7 +9,7 @@ JARs.
 
 Run the script on Linux x86-64. Windows contributors can use WSL2. The script
 requires Git, curl, unzip, tar, CMake, Meson, Ninja, Autotools, pkg-config,
-NASM, Make, a JDK 17 `java`/`javac`/`jar`, and `jq`.
+NASM, Make, Python 3, a JDK 17 `java`/`javac`/`jar`, and `jq`.
 
 ```bash
 ./tool/native/build_native_playback.sh
@@ -23,7 +23,9 @@ digest match this script.
 
 If a component completed before a later component failed, rerun with
 `TETOTV_NATIVE_SKIP_LIBMPV=1` or `TETOTV_NATIVE_SKIP_LIBTORRENT4J=1`. A skip is
-accepted only when all expected prior output JARs are present.
+accepted only when all expected prior output JARs are present and match their
+prior self-build provenance. Reused stages are explicitly recorded; retain
+`REUSED_NATIVE_INPUT_PROVENANCE.json` alongside the new provenance.
 
 ## Outputs
 
@@ -38,12 +40,21 @@ accepted only when all expected prior output JARs are present.
 The two default JARs contain self-built `libmpv.so` and
 `libmediakitandroidhelper.so`. The Android libtorrent JARs contain self-built
 `libtorrent4j.so`; the core JAR contains the wrapper compiled from the pinned
-Java source. The current set is identified as `2.1.0-38-tetotv.2` in the
+Java source. The current set is identified as `2.1.0-38-tetotv.3` in the
 release manifest while retaining upstream-compatible JAR file names. JAR entry
 times and source-build environment values are fixed where practical. Both ARM
 libtorrent outputs use 16 KiB-compatible ELF LOAD alignment. The build adds the
 required maximum/common page-size linker options only for ARMv7 because NDK
 r28 already produces compliant ARM64 segments.
+
+The `tetotv.3` native revision applies `torrent_cache/prepare_sources.py` to
+each disposable ABI tree. It validates the exact upstream source hashes and
+adds the versioned, disk-backed bounded-cache JNI extension. Retain the full
+`torrent_cache` directory beside `BUILD_NATIVE_PLAYBACK.sh` in a corresponding
+source bundle. Existing `tetotv.2` binary hashes do not describe rebuilt,
+patched outputs: regenerate provenance and review the native manifest before
+distributing them. Do not reuse old JAR hashes or claim real-TV validation
+from the synthetic cache test alone.
 
 ## Source and toolchain policy
 

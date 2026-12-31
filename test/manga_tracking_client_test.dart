@@ -64,6 +64,100 @@ Map<String, Object> _aniRecord({int id = 42, String type = 'MANGA'}) => {
 
 void main() {
   test(
+    'Reading list uses AniList manga CURRENT only, with bounded pagination',
+    () async {
+      final adapter = _Adapter(
+        (_) => _json({
+          'data': {
+            'Page': {
+              'pageInfo': {'hasNextPage': true},
+              'mediaList': [
+                {
+                  'status': 'CURRENT',
+                  'progress': 7,
+                  'media': {
+                    ..._aniRecord(),
+                    'coverImage': {
+                      'large':
+                          'https://s4.anilist.co/file/anilistcdn/media/manga/cover/large/42.jpg',
+                    },
+                  },
+                },
+                {
+                  'status': 'COMPLETED',
+                  'progress': 100,
+                  'media': _aniRecord(id: 2),
+                },
+                {
+                  'status': 'CURRENT',
+                  'progress': 1,
+                  'media': {..._aniRecord(id: 3), 'format': 'NOVEL'},
+                },
+                {
+                  'status': 'CURRENT',
+                  'progress': 1,
+                  'media': _aniRecord(id: 4, type: 'ANIME'),
+                },
+              ],
+            },
+          },
+        }),
+      );
+      final client = _client(TrackingProvider.anilist, adapter);
+      addTearDown(client.close);
+      final page = await client.readingPage(page: 2, accountId: '77');
+      expect(page.items, hasLength(1));
+      expect(page.hasMore, isTrue);
+      expect(page.items.single.completedChapters, 7);
+      expect(page.items.single.cover?.host, 's4.anilist.co');
+      final payload = jsonDecode(adapter.bodies.single) as Map;
+      expect(payload['query'], contains('type: MANGA, status: CURRENT'));
+      expect(payload['variables'], {'userId': 77, 'page': 2});
+      expect(adapter.requests.single.method, 'POST');
+    },
+  );
+  test(
+    'MAL Reading page does not follow next URLs or send a list update',
+    () async {
+      final adapter = _Adapter(
+        (_) => _json({
+          'data': [
+            {
+              'node': {
+                'id': 42,
+                'title': 'Chosen Manga',
+                'media_type': 'manga',
+                'num_chapters': 100,
+                'main_picture': {
+                  'large': 'https://cdn.myanimelist.net/images/manga/1/42.jpg',
+                },
+              },
+              'list_status': {'status': 'reading', 'num_chapters_read': 9},
+            },
+            {
+              'node': {'id': 43, 'title': 'Not Reading'},
+              'list_status': {'status': 'completed', 'num_chapters_read': 3},
+            },
+          ],
+          'paging': {'next': 'https://untrusted.invalid/steal'},
+        }),
+      );
+      final client = _client(TrackingProvider.myAnimeList, adapter);
+      addTearDown(client.close);
+      final page = await client.readingPage(page: 3, accountId: '77');
+      expect(page.items.single.completedChapters, 9);
+      expect(page.items.single.cover?.host, 'cdn.myanimelist.net');
+      expect(page.hasMore, isTrue);
+      final request = adapter.requests.single;
+      expect(request.method, 'GET');
+      expect(request.uri.host, 'api.myanimelist.net');
+      expect(request.uri.path, '/v2/users/@me/mangalist');
+      expect(request.uri.queryParameters, containsPair('status', 'reading'));
+      expect(request.uri.queryParameters, containsPair('offset', '100'));
+      expect(request.followRedirects, isFalse);
+    },
+  );
+  test(
     'AniList search is manga-only, bounded, and filters malformed rows',
     () async {
       final adapter = _Adapter(

@@ -9,11 +9,13 @@ final secureStorageProvider = Provider<FlutterSecureStorage>(
 
 const authBrokerUrlStorageKey = 'auth_broker_base_url';
 
-// SHA-256 of the retired production broker host. Keeping only the digest lets
+// SHA-256 digests of retired first-party broker hosts. Keeping only digests lets
 // upgraded installs migrate an old secure-storage override without shipping
 // the obsolete host as a usable endpoint in the APK.
-const _retiredAuthBrokerHostDigest =
-    'c1b1c05446512fd0caf6636ce467d13d3fb001b8810799f842d83a8880c00a5c';
+const _retiredAuthBrokerHostDigests = {
+  'c1b1c05446512fd0caf6636ce467d13d3fb001b8810799f842d83a8880c00a5c',
+  'fbf43d55aee701812e068417ee6a0981f15452a5b3d733ef272725a9baac11fa',
+};
 
 class AuthBrokerNotConfigured implements Exception {
   const AuthBrokerNotConfigured();
@@ -48,9 +50,9 @@ Future<String?> effectiveAuthBrokerBaseUrl(FlutterSecureStorage storage) async {
   final configured = normalizeAuthBrokerBaseUrl(AppConfig.authBrokerBaseUrl);
   if (savedUrl == null) return configured;
   final savedHost = Uri.parse(savedUrl).host.toLowerCase();
-  final isRetiredProductionHost =
-      sha256.convert(savedHost.codeUnits).toString() ==
-      _retiredAuthBrokerHostDigest;
+  final isRetiredProductionHost = _retiredAuthBrokerHostDigests.contains(
+    sha256.convert(savedHost.codeUnits).toString(),
+  );
   if (!isRetiredProductionHost) return savedUrl;
 
   // This is a one-way, best-effort migration. A storage write failure must not

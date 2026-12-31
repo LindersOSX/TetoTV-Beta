@@ -19,23 +19,35 @@ void main() {
 
       expect(
         readme,
-        contains('The preference is enabled by default, setup asks'),
-      );
-      expect(readme, contains('Core Manga does not require Developer Mode'));
-      expect(readme, isNot(contains('Access still requires Developer Mode')));
-      expect(
-        repositoryGuide,
-        contains('without deleting saved local data or blocking core Manga'),
-      );
-      expect(
-        prose('docs/MANGA_READER.md'),
-        contains('core Manga reader does not require Developer Mode'),
+        contains(
+          'The preference is enabled by default and does not require Experimental options',
+        ),
       );
       expect(
         readme,
         contains(
-          'Experimental Aniyomi compatibility remains Developer Mode-only',
+          'Aniyomi anime and manga extensions do not require Experimental options',
         ),
+      );
+      expect(
+        readme,
+        isNot(contains('Core Manga does not require Developer Mode')),
+      );
+      expect(
+        repositoryGuide,
+        contains(
+          'without deleting saved local data or revoking approved anime extensions',
+        ),
+      );
+      expect(
+        prose('docs/MANGA_READER.md'),
+        contains(
+          'Manga reader is a standard feature and does not require Experimental options',
+        ),
+      );
+      expect(
+        readme,
+        contains('manga extensions retain the reader\'s access setting'),
       );
       expect(
         readme.toLowerCase(),

@@ -1,7 +1,9 @@
+import 'package:anime_tv/core/widgets/teto_dialog.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
 import 'dart:async';
 
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
 import 'package:anime_tv/core/widgets/copyable_code_interaction.dart';
 import 'package:anime_tv/core/widgets/copyable_qr_interaction.dart';
 import 'package:anime_tv/features/marketplace/application/source_pairing_controller.dart';
@@ -10,10 +12,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
-Future<void> showSourcePairingDialog(BuildContext context) => showDialog<void>(
-  context: context,
-  builder: (_) => const SourcePairingDialog(),
-);
+Future<void> showSourcePairingDialog(BuildContext context) =>
+    showTetoDialog<void>(
+      context: context,
+      builder: (_) => const SourcePairingDialog(),
+    );
 
 class SourcePairingDialog extends ConsumerStatefulWidget {
   const SourcePairingDialog({super.key});
@@ -71,7 +74,8 @@ class _SourcePairingDialogState extends ConsumerState<SourcePairingDialog>
         if (didPop) _controller.stop();
       },
       child: Dialog(
-        backgroundColor: context.appPalette.surface,
+        backgroundColor: TetoBoxStyle.fill(context.appPalette),
+        shape: TetoBoxStyle.shape(context.appPalette),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 900, maxHeight: 700),
           child: Padding(
@@ -251,14 +255,14 @@ class _WaitingForSources extends StatelessWidget {
             ),
             const SizedBox(height: 14),
             CopyableCodeInteraction(
-              code: session.userCode,
+              code: session.displayCode,
               semanticsLabel: context.tr(
                 "Marketplace source-pairing code {value1}",
-                {'value1': session.userCode},
+                {'value1': session.displayCode},
               ),
               confirmationMessage: context.tr("Source-pairing code copied."),
               child: Text(
-                session.userCode,
+                session.displayCode,
                 key: const ValueKey('source-pairing-user-code'),
                 style: TextStyle(
                   color: context.appPalette.accentBright,
@@ -269,13 +273,41 @@ class _WaitingForSources extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 12),
+            if (session.confirmationCode != null) ...[
+              Text(
+                context.tr('Confirm these six digits match your phone'),
+                style: TextStyle(color: context.appPalette.mutedText),
+              ),
+              Text(
+                session.confirmationCode!,
+                style: const TextStyle(
+                  fontSize: 24,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 3,
+                ),
+              ),
+              const SizedBox(height: 10),
+            ],
             Text(
               context.tr(
-                "Paste Marketplace repository and Torrent source manifest URLs on your phone. This device validates every destination before saving it.",
+                session.sourceTypes.contains('http_addon')
+                    ? 'Add HTTPS stream add-ons or repositories on your phone. Private add-on links are encrypted for this device before being sent.'
+                    : session.sourceTypes.isNotEmpty
+                    ? "Paste web, torrent or Aniyomi repository URLs on your phone. This device validates them. Extensions still need your approval in Browse."
+                    : "Paste Marketplace repository and Torrent source manifest URLs on your phone. This device validates every destination before saving it.",
               ),
               textAlign: TextAlign.start,
               style: TextStyle(color: context.appPalette.mutedText),
             ),
+            if (!session.sourceTypes.contains('http_addon')) ...[
+              const SizedBox(height: 8),
+              Text(
+                context.tr(
+                  'Update the pairing service to add private HTTPS stream add-ons with your phone.',
+                ),
+                style: TextStyle(color: context.appPalette.mutedText),
+              ),
+            ],
           ],
         );
         return SingleChildScrollView(
@@ -335,6 +367,20 @@ class _CompletionStatus extends StatelessWidget {
       return context.tr(state.message ?? 'Try again with a new one-time code.');
     }
     final added = <String>[
+      if (summary.httpAddonsAdded > 0)
+        context.tr(
+          summary.httpAddonsAdded == 1
+              ? '{count} HTTP add-on'
+              : '{count} HTTP add-ons',
+          {'count': summary.httpAddonsAdded},
+        ),
+      if (summary.aniyomiRepositoriesAdded > 0)
+        context.tr(
+          summary.aniyomiRepositoriesAdded == 1
+              ? '{count} Aniyomi repository'
+              : '{count} Aniyomi repositories',
+          {'count': summary.aniyomiRepositoriesAdded},
+        ),
       if (summary.repositoriesAdded > 0)
         context.tr(
           summary.repositoriesAdded == 1
@@ -350,12 +396,7 @@ class _CompletionStatus extends StatelessWidget {
           {'count': summary.manifestsAdded},
         ),
     ];
-    final sources = added.length == 2
-        ? context.tr('{first} and {second}', {
-            'first': added[0],
-            'second': added[1],
-          })
-        : added.firstOrNull ?? '';
+    final sources = added.join(' • ');
     var message = added.isEmpty
         ? context.tr('No sources were added.')
         : context.tr('Added {sources}.', {'sources': sources});

@@ -79,6 +79,10 @@ Human/native-speaker review is still useful for translation nuance.
 `Localizations` and Material/Cupertino delegates. Feature catalogs live under
 `lib/core/localization/catalogs/`.
 
+Register catalogs once in `catalogs/catalog_registry.dart`. Both the running
+app and the standalone audit use that pure-Dart registry, so an audit cannot
+silently miss a catalog already registered in the UI.
+
 Use `context.tr('Message')` or the const-friendly `LocalizedText('Message')`
 for app-authored copy. Use ordinary `Text` for external content.
 
@@ -110,8 +114,22 @@ flutter test
 ```
 
 The read-only AST audit identifies untranslated literal `Text` messages and
-missing literal catalog entries. It does not prove every dynamically assembled
-message is covered; review helper-generated UI labels whenever adding features.
+missing literal catalog entries, including conditional/switch translation keys
+and the complete `one`/`other` messages passed to the plural helper. It does not
+prove every dynamically assembled message is covered; review helper-generated
+UI labels whenever adding features. Enum-based Windows shortcut labels and
+validation messages have separate translation-coverage tests. Shortcut search
+accepts translated action/group names as well as canonical English labels;
+saved shortcut identifiers and technical key chords do not change.
+
+`DesktopMenuAction` labels are app-authored message keys; the shared Windows
+context menu translates them when displayed. Do not use media titles or user
+input as action-label keys. `aniyomiFailureMessageKey` marks fixed app-owned
+provider-error copy that is translated later in the source picker, keeping the
+error/report representation locale-independent. External provider wording stays
+unchanged. The audit checks both helpers, with in-memory regression fixtures so
+missing helper-generated translations cannot silently pass. Provider-message
+tests also ensure keys survive the bounded error formatter without truncation.
 The explicitly allowlisted exceptions are brands, protocol/example strings,
 technical units and copyright attribution.
 

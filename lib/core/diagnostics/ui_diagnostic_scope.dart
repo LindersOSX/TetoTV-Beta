@@ -126,6 +126,7 @@ class _UiDiagnosticScopeState extends State<UiDiagnosticScope>
         physicalWidth: view.physicalSize.width,
         physicalHeight: view.physicalSize.height,
         pixelRatio: view.devicePixelRatio,
+        layoutPixelRatio: media.devicePixelRatio,
         textScale: media.textScaler.scale(16) / 16,
       );
     } catch (_) {
@@ -231,8 +232,14 @@ class _UiDiagnosticScopeState extends State<UiDiagnosticScope>
       List<double>? rect;
       final render = focusContext.findRenderObject();
       if (render is RenderBox && render.attached && render.hasSize) {
-        final origin = render.localToGlobal(Offset.zero);
-        rect = [origin.dx, origin.dy, render.size.width, render.size.height];
+        // Display Studio can scale the whole interface independently of the
+        // Windows DPI. Transform the bounds as well as the origin so all four
+        // numbers use the window-logical coordinate space recorded above.
+        final bounds = MatrixUtils.transformRect(
+          render.getTransformTo(null),
+          Offset.zero & render.size,
+        );
+        rect = [bounds.left, bounds.top, bounds.width, bounds.height];
       }
       final position = Scrollable.maybeOf(focusContext)?.position;
       _recorder.recordFocus(

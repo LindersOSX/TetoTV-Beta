@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:anime_tv/core/storage/tetotv_database.dart';
+import 'package:anime_tv/core/diagnostics/diagnostic_incident_bus.dart';
 import 'package:anime_tv/features/downloads/data/download_repository.dart';
 import 'package:anime_tv/features/downloads/domain/download_job.dart';
 import 'package:anime_tv/features/downloads/domain/offline_media_metadata.dart';
@@ -19,6 +20,51 @@ void main() {
   tearDown(() async {
     if (await temporary.exists()) await temporary.delete(recursive: true);
   });
+
+  test(
+    'failed download persistence reports no media identity or private paths',
+    () async {
+      final database = await _openV8(temporary);
+      final repository = DownloadRepository.forDatabase(database);
+      final received = <DiagnosticIncident>[];
+      diagnosticIncidentListener = received.add;
+      addTearDown(() => diagnosticIncidentListener = null);
+      try {
+        await repository.upsertJob(
+          _job(
+            id: 'secret-episode',
+            queue: 0,
+            status: DownloadJobStatus.completed,
+          ),
+        );
+        expect(received, isEmpty);
+        await repository.upsertJob(
+          _job(
+            id: 'secret-episode',
+            queue: 0,
+            status: DownloadJobStatus.failed,
+          ).copyWith(
+            errorCode: 'disk_full',
+            errorMessage: '/private/episode.mkv',
+          ),
+        );
+        expect(received, hasLength(1));
+        expect(received.single.message, contains('disk_full'));
+        expect(received.single.message, isNot(contains('secret-episode')));
+        expect(received.single.message, isNot(contains('Example')));
+        expect(
+          received.single.context.toString(),
+          isNot(contains('/private/episode.mkv')),
+        );
+        expect(
+          (await repository.job('secret-episode'))!.status,
+          DownloadJobStatus.failed,
+        );
+      } finally {
+        await database.close();
+      }
+    },
+  );
 
   test(
     'v7 to v8 migration preserves rows and creates download tables',

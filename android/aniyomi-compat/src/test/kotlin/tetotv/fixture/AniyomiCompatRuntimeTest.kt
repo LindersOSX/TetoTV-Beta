@@ -1,5 +1,6 @@
 package tetotv.fixture
 
+import aniyomi.lib.m3u8server.M3u8ServerManager
 import android.app.Application
 import android.content.Context
 import dev.animetv.anime_tv.aniyomi.compat.AniyomiCompatRuntime
@@ -17,6 +18,8 @@ import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.FetchType
 import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
+import eu.kanade.tachiyomi.animesource.model.SAnimeEpisodeUpdate
+import eu.kanade.tachiyomi.animesource.model.SAnimeSeasonUpdate
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
@@ -36,6 +39,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.Headers
+import okhttp3.OkHttpClient
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
@@ -55,6 +60,21 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class AniyomiCompatRuntimeTest {
+    @Test fun api17BaseSourceSupportsSearchCombinedUpdatesAndHosterVideos() {
+        val type = FixtureApi17AnimeSource::class.java
+        val search = execute(type, "anime", "search", apiVersion = "17")
+        assertEquals("Fixture API 17", search.getJSONArray("items").getJSONObject(0).getString("title"))
+        val details = execute(type, "anime", "details", apiVersion = "17")
+        assertEquals("Combined episode details", details.getJSONObject("item").getString("description"))
+        val seasonDetails = execute(type, "anime", "details", apiVersion = "17", requestFields = mapOf("fetchType" to "seasons"))
+        assertEquals("Combined season details", seasonDetails.getJSONObject("item").getString("description"))
+        val episodes = execute(type, "anime", "episodes", apiVersion = "17")
+        assertEquals(1, episodes.getJSONArray("chapters").length())
+        val seasons = execute(type, "anime", "seasons", apiVersion = "17", requestFields = mapOf("targetSeason" to 1))
+        assertEquals(1, seasons.getJSONArray("seasons").length())
+        val videos = execute(type, "anime", "videos", apiVersion = "17")
+        assertEquals("https://media.example.test/api17.mp4", videos.getJSONArray("videos").getJSONObject(0).getString("url"))
+    }
     private fun execute(
         type: Class<*>,
         kind: String,
@@ -74,6 +94,15 @@ class AniyomiCompatRuntimeTest {
     @Test fun factoryEnumeratesRealSourceAndStableId() {
         val result = execute(FixtureAnimeFactory::class.java, "anime", "sources")
         assertEquals("42", result.getJSONArray("sources").getJSONObject(0).getString("id"))
+    }
+
+    @Test fun optionalAudioInspectionUsesSourceFiltersWithoutChangingDiscoveryOrSearching() {
+        val result = execute(FixtureAudioAnimeSource::class.java, "anime", "audioSupport")
+        assertEquals("both", result.getString("audioSupport"))
+        val unknown = execute(FixtureAnimeSource::class.java, "anime", "audioSupport")
+        assertEquals("notReported", unknown.getString("audioSupport"))
+        val discovered = execute(FixtureAudioAnimeSource::class.java, "anime", "sources")
+        assertEquals("42", discovered.getJSONArray("sources").getJSONObject(0).getString("id"))
     }
 
     @Test fun kickAssStyleMultiwordSearchUsesRealAsyncBrokerChainAndCanContinueToVideos() {
@@ -287,6 +316,33 @@ class AniyomiCompatRuntimeTest {
         assertFalse(headers.has("Cache-Control"))
     }
 
+    @Test fun bridgePlaybackMetadataIsScopedToItsExactUrlAndExplicitHeadersWin() {
+        val result = execute(BridgeMetadataAnimeSource::class.java, "anime", "videos")
+        val videos = result.getJSONArray("videos")
+        assertEquals(3, videos.length())
+        val bridged = videos.getJSONObject(0).getJSONObject("headers")
+        assertEquals("https://embed.example.test/", bridged.getString("Referer"))
+        assertEquals("fixture-agent", bridged.getString("User-Agent"))
+        val explicit = videos.getJSONObject(1).getJSONObject("headers")
+        assertEquals("https://embed.example.test/", explicit.getString("Referer"))
+        assertEquals("explicit-agent", explicit.getString("user-agent"))
+        assertFalse(explicit.has("User-Agent"))
+        assertEquals(0, videos.getJSONObject(2).getJSONObject("headers").length())
+        assertEquals(1, result.getInt("localHlsBridgeCount"))
+        val next = execute(UnbridgedMetadataAnimeSource::class.java, "anime", "videos")
+        assertEquals(0, next.getJSONArray("videos").getJSONObject(0).getJSONObject("headers").length())
+    }
+
+    @Test fun blockedMediaRowReportsOnlyItsKnownHostCapability() {
+        val failure = assertThrows(AniyomiRuntimeFailure::class.java) {
+            execute(UnsupportedMetadataAnimeSource::class.java, "anime", "videos")
+        }
+        assertEquals("unsupported_extension_capability", failure.errorCode)
+        assertEquals("source_videos", failure.stage)
+        assertEquals("media_header", failure.capabilityCode)
+        assertFalse(failure.message.orEmpty().contains("fixture-private"))
+    }
+
     @Test fun invalidWorkerLocalTracksDoNotDiscardAnOtherwiseValidVideo() {
         val result = execute(MixedTrackVideoAnimeSource::class.java, "anime", "videos")
         val videos = result.getJSONArray("videos")
@@ -302,6 +358,22 @@ class AniyomiCompatRuntimeTest {
         assertEquals(2, result.getInt("discardedTrackCount"))
         assertFalse(result.toString().contains("file:///"))
         assertFalse(result.toString().contains("http://"))
+    }
+
+    @Test fun formatOnlyHintsDoNotDiscardValidVideosOrReachThePlayer() {
+        val result = execute(FormatHintVideoSource::class.java, "anime", "videos")
+        assertEquals(1, result.getJSONArray("videos").length())
+        assertEquals("https://media.example.test/fixture.m3u8", result.getJSONArray("videos").getJSONObject(0).getString("url"))
+        assertFalse(result.toString().contains("force_mpegts"))
+        assertFalse(result.toString().contains("mpvArgs"))
+        assertFalse(result.toString().contains("ffmpeg"))
+    }
+
+    @Test fun formatHintCannotSmuggleCombinedOrOtherNativeArguments() {
+        val result = execute(MixedNativeOptionsSource::class.java, "anime", "videos")
+        assertEquals(1, result.getJSONArray("videos").length())
+        assertEquals(4, result.getInt("discardedVideoCount"))
+        assertEquals("safe", result.getJSONArray("videos").getJSONObject(0).getString("quality"))
     }
 
     @Test fun legacyHttpSourcesApplyProviderVideoOrdering() {
@@ -362,7 +434,7 @@ class AniyomiCompatRuntimeTest {
         }
     }
 
-    @Test fun normalHttpFailureRetainsOnlyBoundedLastResponseContext() {
+    @Test fun normalHttpFailureRetainsItsOwnBoundedResponseContext() {
         val body = ByteArray(70 * 1024) { 'x'.code.toByte() }
         val failure = assertThrows(AniyomiRuntimeFailure::class.java) {
             execute(FixtureMangaSource::class.java, "manga", "search") { request ->
@@ -375,12 +447,54 @@ class AniyomiCompatRuntimeTest {
         }
 
         assertEquals("source_search", failure.stage)
-        assertEquals("execution", failure.category)
+        assertEquals("io", failure.category)
         assertNull(failure.brokerFailure)
         assertEquals(2, failure.brokerRedirectCount)
         assertEquals("64to128k", failure.brokerResponseSizeBucket)
         assertEquals("5xx", failure.brokerStatusClass)
+        assertEquals(503, failure.brokerStatusCode)
         assertNull(failure.cause)
+    }
+
+    @Test fun pipeBrokerFailuresAreNotMisclassifiedAsInvalidResponseBodies() {
+        val cases = listOf(
+            "http_broker_network" to "network",
+            "http_broker_unsafe_target" to "policy",
+            "http_broker_unsupported" to "unsupported",
+            "http_broker_invalid_response" to "invalid",
+        )
+        for ((code, kind) in cases) {
+            val failure = assertThrows(AniyomiRuntimeFailure::class.java) {
+                execute(FixtureMangaSource::class.java, "manga", "search") {
+                    JSONObject().put("error", code).put("broker_failure", kind)
+                        .put("broker_redirect_count", 0).put("broker_response_size_bucket", "none")
+                        .put("broker_status_class", "none").put("broker_reason", "network_dns")
+                        .put("message", "PRIVATE_PIPE_TOKEN")
+                }
+            }
+            assertEquals(kind, failure.brokerFailure)
+            assertEquals("network_dns", failure.brokerReason)
+            assertNull(failure.brokerStatusCode)
+            assertFalse(failure.toString().contains("PRIVATE_PIPE_TOKEN"))
+        }
+        val malformed = assertThrows(AniyomiRuntimeFailure::class.java) {
+            execute(FixtureMangaSource::class.java, "manga", "search") {
+                JSONObject().put("error", "http_broker_network").put("broker_redirect_count", 999)
+                    .put("broker_response_size_bucket", "none").put("broker_status_class", "none")
+            }
+        }
+        assertEquals("invalid", malformed.brokerFailure)
+    }
+
+    @Test fun trackerOnlyHosterFlowRetainsItsFixedCapabilityWithoutNetworkOrExceptionText() {
+        val failure = assertThrows(AniyomiRuntimeFailure::class.java) {
+            execute(TrackerOnlyApi16Fixture::class.java, "anime", "videos", apiVersion = "16")
+        }
+        assertEquals("source_hosters", failure.stage)
+        assertEquals("unsupported_extension_capability", failure.errorCode)
+        assertEquals("catalog_only", failure.capabilityCode)
+        assertNull(failure.cause)
+        assertFalse(failure.toString().contains("AniList is"))
     }
 
     @Test fun mangaDetailsChaptersAndPagesUseRealParsers() {
@@ -494,6 +608,24 @@ class AniyomiCompatRuntimeTest {
         assertTrue(ResilientApi16AnimeHttpSource.maxConcurrentLoads.get() >= 2)
         assertEquals(0, ResilientApi16AnimeHttpSource.lazyLoads.get())
         assertFalse(result.toString().contains("provider-secret"))
+    }
+
+    @Test fun api16AllowsHealthyExtractionBeyondTwoSeconds() {
+        val result = execute(SlowHealthyApi16AnimeSource::class.java, "anime", "videos", apiVersion = "16")
+        assertEquals(1, result.getJSONArray("videos").length())
+    }
+
+    @Test fun api16ReturnsFastSiblingsWithinAggregateHosterBudget() {
+        StalledSiblingApi16AnimeSource.resetTestState()
+        val started = System.nanoTime()
+        val result = try {
+            execute(StalledSiblingApi16AnimeSource::class.java, "anime", "videos", apiVersion = "16",
+                requestFields = mapOf("hosterLoadTimeoutMs" to 6_000, "hosterWorkBudgetMs" to 150))
+        } finally {
+            StalledSiblingApi16AnimeSource.releaseStall()
+        }
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) < 1_500)
+        assertTrue(result.getJSONArray("videos").length() > 0)
     }
 
     @Test fun api16ExplicitlyResolvesBoundedLazyHostersForFlattenedClients() {
@@ -644,6 +776,78 @@ class AniyomiCompatRuntimeTest {
         assertEquals(0, result.getInt("deferredHosterCount"))
     }
 
+    @Test fun legacyMirrorExceptionDoesNotDiscardValidSiblingVideos() {
+        val result = execute(LegacyMirrorResolutionSource::class.java, "anime", "videos")
+        val videos = result.getJSONArray("videos")
+        assertEquals(2, videos.length())
+        assertEquals("https://media.example.test/ready.mp4", videos.getJSONObject(0).getString("url"))
+        assertEquals("https://media.example.test/resolved.mp4", videos.getJSONObject(1).getString("url"))
+        assertEquals(3, result.getInt("originalCount"))
+        assertEquals(1, result.getInt("discardedVideoCount"))
+    }
+
+    @Test fun legacyAllFailedMirrorResolutionRetainsItsTypedFailure() {
+        val failure = assertThrows(AniyomiRuntimeFailure::class.java) {
+            execute(LegacyFailedMirrorResolutionSource::class.java, "anime", "videos")
+        }
+        assertEquals("extension_execution_failed", failure.errorCode)
+        assertEquals("io", failure.category)
+        assertEquals("source_videos", failure.stage)
+    }
+
+    @Test fun legacyMirrorSecurityFailureCannotBecomeASuccessOrNoMatch() {
+        val failure = assertThrows(AniyomiRuntimeFailure::class.java) {
+            execute(LegacyUnsafeMirrorResolutionSource::class.java, "anime", "videos")
+        }
+        assertEquals("unsupported_extension_capability", failure.errorCode)
+        assertEquals("security_denied", failure.category)
+    }
+
+    @Test fun optionalParserFailuresKeepPlayableHosterAndVideoSiblings() {
+        val result = execute(OptionalParserAnimeSource::class.java, "anime", "videos", apiVersion = "16")
+        val videos = result.getJSONArray("videos")
+        assertEquals(1, videos.length())
+        assertEquals("https://media.example.test/ready.mp4", videos.getJSONObject(0).getString("url"))
+        assertEquals(1, result.getInt("discardedHosterCount"))
+        assertEquals(1, result.getInt("discardedVideoCount"))
+    }
+
+    @Test fun onlyUnsupportedHosterRetainsItsTypedReason() {
+        val failure = assertThrows(AniyomiRuntimeFailure::class.java) {
+            execute(OnlyUnsupportedHosterAnimeSource::class.java, "anime", "videos", apiVersion = "16")
+        }
+        assertEquals("anime_hoster_video_parse", failure.capabilityCode)
+        assertEquals("unsupported_extension_capability", failure.errorCode)
+    }
+
+    @Test fun unknownUnsupportedFeatureIsNotSilentlyTreatedAsOptionalParser() {
+        val failure = assertThrows(AniyomiRuntimeFailure::class.java) {
+            execute(UnknownHosterCapabilityAnimeSource::class.java, "anime", "videos", apiVersion = "16")
+        }
+        assertNull(failure.capabilityCode)
+        assertEquals("unsupported_extension_capability", failure.errorCode)
+    }
+
+    @Test fun currentStalledVideoResolutionKeepsReadyAndQuickSiblingRows() {
+        StalledVideoResolutionApi16Source.reset()
+        val before = System.nanoTime()
+        val result = try {
+            execute(StalledVideoResolutionApi16Source::class.java, "anime", "videos", apiVersion = "16",
+                requestFields = mapOf("hosterLoadTimeoutMs" to 150, "hosterWorkBudgetMs" to 1_000))
+        } finally {
+            StalledVideoResolutionApi16Source.release.countDown()
+        }
+        assertTrue(StalledVideoResolutionApi16Source.started.await(1, TimeUnit.SECONDS))
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - before) < 1_500)
+        val videos = result.getJSONArray("videos")
+        assertEquals(2, videos.length())
+        assertEquals("https://media.example.test/ready.mp4", videos.getJSONObject(0).getString("url"))
+        assertEquals("https://media.example.test/resolved.mp4", videos.getJSONObject(1).getString("url"))
+        assertEquals(1, result.getInt("discardedVideoCount"))
+        assertEquals(3, result.getInt("originalCount"))
+        assertTrue(StalledVideoResolutionApi16Source.finished.await(1, TimeUnit.SECONDS))
+    }
+
     @Test fun nativePlayerArgumentsFailClosed() {
         val failure = assertThrows(AniyomiRuntimeFailure::class.java) {
             execute(UnsafeVideoSource::class.java, "anime", "videos")
@@ -667,11 +871,11 @@ class AniyomiCompatRuntimeTest {
         assertEquals("Fixture manga", result.getJSONArray("items").getJSONObject(0).getString("title"))
     }
 
-    @Test fun providerNetworkInterceptorsRemainUnsupported() {
-        val failure = assertThrows(AniyomiRuntimeFailure::class.java) {
-            execute(NetworkInterceptorMangaSource::class.java, "manga", "search") { error("Broker must not run") }
+    @Test fun providerNetworkCallbacksReachOnlyTheBrokerBoundary() {
+        val result = execute(NetworkInterceptorMangaSource::class.java, "manga", "search") { request ->
+            response("<a class='series' href='/series'>Fixture manga</a>", request)
         }
-        assertEquals("unsupported_capability", failure.category)
+        assertEquals("Fixture manga", result.getJSONArray("items").getJSONObject(0).getString("title"))
     }
 
     @Test fun unknownApiFailsBeforeLoadingClasses() {
@@ -743,6 +947,39 @@ class FixtureAnimeFactory : AnimeSourceFactory {
     override fun createSources(): List<AnimeSource> = listOf(FixtureAnimeSource())
 }
 
+/** Base AnimeSource only: API 17 extensions no longer implement CatalogueSource.
+ * Deprecated calls deliberately fail, so a version-check-only patch cannot pass.
+ */
+class FixtureApi17AnimeSource : AnimeSource {
+    override val id = 17001L
+    override val name = "Fixture API 17"
+    override val lang = "en"
+    override val supportsLatest = false
+    private fun item() = SAnime.create().apply { url = "/series"; title = "Fixture API 17"; season_number = 1.0 }
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList) = AnimesPage(listOf(item()), false)
+    override suspend fun getAnimeDetails(anime: SAnime): SAnime = error("Deprecated details called")
+    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> = error("Deprecated episodes called")
+    override suspend fun getSeasonList(anime: SAnime): List<SAnime> = error("Deprecated seasons called")
+    override suspend fun getAnimeEpisodeUpdate(anime: SAnime, episodes: List<SEpisode>, fetchDetails: Boolean, fetchEpisodes: Boolean): SAnimeEpisodeUpdate {
+        check(fetchDetails != fetchEpisodes && episodes.isEmpty())
+        return SAnimeEpisodeUpdate(item().apply { description = "Combined episode details" },
+            if (fetchEpisodes) listOf(SEpisode.create().apply { url = "/episode"; name = "Episode 1"; episode_number = 1f }) else episodes)
+    }
+    override suspend fun getAnimeSeasonUpdate(anime: SAnime, seasons: List<SAnime>, fetchDetails: Boolean, fetchSeasons: Boolean): SAnimeSeasonUpdate {
+        check(fetchDetails != fetchSeasons && seasons.isEmpty())
+        return SAnimeSeasonUpdate(item().apply { description = "Combined season details" }, if (fetchSeasons) listOf(item()) else seasons)
+    }
+    override suspend fun getHosterList(episode: SEpisode) = listOf(Hoster(hosterName = "Fixture", videoList = listOf(
+        Video(videoUrl = "https://media.example.test/api17.mp4", videoTitle = "1080p"))))
+    override suspend fun getVideoList(hoster: Hoster) = hoster.videoList.orEmpty()
+}
+
+class FixtureAudioAnimeSource : FixtureAnimeSource() {
+    override fun getFilterList() = AnimeFilterList(object : eu.kanade.tachiyomi.animesource.model.AnimeFilter.Select<String>(
+        "Audio", arrayOf("All", "Subbed", "Dubbed"),
+    ) {})
+}
+
 open class FixtureAnimeSource : AnimeCatalogueSource {
     override val id = 42L
     override val name = "Built-in test fixture"
@@ -761,6 +998,31 @@ open class FixtureAnimeSource : AnimeCatalogueSource {
         url = "/episode"; name = "Episode 1"; episode_number = 1f
     }))
     override fun fetchVideoList(episode: SEpisode) = Observable.just(listOf(Video("https://fixture.example.test/watch", "720p", "https://media.example.test/fixture.mp4")))
+}
+
+private const val FIXTURE_HLS_URL = "https://media.example.test/bridge.m3u8"
+
+class BridgeMetadataAnimeSource : FixtureAnimeSource() {
+    override fun fetchVideoList(episode: SEpisode): Observable<List<Video>> {
+        val manager = M3u8ServerManager(OkHttpClient()).apply { startServer() }
+        val bridged = checkNotNull(manager.processM3u8Url(FIXTURE_HLS_URL, "https://embed.example.test/", "fixture-agent"))
+        manager.stopServer()
+        return Observable.just(listOf(
+            Video(videoUrl = bridged, videoTitle = "bridged"),
+            Video(videoUrl = bridged, videoTitle = "explicit", headers = Headers.headersOf("user-agent", "explicit-agent")),
+            Video(videoUrl = "$bridged?different", videoTitle = "different"),
+        ))
+    }
+}
+
+class UnbridgedMetadataAnimeSource : FixtureAnimeSource() {
+    override fun fetchVideoList(episode: SEpisode) = Observable.just(listOf(Video(videoUrl = FIXTURE_HLS_URL, videoTitle = "unbridged")))
+}
+
+class UnsupportedMetadataAnimeSource : FixtureAnimeSource() {
+    override fun fetchVideoList(episode: SEpisode) = Observable.just(listOf(
+        Video(videoUrl = FIXTURE_HLS_URL, videoTitle = "unsupported", headers = Headers.headersOf("X-Fixture", "fixture-private")),
+    ))
 }
 
 class LongEpisodeAnimeSource : FixtureAnimeSource() {
@@ -908,6 +1170,24 @@ class UnsafeVideoSource : FixtureAnimeSource() {
     )))
 }
 
+class FormatHintVideoSource : FixtureAnimeSource() {
+    override fun fetchVideoList(episode: SEpisode) = Observable.just(listOf(Video(
+        videoUrl = "https://media.example.test/fixture.m3u8",
+        mpvArgs = listOf("demuxer-lavf-o" to "force_mpegts=1"),
+        ffmpegStreamArgs = listOf("force_mpegts" to "1"),
+    )))
+}
+
+class MixedNativeOptionsSource : FixtureAnimeSource() {
+    override fun fetchVideoList(episode: SEpisode) = Observable.just(listOf(
+        Video(videoUrl = "https://media.example.test/a.m3u8", mpvArgs = listOf("demuxer-lavf-o" to "force_mpegts=1,other=unsafe")),
+        Video(videoUrl = "https://media.example.test/b.m3u8", ffmpegStreamArgs = listOf("force_mpegts" to "1", "other" to "unsafe")),
+        Video(videoUrl = "https://media.example.test/c.m3u8", ffmpegVideoArgs = listOf("force_mpegts" to "1")),
+        Video(videoUrl = "https://media.example.test/d.m3u8", mpvArgs = listOf("script" to "/unsafe.lua")),
+        Video(videoUrl = "https://media.example.test/safe.m3u8", videoTitle = "safe"),
+    ))
+}
+
 class PreferenceConstructingAnimeSource : FixtureAnimeSource() {
     private val preferences = Injekt.get<Application>().getSharedPreferences("source_42", Context.MODE_PRIVATE)
     private val constructionCount = preferences.getInt("construction_count", 0) + 1
@@ -937,6 +1217,15 @@ class JsonConstructingAnimeSource : FixtureAnimeSource() {
             false,
         ),
     )
+}
+
+/** Reproduces the public tracker-only hoster contract, without executing an APK. */
+class TrackerOnlyApi16Fixture : AnimeSource {
+    override val id = 169L
+    override val name = "Tracker-only fixture"
+    override suspend fun getSeasonList(anime: SAnime): List<SAnime> = emptyList()
+    override suspend fun getHosterList(episode: SEpisode): List<Hoster> =
+        throw UnsupportedOperationException("AniList is a tracker, not a streaming service.")
 }
 
 class FixtureApi16AnimeSource : AnimeSource {
@@ -969,6 +1258,30 @@ class FixtureApi16AnimeSource : AnimeSource {
             initialized = true,
         ),
     )
+}
+
+open class OptionalParserAnimeSource : TransitionalApi16AnimeHttpSource() {
+    override val name = "Optional mirror fixture"
+    override suspend fun getHosterList(episode: SEpisode) = listOf(
+        Hoster(hosterName = "unsupported hoster"),
+        Hoster(hosterName = "mixed mirrors", videoList = listOf(
+            Video(videoUrl = "https://media.example.test/ready.mp4", videoTitle = "ready", initialized = true),
+            Video(videoUrl = "https://media.example.test/deferred.mp4", videoTitle = "unsupported video"),
+        )),
+    )
+    override suspend fun getVideoList(hoster: Hoster): List<Video> =
+        throw UnsupportedOperationException("Hoster video parsing is unsupported")
+    override suspend fun resolveVideo(video: Video): Video? =
+        throw UnsupportedOperationException("Video URL parsing is unsupported")
+}
+
+class OnlyUnsupportedHosterAnimeSource : OptionalParserAnimeSource() {
+    override suspend fun getHosterList(episode: SEpisode) = listOf(Hoster(hosterName = "unsupported hoster"))
+}
+
+class UnknownHosterCapabilityAnimeSource : OptionalParserAnimeSource() {
+    override suspend fun getVideoList(hoster: Hoster): List<Video> =
+        throw UnsupportedOperationException("unknown provider capability")
 }
 
 class AllLazyApi16AnimeSource : AnimeSource {
@@ -1105,6 +1418,18 @@ class StalledSiblingApi16AnimeSource : AnimeSource {
     }
 }
 
+class SlowHealthyApi16AnimeSource : AnimeSource {
+    override val id = 169L
+    override val name = "Slow healthy hoster fixture"
+    override suspend fun getSeasonList(anime: SAnime): List<SAnime> = emptyList()
+    override suspend fun getHosterList(episode: SEpisode): List<Hoster> = listOf(
+        Hoster(hosterUrl = "https://hoster.example.test/slow", hosterName = "slow"))
+    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+        delay(2_200)
+        return listOf(Video(videoUrl = "https://media.example.test/slow.mp4", videoTitle = "fixture", initialized = true))
+    }
+}
+
 class MixedLazyOrderingApi16AnimeSource : AnimeSource {
     override val id = 164L
     override val name = "Mixed lazy ordering fixture"
@@ -1227,6 +1552,60 @@ class SortedLegacyVideoAnimeSource : TransitionalApi16AnimeHttpSource() {
     )
 
     override fun List<Video>.sortVideos(): List<Video> = sortedByDescending { it.videoTitle }
+}
+
+open class LegacyMirrorResolutionSource : TransitionalApi16AnimeHttpSource() {
+    override suspend fun getVideoList(episode: SEpisode): List<Video> = listOf(
+        Video(videoUrl = "https://media.example.test/ready.mp4", videoTitle = "ready"),
+        Video(videoTitle = "dead mirror"),
+        Video(videoTitle = "resolved"),
+    )
+    override suspend fun getVideoUrl(video: Video): String = when (video.videoTitle) {
+        "dead mirror" -> throw java.io.IOException("fixture mirror failure")
+        "resolved" -> "https://media.example.test/resolved.mp4"
+        else -> error("Already initialized mirror must not be fetched")
+    }
+}
+
+class LegacyFailedMirrorResolutionSource : LegacyMirrorResolutionSource() {
+    override suspend fun getVideoList(episode: SEpisode) = listOf(Video(videoTitle = "dead mirror"))
+}
+
+class LegacyUnsafeMirrorResolutionSource : LegacyMirrorResolutionSource() {
+    override suspend fun getVideoUrl(video: Video): String = throw SecurityException("fixture denied target")
+}
+
+class StalledVideoResolutionApi16Source : TransitionalApi16AnimeHttpSource() {
+    override suspend fun getHosterList(episode: SEpisode): List<Hoster> = listOf(
+        Hoster(hosterName = "embedded", videoList = listOf(
+            Video(videoUrl = "https://media.example.test/stalled.mp4", videoTitle = "stalled"),
+            Video(videoUrl = "https://media.example.test/ready.mp4", videoTitle = "ready", initialized = true),
+            Video(videoUrl = "https://media.example.test/placeholder.mp4", videoTitle = "resolved"),
+        )),
+    )
+    override suspend fun resolveVideo(video: Video): Video? = when (video.videoTitle) {
+        "stalled" -> {
+            started.countDown()
+            try {
+                release.await(5, TimeUnit.SECONDS)
+                video
+            } finally {
+                finished.countDown()
+            }
+        }
+        "resolved" -> video.copy(videoUrl = "https://media.example.test/resolved.mp4", initialized = true)
+        else -> error("Already initialized mirror must not be resolved")
+    }
+    companion object {
+        var started = CountDownLatch(1)
+        var release = CountDownLatch(1)
+        var finished = CountDownLatch(1)
+        fun reset() {
+            started = CountDownLatch(1)
+            release = CountDownLatch(1)
+            finished = CountDownLatch(1)
+        }
+    }
 }
 
 class ResilientApi16AnimeHttpSource : AnimeHttpSource() {

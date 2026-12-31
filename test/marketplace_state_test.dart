@@ -667,6 +667,7 @@ class _CompatibilityStore extends AddonStore {
     Object error, {
     String? stage,
     String? reason,
+    bool reportIncident = true,
   }) async {
     lastRecordedFailure = error.toString();
     return ProviderHealth(

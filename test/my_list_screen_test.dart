@@ -1,13 +1,17 @@
+import 'dart:async';
+
 import 'package:anime_tv/features/auth/domain/tracking_provider.dart';
 import 'package:anime_tv/features/home/presentation/main_navigation_bar.dart';
 import 'package:anime_tv/features/settings/application/settings_preferences_controller.dart';
 import 'package:anime_tv/features/tracking/application/my_list_controller.dart';
 import 'package:anime_tv/features/tracking/application/tracking_home_provider.dart';
+import 'package:anime_tv/features/tracking/application/tracking_sync_service.dart';
 import 'package:anime_tv/features/tracking/domain/tracking_repository.dart';
 import 'package:anime_tv/features/tracking/presentation/my_list_screen.dart';
 import 'package:anime_tv/features/settings/application/tracking_accounts_controller.dart';
 import 'package:anime_tv/features/auth/application/tracking_token_service.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
 import 'package:anime_tv/core/widgets/network_artwork.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/core/tv/tv_shortcuts.dart';
@@ -18,6 +22,64 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('shows pending sync on an empty list and retries by remote', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final sync = _PendingSyncStub();
+    addTearDown(sync.changes.close);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          trackingSyncServiceProvider.overrideWithValue(sync),
+          trackingListProvider(
+            TrackingListStatus.watching,
+          ).overrideWith((_) async => const TrackingListResult(items: [])),
+        ],
+        child: const MaterialApp(home: TvShortcuts(child: MyListScreen())),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final retry = find.byKey(const Key('my-list-retry-sync'));
+    expect(find.text('Saved locally · Sync pending'), findsOneWidget);
+    expect(find.text('AniList · MAL'), findsOneWidget);
+    expect(find.text('Watching is empty'), findsOneWidget);
+
+    _focusNode('my-list.status.watching').requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'my-list.retry-sync',
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(sync.retryCount, 1);
+    expect(find.text('Syncing…'), findsOneWidget);
+    expect(
+      tester
+          .widget<TvFocusable>(
+            find.descendant(of: retry, matching: find.byType(TvFocusable)),
+          )
+          .enabled,
+      isFalse,
+    );
+
+    sync.finishRetry();
+    await tester.pumpAndSettle();
+    expect(retry, findsNothing);
+    expect(find.text('No tracker updates are pending.'), findsOneWidget);
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'my-list.status.watching',
+    );
+  });
+
   test('sorts tracker data consistently for every supported field', () {
     final older = DateTime(2024, 1, 1);
     final newer = DateTime(2025, 1, 1);
@@ -89,14 +151,25 @@ void main() {
       expect(find.text(status.displayName), findsWidgets);
     }
     expect(find.text('Watching is empty'), findsOneWidget);
-    expect(find.text('Search'), findsNothing);
-    expect(find.text('Home'), findsNothing);
-    expect(find.text('Discover'), findsNothing);
-    expect(find.text('Calendar'), findsNothing);
+    // Compact navigation retains labels for its focus/hover reveal.
+    for (final entry in {
+      'search': 'Search',
+      'home': 'Home',
+      'discover': 'Discover',
+      'calendar': 'Calendar',
+    }.entries) {
+      expect(
+        find.descendant(
+          of: find.byKey(ValueKey('main-nav-${entry.key}')),
+          matching: find.text(entry.value),
+        ),
+        findsOneWidget,
+      );
+    }
     expect(find.byIcon(Icons.search_rounded), findsOneWidget);
-    expect(find.byIcon(Icons.home_rounded), findsOneWidget);
-    expect(find.byIcon(Icons.explore_rounded), findsOneWidget);
-    expect(find.byIcon(Icons.calendar_month_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.home_outlined), findsOneWidget);
+    expect(find.byIcon(Icons.explore_outlined), findsOneWidget);
+    expect(find.byIcon(Icons.calendar_month_outlined), findsOneWidget);
     expect(find.text('Your media'), findsNothing);
     final watchingTab = find.ancestor(
       of: find.text('Watching').first,
@@ -231,6 +304,16 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    final poster = find.ancestor(
+      of: find.text('Predictable focus show'),
+      matching: find.byType(TvFocusable),
+    );
+    expect(poster, findsOneWidget);
+    expect(
+      find.descendant(of: poster, matching: find.text('AniList')),
+      findsNothing,
+      reason: 'My List posters no longer carry a tracker-brand tag',
+    );
     await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump();
     expect(
@@ -364,7 +447,7 @@ void main() {
     final profileFocusable = tester.widget<TvFocusable>(
       find.descendant(of: profileSwitcher, matching: find.byType(TvFocusable)),
     );
-    expect(profileFocusable.borderRadius, BorderRadius.circular(13));
+    expect(profileFocusable.borderRadius, BorderRadius.circular(10));
     expect(profileFocusable.showFocusContrastKeyline, isFalse);
     expect(find.byKey(const ValueKey('main-nav-settings')), findsOneWidget);
     expect(find.text('TetoFan'), findsNothing);
@@ -401,8 +484,14 @@ void main() {
     final surfaceMaterial = tester.widget<Material>(menuSurface);
     final surfaceDecoration =
         (surfaceMaterial.child! as DecoratedBox).decoration as BoxDecoration;
-    expect(surfaceDecoration.color, AppThemePalette.defaults.surface);
-    expect(surfaceDecoration.borderRadius, BorderRadius.circular(14));
+    expect(
+      surfaceDecoration.color,
+      AppThemePalette.defaults.surface.withValues(alpha: .92),
+    );
+    expect(
+      surfaceDecoration.borderRadius,
+      BorderRadius.circular(TetoBoxStyle.radius),
+    );
     expect(surfaceDecoration.border, isNotNull);
     final menuAvatar = tester.widget<Container>(
       find.byKey(const ValueKey('main-nav-profile-menu-avatar-anilist')),
@@ -452,7 +541,7 @@ void main() {
     expect(find.text('Mean 82.4/100'), findsOneWidget);
     expect(
       find.byKey(const ValueKey('main-nav-profile-settings')),
-      findsNothing,
+      findsOneWidget,
     );
     expect(
       find.byKey(
@@ -552,6 +641,7 @@ void main() {
                     preferences: SettingsPreferences(
                       settingsEntryPlacement:
                           SettingsEntryPlacement.profileMenu,
+                      showSettings: false,
                     ),
                   ),
                 ],
@@ -872,7 +962,7 @@ void main() {
       tester.getSize(
         find.byKey(const ValueKey('main-nav-profile-avatar-anilist')),
       ),
-      const Size(40, 40),
+      const Size.square(44),
     );
     final profileContainer = tester.widget<Container>(
       find.byKey(const ValueKey('main-nav-profile-anilist')),
@@ -1054,7 +1144,8 @@ void main() {
         );
 
     settingsDetector().focusNode!.requestFocus();
-    await tester.pump();
+    // Measure after the focused label has finished expanding, not mid-frame.
+    await tester.pumpAndSettle();
     expect(settingsDetector().focusNode!.hasFocus, isTrue);
     final navigationBefore = tester.getRect(
       find.byKey(const ValueKey('main-navigation')),
@@ -1199,7 +1290,7 @@ void main() {
     expect(settingsDetector().focusNode!.hasFocus, isTrue);
 
     accounts.replace(const TrackingAccountsState());
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(
       find.byKey(const ValueKey('main-nav-profile-summary')),
       findsNothing,
@@ -1561,6 +1652,34 @@ void main() {
     expect(repository.removals, [77]);
     expect(find.textContaining('removed from AniList'), findsOneWidget);
   });
+}
+
+class _PendingSyncStub extends Fake implements TrackingSyncService {
+  final changes = StreamController<void>.broadcast();
+  final _retry = Completer<void>();
+  var retryCount = 0;
+  Set<TrackingProvider> _pending = const {
+    TrackingProvider.anilist,
+    TrackingProvider.myAnimeList,
+  };
+
+  @override
+  Stream<void> get outboxChanges => changes.stream;
+
+  @override
+  Future<Set<TrackingProvider>> pendingProviders() async => _pending;
+
+  @override
+  Future<void> flush() {
+    retryCount++;
+    return _retry.future;
+  }
+
+  void finishRetry() {
+    _pending = const {};
+    changes.add(null);
+    _retry.complete();
+  }
 }
 
 FocusNode _focusNode(String debugLabel) => FocusManager

@@ -96,11 +96,20 @@ int compareReleaseCandidates(
   ReleaseCandidate right, {
   required DebridStreamSort sort,
   required PlaybackAudioPreference preferredAudio,
+  String preferredAudioLanguage = 'auto',
 }) {
-  final audio = releaseAudioPreferenceRank(
-    left,
-    preferredAudio,
-  ).compareTo(releaseAudioPreferenceRank(right, preferredAudio));
+  final audio =
+      releaseAudioPreferenceRank(
+        left,
+        preferredAudio,
+        preferredLanguage: preferredAudioLanguage,
+      ).compareTo(
+        releaseAudioPreferenceRank(
+          right,
+          preferredAudio,
+          preferredLanguage: preferredAudioLanguage,
+        ),
+      );
   if (audio != 0) return audio;
 
   final primary = switch (sort) {
@@ -134,6 +143,7 @@ List<ReleaseCandidate> rankReleaseCandidates(
   Iterable<ReleaseCandidate> candidates, {
   required DebridStreamSort sort,
   required PlaybackAudioPreference preferredAudio,
+  String preferredAudioLanguage = 'auto',
 }) => [...candidates]
   ..sort(
     (left, right) => compareReleaseCandidates(
@@ -141,6 +151,7 @@ List<ReleaseCandidate> rankReleaseCandidates(
       right,
       sort: sort,
       preferredAudio: preferredAudio,
+      preferredAudioLanguage: preferredAudioLanguage,
     ),
   );
 
@@ -369,6 +380,44 @@ int webStreamAudioPreferenceRank(
   return 1 + compatibilityRank;
 }
 
+/// Keep language ahead of quality/source affinity, retaining fallback pools.
+List<({List<ReleaseCandidate> releases, List<WebStreamResult> webStreams})>
+preferredAudioLanguagePools({
+  required List<ReleaseCandidate> releases,
+  required List<WebStreamResult> webStreams,
+  required PlaybackAudioPreference preferredAudio,
+  required String preferredAudioLanguage,
+}) {
+  if (canonicalCaptionLanguageCode(preferredAudioLanguage).isEmpty) {
+    return [(releases: releases, webStreams: webStreams)];
+  }
+  int releaseRank(ReleaseCandidate release) => releaseAudioPreferenceRank(
+    release,
+    preferredAudio,
+    preferredLanguage: preferredAudioLanguage,
+  );
+  int webRank(WebStreamResult stream) => webStreamAudioPreferenceRank(
+    stream,
+    preferredAudio,
+    preferredLanguage: preferredAudioLanguage,
+  ).clamp(0, 4);
+  final ranks = {
+    ...releases.map(releaseRank),
+    ...webStreams.map(webRank),
+  }.toList()..sort();
+  return [
+    for (final rank in ranks)
+      (
+        releases: releases
+            .where((r) => releaseRank(r) == rank)
+            .toList(growable: false),
+        webStreams: webStreams
+            .where((s) => webRank(s) == rank)
+            .toList(growable: false),
+      ),
+  ];
+}
+
 int _compareWebQuality(
   WebStreamResult left,
   WebStreamResult right,
@@ -403,6 +452,35 @@ int _qualityHeight(String source) {
   if (value.contains('360')) return 360;
   if (value.contains('240')) return 240;
   return 0;
+}
+
+/// Coarse public-format key for local, device/player-scoped soft feedback.
+/// No file identity, title or private source details are stored in the key.
+String? releasePlaybackFormatKey(ReleaseCandidate release) {
+  final mime = releaseVideoCodecMime(release);
+  final height = releaseQualityHeight(release);
+  if (mime == null || height <= 0) return null;
+  final label = '${release.codec ?? ''} ${release.releaseName}'.toLowerCase();
+  final tenBit = RegExp(r'\b(?:10[ ._-]?bit|hi10p?|main10)\b').hasMatch(label);
+  final dolbyVision = RegExp(
+    r'\b(?:dv|dovi|dolby[ ._-]?vision)\b',
+  ).hasMatch(label);
+  final audio =
+      RegExp(
+        r'\b(?:dts|truehd|eac3|ac3|aac|opus|flac)\b',
+      ).firstMatch(label)?.group(0) ??
+      'unknown';
+  return 'format:$mime:$height:${release.isHdr ? 'hdr' : 'sdr'}:'
+      '${tenBit ? '10bit' : 'unknown'}:${dolbyVision ? 'dv' : 'standard'}:$audio';
+}
+
+int releasePlaybackFailureCount(
+  ReleaseCandidate release,
+  Map<String, int> failures,
+) {
+  final exact = failures[release.infoHash.toLowerCase()] ?? 0;
+  final format = failures[releasePlaybackFormatKey(release)] ?? 0;
+  return exact + format;
 }
 
 /// Compatibility score shared by the visible resolver and invisible
@@ -520,21 +598,44 @@ int compareAutomaticStreamReleases(
   String? preferredProvider,
   String? preferredReleaseGroup,
   PlaybackAudioPreference? preferredAudio,
+  String preferredAudioLanguage = 'auto',
   DebridStreamSort? rankingPreference,
 }) {
   if (preferredAudio != null) {
-    final audio = releaseAudioPreferenceRank(
-      left,
-      preferredAudio,
-    ).compareTo(releaseAudioPreferenceRank(right, preferredAudio));
+    final audio =
+        releaseAudioPreferenceRank(
+          left,
+          preferredAudio,
+          preferredLanguage: preferredAudioLanguage,
+        ).compareTo(
+          releaseAudioPreferenceRank(
+            right,
+            preferredAudio,
+            preferredLanguage: preferredAudioLanguage,
+          ),
+        );
     if (audio != 0) return audio;
   }
+  final safety =
+      automaticPlaybackSafetyScore(
+        left,
+        device: device,
+        previousFailures: releasePlaybackFailureCount(left, failureCounts),
+      ).compareTo(
+        automaticPlaybackSafetyScore(
+          right,
+          device: device,
+          previousFailures: releasePlaybackFailureCount(right, failureCounts),
+        ),
+      );
+  if (safety != 0) return safety;
   if (rankingPreference != null && preferredAudio != null) {
     final ranked = compareReleaseCandidates(
       left,
       right,
       sort: rankingPreference,
       preferredAudio: preferredAudio,
+      preferredAudioLanguage: preferredAudioLanguage,
     );
     if (ranked != 0) return ranked;
   }
@@ -564,13 +665,15 @@ int compareAutomaticStreamReleases(
           tvPlaybackCompatibilityScore(
             left,
             device: device,
-            previousFailures: failureCounts[left.infoHash.toLowerCase()] ?? 0,
+            previousFailures: releasePlaybackFailureCount(left, failureCounts),
           ).compareTo(
             tvPlaybackCompatibilityScore(
               right,
               device: device,
-              previousFailures:
-                  failureCounts[right.infoHash.toLowerCase()] ?? 0,
+              previousFailures: releasePlaybackFailureCount(
+                right,
+                failureCounts,
+              ),
             ),
           );
       if (compatibility != 0) return compatibility;
@@ -695,14 +798,23 @@ int compareAutomaticAutoplayReleases(
   String? existingPreferredProvider,
   String? existingPreferredReleaseGroup,
   PlaybackAudioPreference? preferredAudio,
+  String preferredAudioLanguage = 'auto',
   DebridStreamSort? rankingPreference,
   int? preferredQualityHeight,
 }) {
   if (preferredAudio != null) {
-    final audio = releaseAudioPreferenceRank(
-      left,
-      preferredAudio,
-    ).compareTo(releaseAudioPreferenceRank(right, preferredAudio));
+    final audio =
+        releaseAudioPreferenceRank(
+          left,
+          preferredAudio,
+          preferredLanguage: preferredAudioLanguage,
+        ).compareTo(
+          releaseAudioPreferenceRank(
+            right,
+            preferredAudio,
+            preferredLanguage: preferredAudioLanguage,
+          ),
+        );
     if (audio != 0) return audio;
   }
   // Automatic playback must not repeatedly choose a source this TV cannot
@@ -713,12 +825,12 @@ int compareAutomaticAutoplayReleases(
       automaticPlaybackSafetyScore(
         left,
         device: device,
-        previousFailures: failureCounts[left.infoHash.toLowerCase()] ?? 0,
+        previousFailures: releasePlaybackFailureCount(left, failureCounts),
       ).compareTo(
         automaticPlaybackSafetyScore(
           right,
           device: device,
-          previousFailures: failureCounts[right.infoHash.toLowerCase()] ?? 0,
+          previousFailures: releasePlaybackFailureCount(right, failureCounts),
         ),
       );
   if (safety != 0) return safety;
@@ -757,6 +869,7 @@ int compareAutomaticAutoplayReleases(
     preferredProvider: existingPreferredProvider,
     preferredReleaseGroup: existingPreferredReleaseGroup,
     preferredAudio: preferredAudio,
+    preferredAudioLanguage: preferredAudioLanguage,
     rankingPreference: rankingPreference,
   );
   if (global != 0) return global;
@@ -773,6 +886,7 @@ List<ReleaseCandidate> rankAutomaticAutoplayReleases(
   required String hdr,
   required bool allowBatch,
   required PlaybackAudioPreference preferredAudio,
+  String preferredAudioLanguage = 'auto',
   required DebridStreamSort rankingPreference,
   TvDeviceProfile? device,
   Map<String, int> failureCounts = const {},
@@ -788,14 +902,15 @@ List<ReleaseCandidate> rankAutomaticAutoplayReleases(
   final fallback = <ReleaseCandidate>[];
   for (final release in input) {
     if (!releaseCodecIsPlayableOnDevice(release, device: device)) continue;
-    if (automaticReleaseMatchesFilters(
-      release,
-      language: language,
-      quality: quality,
-      codec: codec,
-      hdr: hdr,
-      allowBatch: allowBatch,
-    )) {
+    if (releasePlaybackFailureCount(release, failureCounts) == 0 &&
+        automaticReleaseMatchesFilters(
+          release,
+          language: language,
+          quality: quality,
+          codec: codec,
+          hdr: hdr,
+          allowBatch: allowBatch,
+        )) {
       strict.add(release);
     } else {
       fallback.add(release);
@@ -814,12 +929,36 @@ List<ReleaseCandidate> rankAutomaticAutoplayReleases(
         existingPreferredProvider: existingPreferredProvider,
         existingPreferredReleaseGroup: existingPreferredReleaseGroup,
         preferredAudio: preferredAudio,
+        preferredAudioLanguage: preferredAudioLanguage,
         rankingPreference: rankingPreference,
         preferredQualityHeight: preferredQualityHeight,
       );
   strict.sort(compare);
   fallback.sort(compare);
-  return [...strict, ...fallback];
+  final result = [...strict, ...fallback];
+  if (canonicalCaptionLanguageCode(preferredAudioLanguage).isNotEmpty) {
+    final strictSet = strict.toSet();
+    result.sort((left, right) {
+      final audio =
+          releaseAudioPreferenceRank(
+            left,
+            preferredAudio,
+            preferredLanguage: preferredAudioLanguage,
+          ).compareTo(
+            releaseAudioPreferenceRank(
+              right,
+              preferredAudio,
+              preferredLanguage: preferredAudioLanguage,
+            ),
+          );
+      if (audio != 0) return audio;
+      if (strictSet.contains(left) != strictSet.contains(right)) {
+        return strictSet.contains(left) ? -1 : 1;
+      }
+      return compare(left, right);
+    });
+  }
+  return result;
 }
 
 List<WebStreamResult> rankAutomaticAutoplayWebStreams(

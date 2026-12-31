@@ -10,14 +10,17 @@ preconfigured media sources.
 
 - No third-party media provider, catalog, manifest, credential, or default
   source is bundled or preconfigured.
-- Documentation and automated tests use synthetic names and reserved
-  `.example` hosts rather than live third-party streaming catalogs.
+- Documentation and default automated tests use synthetic names and reserved
+  `.example` hosts. Explicitly opted-in live import checks may use viewer-supplied
+  catalog URLs to verify metadata compatibility; they do not install or execute
+  extensions or bundle those URLs into the app.
 - User-supplied extensions are untrusted third-party code. Technical
   compatibility is not a safety review, legality determination, endorsement,
   or promise of availability.
 - The optional manga reader adds new sources through user-supplied
   public HTTPS Seanime-compatible repositories and separately confirmed
-  `manga-provider` extension installs. Previously saved OPDS 1.x/2.0 and
+  `manga-provider` extension installs, or separately user-added Aniyomi/Mihon
+  catalogs and explicitly approved supported native extensions. Previously saved OPDS 1.x/2.0 and
   declarative data catalogs remain accessible; they are not a new-source setup
   option. Existing library entries and downloads are preserved. TetoTV does not bundle,
   recommend, rank, mirror, or maintain manga catalogs, providers, repository
@@ -27,11 +30,14 @@ preconfigured media sources.
   it executes untrusted JavaScript/TypeScript in a bounded QuickJS isolate with
   public-HTTPS request limits and no direct Android, arbitrary-file or TetoTV
   account/service-credential access. Credentials do not belong in a repository
-  document. Tachiyomi/Mihon APK extensions are not supported.
+  document. Supported Aniyomi/Mihon APKs use the separate isolated compatibility
+  worker, not this JavaScript/TypeScript isolate.
   Compatibility with any repository, extension, or OPDS server is not a
   content review or endorsement.
-- The separate experimental Aniyomi compatibility layer remains available only
-  in Developer Mode and does not bundle a repository or provider APK.
+- Aniyomi compatibility is integrated into Manage Sources. Anime and manga
+  extensions do not require Experimental options; Manga extensions retain the
+  reader's preference. APKs require explicit trust and run only in the
+  isolated compatibility worker. No repository or provider APK is bundled.
 - Manga catalog requests go directly to the public HTTPS source selected by
   the viewer; page and chapter-archive requests go to public HTTPS resource
   hosts declared by that source. No TetoTV-operated service proxies, caches,

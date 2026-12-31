@@ -162,6 +162,7 @@ PlaybackLaunch downloadedEpisodePlaybackLaunch({
   required DownloadedEpisodeAsset asset,
   required EpisodeReference episode,
   PlaybackAudioPreference? requestedAudio,
+  bool useConfirmedEpisodeLabel = false,
 }) {
   final job = asset.job;
   final audio = job.audioLabel?.toLowerCase() ?? '';
@@ -181,7 +182,9 @@ PlaybackLaunch downloadedEpisodePlaybackLaunch({
     selectedRelease: ReleaseCandidate(
       infoHash: sha256.convert(utf8.encode('offline:${job.id}')).toString(),
       magnetUri: '',
-      releaseName: job.sourceLabel,
+      releaseName: useConfirmedEpisodeLabel
+          ? '${episode.title} • Episode ${episode.episode}'
+          : job.sourceLabel,
       seeders: 0,
       sourceId: 'offline-download',
       quality: job.quality,

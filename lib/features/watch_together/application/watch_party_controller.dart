@@ -70,6 +70,16 @@ Future<void> _defaultWatchPartyIdentityRetryDelay(Duration delay) =>
 
 enum WatchPartyConnection { disconnected, connecting, connected, reconnecting }
 
+/// Local presentation evidence only; never added to room payloads. Source
+/// compatibility is not proof that playback has followed a host command.
+enum WatchPartySyncFeedback {
+  idle,
+  waitingForStream,
+  correcting,
+  following,
+  retrying,
+}
+
 class WatchPartyNotice {
   const WatchPartyNotice({
     required this.sequence,
@@ -99,10 +109,12 @@ class WatchPartyState {
     this.session,
     this.snapshot,
     this.attachedMedia,
+    this.browsingMedia,
     this.timelineMismatch = false,
     this.timelineCompatibility = WatchPartyTimelineCompatibility.unverified,
     this.guestSyncOffset = Duration.zero,
     this.membershipActionInFlight = false,
+    this.syncFeedback = WatchPartySyncFeedback.idle,
     this.notices = const <WatchPartyNotice>[],
     this.message,
   });
@@ -111,10 +123,18 @@ class WatchPartyState {
   final WatchPartySession? session;
   final WatchPartySnapshot? snapshot;
   final WatchPartyMedia? attachedMedia;
+  final WatchPartyMedia? browsingMedia;
+
+  WatchPartyMedia? get roomDisplayMedia =>
+      snapshot?.media ??
+      (isHost
+          ? browsingMedia ?? snapshot?.previewMedia
+          : snapshot?.previewMedia);
   final bool timelineMismatch;
   final WatchPartyTimelineCompatibility timelineCompatibility;
   final Duration guestSyncOffset;
   final bool membershipActionInFlight;
+  final WatchPartySyncFeedback syncFeedback;
   final List<WatchPartyNotice> notices;
   final String? message;
 
@@ -138,10 +158,12 @@ class WatchPartyState {
     Object? session = _unset,
     Object? snapshot = _unset,
     Object? attachedMedia = _unset,
+    Object? browsingMedia = _unset,
     bool? timelineMismatch,
     WatchPartyTimelineCompatibility? timelineCompatibility,
     Duration? guestSyncOffset,
     bool? membershipActionInFlight,
+    WatchPartySyncFeedback? syncFeedback,
     Object? notices = _unset,
     Object? message = _unset,
   }) => WatchPartyState(
@@ -155,11 +177,15 @@ class WatchPartyState {
     attachedMedia: identical(attachedMedia, _unset)
         ? this.attachedMedia
         : attachedMedia as WatchPartyMedia?,
+    browsingMedia: identical(browsingMedia, _unset)
+        ? this.browsingMedia
+        : browsingMedia as WatchPartyMedia?,
     timelineMismatch: timelineMismatch ?? this.timelineMismatch,
     timelineCompatibility: timelineCompatibility ?? this.timelineCompatibility,
     guestSyncOffset: guestSyncOffset ?? this.guestSyncOffset,
     membershipActionInFlight:
         membershipActionInFlight ?? this.membershipActionInFlight,
+    syncFeedback: syncFeedback ?? this.syncFeedback,
     notices: identical(notices, _unset)
         ? this.notices
         : notices as List<WatchPartyNotice>,
@@ -186,6 +212,11 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
   WatchPartyPlaybackPort? _playbackPort;
   WatchPartyPlaybackPort? _pendingPlaybackPort;
   WatchPartyPlaybackSample? _lastSample;
+  WatchPartyRole? _playbackAttachedRole;
+  String? _hostGateMediaKey;
+  bool _hostStartPending = false;
+  bool _hostBrowsing = false;
+  bool _hostGateCommandInFlight = false;
   DateTime? _lastPublishedAt;
   int _generation = 0;
   bool _publishing = false;
@@ -217,6 +248,79 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
   bool _acceptedGuestAllowsDifferentSource = false;
   int _consecutivePollFailures = 0;
   bool _disposed = false;
+  bool _previewPublishing = false;
+  bool _previewUnsupported = false;
+
+  /// Browsing metadata has its own serialized endpoint, never the player queue.
+  Future<void> previewShow(WatchPartyMedia media) async {
+    if (_disposed || !state.isHost) return;
+    final preview = media.asCatalogPreview();
+    if (preview == null || state.browsingMedia == preview) return;
+    state = state.copyWith(browsingMedia: preview);
+    await _publishShowPreview();
+  }
+
+  Future<void> _publishShowPreview() async {
+    if (_previewPublishing || _disposed || _previewUnsupported) return;
+    _previewPublishing = true;
+    try {
+      while (!_disposed && !_previewUnsupported) {
+        final session = state.session;
+        final preview = state.browsingMedia;
+        final generation = _generation;
+        if (session == null ||
+            !state.isHost ||
+            preview == null ||
+            state.snapshot?.previewMedia == preview ||
+            state.snapshot?.media != null ||
+            (!_hostBrowsing &&
+                (_playbackPort != null || _pendingPlaybackPort != null))) {
+          break;
+        }
+        try {
+          final snapshot = await _client.updatePreview(
+            session: session,
+            media: preview,
+          );
+          if (_disposed ||
+              generation != _generation ||
+              state.session != session ||
+              !state.isHost ||
+              (!_hostBrowsing &&
+                  (_playbackPort != null || _pendingPlaybackPort != null))) {
+            break;
+          }
+          if (!_watchPartySnapshotIsOlder(snapshot, state.snapshot)) {
+            state = state.copyWith(snapshot: snapshot);
+          }
+          if (state.browsingMedia == preview) break;
+        } on WatchPartyClientException catch (error) {
+          if (_disposed ||
+              generation != _generation ||
+              state.session != session) {
+            break;
+          }
+          _previewUnsupported =
+              error.code == 'not_found' || error.code == 'method_not_allowed';
+          if (_previewUnsupported) {
+            state = state.copyWith(
+              message:
+                  'Update the Watch Party server to share show previews with guests.',
+            );
+          }
+          _recordDiagnostics('Watch Party show preview could not be shared', {
+            'event': 'show_preview_failed',
+            ...error.diagnosticDetails,
+          });
+          // A normal poll retries transient failures or a just-finished player
+          // exit. Old servers are not hammered, and the room stays connected.
+          break;
+        }
+      }
+    } finally {
+      _previewPublishing = false;
+    }
+  }
 
   Future<bool> create() async {
     if (_disposed || state.isBusy) return false;
@@ -225,10 +329,12 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
     state = const WatchPartyState(connection: WatchPartyConnection.connecting);
     await _sendLeaveBestEffort(previousSession);
     if (_disposed || generation != _generation) return false;
+    var requestStep = 'create';
     try {
       final requestedIdentity = _client.publicIdentity;
       final created = await _client.create();
       if (generation != _generation) return false;
+      requestStep = 'read_room';
       final snapshot = await _client.snapshot(created.session);
       if (generation != _generation) return false;
       state = state.copyWith(
@@ -253,7 +359,10 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
     } on WatchPartyClientException catch (error) {
       _recordDiagnostics('Watch Party room creation failed', {
         'event': 'room_create_failed',
-        'error_code': error.code,
+        'operation': 'room_create',
+        'step': requestStep,
+        'status': 'failed',
+        ...error.diagnosticDetails,
       });
       if (generation == _generation) {
         state = WatchPartyState(message: watchPartyFriendlyError(error));
@@ -327,7 +436,9 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
     } on WatchPartyClientException catch (error) {
       _recordDiagnostics('Watch Party room join failed', {
         'event': 'room_join_failed',
-        'error_code': error.code,
+        'operation': 'room_join',
+        'status': 'failed',
+        ...error.diagnosticDetails,
       });
       if (generation == _generation) {
         state = WatchPartyState(message: watchPartyFriendlyError(error));
@@ -399,8 +510,11 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
                     'event': 'public_identity_refresh_failed',
                     'role': session.role.name,
                     'avatar_shared': pending?.avatarUrl != null,
-                    'error_code': error.code,
+                    'operation': 'public_identity_refresh',
+                    'status': 'failed',
+                    ...error.diagnosticDetails,
                     'attempt_count': attempts,
+                    'attempt': attempts,
                   },
                 );
               }
@@ -475,6 +589,11 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
       }
       return true;
     } on WatchPartyClientException catch (error) {
+      _recordDiagnostics('Watch Party participant action failed', {
+        'operation': transfer ? 'transfer_host' : 'kick_participant',
+        'status': 'failed',
+        ...error.diagnosticDetails,
+      });
       if (!_disposed && state.session == session) {
         if (error.code == 'stale_roster' ||
             error.code == 'participant_not_found') {
@@ -497,6 +616,7 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
   }) async {
     if (_disposed) return;
     final attachmentGeneration = ++_playbackAttachmentGeneration;
+    _hostBrowsing = false;
     _pendingPlaybackPort = port;
     final previousSubscription = _playbackSubscription;
     _playbackSubscription = null;
@@ -510,7 +630,10 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
     }
     _pendingPlaybackPort = null;
     _playbackPort = port;
+    _playbackAttachedRole = state.session?.role;
     _lastSample = null;
+    _hostGateMediaKey = null;
+    _hostStartPending = state.isHost;
     _resetGuestReconciliation();
     _acceptedGuestSourceKey = null;
     _acceptedGuestSourceAttachmentGeneration = -1;
@@ -518,6 +641,8 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
     _acceptPendingGuestSourceForAttachment(attachmentGeneration);
     state = state.copyWith(
       attachedMedia: media,
+      browsingMedia: null,
+      syncFeedback: WatchPartySyncFeedback.waitingForStream,
       timelineMismatch: false,
       timelineCompatibility: WatchPartyTimelineCompatibility.unverified,
       guestSyncOffset: Duration.zero,
@@ -528,6 +653,7 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
         state = state.copyWith(attachedMedia: sample.media);
       }
       if (state.isHost) {
+        _syncHostStartGate(allowStart: false);
         unawaited(_publishHostSample(force: false));
       } else if (state.session case final session?
           when session.role == WatchPartyRole.guest) {
@@ -607,6 +733,26 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
     await _applyGuestSnapshot(snapshot);
   }
 
+  /// Publishes a paused, empty target when the host confirms leaving playback.
+  /// This shares the normal publish queue, so a late playing sample cannot
+  /// resurrect the old episode. Network requests never block decoder teardown.
+  /// Engine switches and automatic next episodes do not call this operation.
+  void hostStartedBrowsing(WatchPartyPlaybackPort port) {
+    if (_disposed ||
+        !state.isHost ||
+        _hostBrowsing ||
+        (!identical(_playbackPort, port) &&
+            !identical(_pendingPlaybackPort, port))) {
+      return;
+    }
+    _hostBrowsing = true;
+    _hostStartPending = false;
+    _recordDiagnostics('Watch Party host is browsing', {
+      'event': 'host_browsing',
+    });
+    unawaited(_publishHostSample(force: true));
+  }
+
   Future<void> detachPlayback(WatchPartyPlaybackPort port) async {
     if (_disposed) return;
     final activeAttachment = identical(_playbackPort, port);
@@ -618,6 +764,9 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
     _playbackSubscription = null;
     _playbackPort = null;
     _lastSample = null;
+    _playbackAttachedRole = null;
+    _hostGateMediaKey = null;
+    _hostStartPending = false;
     _acceptedGuestSourceKey = null;
     _acceptedGuestSourceAttachmentGeneration = -1;
     _acceptedGuestAllowsDifferentSource = false;
@@ -642,6 +791,7 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
         _pendingPlaybackPort == null) {
       state = state.copyWith(
         attachedMedia: null,
+        syncFeedback: WatchPartySyncFeedback.idle,
         timelineMismatch: false,
         timelineCompatibility: WatchPartyTimelineCompatibility.unverified,
         guestSyncOffset: Duration.zero,
@@ -768,6 +918,12 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
       await _acceptPolledSnapshot(session, snapshot);
     } on WatchPartyClientException catch (error) {
       if (generation != _generation) return;
+      _recordDiagnostics('Watch Party poll interrupted', {
+        'operation': 'room_poll',
+        'status': 'failed',
+        ...error.diagnosticDetails,
+        'retry_count': _consecutivePollFailures,
+      });
       if (error.code == 'party_not_found' ||
           error.code == 'invalid_party_token' ||
           error.code == 'party_token_required' ||
@@ -791,11 +947,6 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
         return;
       }
       _consecutivePollFailures = (_consecutivePollFailures + 1).clamp(0, 3);
-      _recordDiagnostics('Watch Party poll interrupted', {
-        'event': 'poll_failed',
-        'error_code': error.code,
-        'consecutive_failures': _consecutivePollFailures,
-      });
       state = state.copyWith(
         connection: WatchPartyConnection.reconnecting,
         message: watchPartyFriendlyError(error),
@@ -829,11 +980,23 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
         ? requestedSession.withRole(snapshot.role)
         : requestedSession;
     if (roleChanged) {
+      _hostBrowsing = false;
       _resetGuestReconciliation();
       _resetGuestSourceAcceptance();
       _guestReady = false;
       _guestReadySession = null;
       _lastPublishedAt = null;
+      _playbackAttachedRole = snapshot.role;
+      final sample = _lastSample;
+      // Promotion must take over the existing player, not treat it as a new
+      // solo-room startup. Demotion invalidates any pending host command.
+      _hostGateMediaKey = snapshot.role == WatchPartyRole.host && sample != null
+          ? _watchPartyHostGateMediaKey(sample.media)
+          : null;
+      // Do not autoplay on promotion: a guest seek may still be pending in
+      // the native decoder. Host controls unlock immediately, but no new
+      // play/pause command may overlap that previous guest command.
+      _hostStartPending = false;
       _recordDiagnostics('Watch Party role changed', {
         'event': 'role_changed',
         'role': snapshot.role.name,
@@ -843,6 +1006,7 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
       connection: WatchPartyConnection.connected,
       session: nextSession,
       snapshot: snapshot,
+      browsingMedia: roleChanged ? null : state.browsingMedia,
       timelineMismatch: roleChanged ? false : state.timelineMismatch,
       timelineCompatibility: roleChanged
           ? WatchPartyTimelineCompatibility.unverified
@@ -850,7 +1014,32 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
       guestSyncOffset: roleChanged ? Duration.zero : state.guestSyncOffset,
       message: wasReconnecting ? 'Watch Party reconnected.' : state.message,
     );
+    if (snapshot.role == WatchPartyRole.guest &&
+        currentSnapshot?.media != snapshot.media) {
+      _recordDiagnostics('Watch Party host media changed', {
+        'event': 'guest_host_media_changed',
+        'media_kind': snapshot.media?.kind ?? 'none',
+        'has_catalog_target': snapshot.media?.isCatalogEpisode == true,
+        'has_source_descriptor': snapshot.media?.sourceDescriptor != null,
+      });
+    }
     _ingestMembershipEvents(snapshot);
+    if (snapshot.role == WatchPartyRole.guest &&
+        currentSnapshot?.media != null &&
+        snapshot.media == null) {
+      _enqueueMembershipNotice(
+        WatchPartyNotice(
+          sequence: ++_localNoticeSequence,
+          message: 'The host is browsing for a new show. Playback is paused.',
+        ),
+      );
+    }
+    if (snapshot.role == WatchPartyRole.host) _syncHostStartGate();
+    if (snapshot.role == WatchPartyRole.host &&
+        snapshot.media == null &&
+        state.browsingMedia != null) {
+      unawaited(_publishShowPreview());
+    }
 
     if (snapshot.role == WatchPartyRole.guest) {
       final port = _playbackPort;
@@ -879,8 +1068,9 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
       // next poll still needs to observe host recovery and release guest-only
       // controls. Guest reconciliation owns its own serialized queue.
       unawaited(_applyGuestSnapshot(snapshot));
-    } else if (_lastSample != null &&
-        (_resyncPublishPending ||
+    } else if ((_lastSample != null || _hostBrowsing) &&
+        ((_hostBrowsing && snapshot.media != null) ||
+            _resyncPublishPending ||
             roleChanged ||
             DateTime.now().toUtc().difference(
                   _lastPublishedAt ?? DateTime.fromMillisecondsSinceEpoch(0),
@@ -894,24 +1084,30 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
     required bool force,
     bool forceResync = false,
   }) async {
+    if (_disposed) return;
     final session = state.session;
     final sample = _lastSample;
+    final browsing = _hostBrowsing;
     if (session == null ||
         session.role != WatchPartyRole.host ||
-        sample == null ||
-        !sample.ready) {
+        (!browsing && (sample == null || !sample.ready))) {
       return;
     }
+    final media = browsing ? null : sample!.media;
+    final playing = !browsing && sample!.playing;
     final last = _lastPublishedAt;
     final now = DateTime.now().toUtc();
     final currentSnapshot = state.snapshot;
     final previousResyncRevision = currentSnapshot?.resyncRevision ?? 0;
     final immediateChange =
         currentSnapshot == null ||
-        currentSnapshot.media != sample.media ||
-        currentSnapshot.playing != sample.playing ||
-        (currentSnapshot.expectedPositionAt(now) - sample.position).abs() >
+        currentSnapshot.media != media ||
+        currentSnapshot.playing != playing ||
+        (currentSnapshot.expectedPositionAt(now) -
+                    (browsing ? Duration.zero : sample!.position))
+                .abs() >
             const Duration(seconds: 3);
+    final publishingNewMedia = !browsing && currentSnapshot?.media != media;
     if (!force &&
         !immediateChange &&
         last != null &&
@@ -927,21 +1123,25 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
     final requestResync = forceResync || _resyncPublishPending;
     _resyncPublishPending = false;
     try {
-      final elapsed = sample.playing
+      final elapsed = playing
           ? now.difference(sample.sampledAt)
           : Duration.zero;
-      final position = sample.position + elapsed;
+      final position = browsing
+          ? Duration.zero
+          : (sample?.position ?? Duration.zero) + elapsed;
+      final duration = sample?.duration ?? Duration.zero;
       final snapshot = await _client.updateState(
         session: session,
         baseRevision: state.snapshot?.revision ?? 0,
-        media: sample.media,
-        playing: sample.playing,
-        position: position > sample.duration && sample.duration > Duration.zero
-            ? sample.duration
+        media: media,
+        playing: playing,
+        position: !browsing && position > duration && duration > Duration.zero
+            ? duration
             : position,
         forceResync: requestResync,
       );
-      if (state.session == session &&
+      if (!_disposed &&
+          state.session == session &&
           !_watchPartySnapshotIsOlder(snapshot, state.snapshot)) {
         _lastPublishedAt = now;
         state = state.copyWith(
@@ -950,6 +1150,15 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
           timelineMismatch: false,
           timelineCompatibility: WatchPartyTimelineCompatibility.exact,
         );
+        _syncHostStartGate();
+        if (publishingNewMedia) {
+          _recordDiagnostics('Watch Party host media published', {
+            'event': 'host_media_published',
+            'media_kind': media!.kind,
+            'has_catalog_target': media.isCatalogEpisode,
+            'has_source_descriptor': media.sourceDescriptor != null,
+          });
+        }
         if (requestResync) {
           _completeResyncPublish(
             snapshot.resyncRevision > previousResyncRevision,
@@ -957,6 +1166,13 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
         }
       }
     } on WatchPartyClientException catch (error) {
+      _recordDiagnostics('Watch Party host media publish failed', {
+        'event': 'host_media_publish_failed',
+        'operation': 'host_media_publish',
+        'status': 'failed',
+        ...error.diagnosticDetails,
+        'new_media': publishingNewMedia,
+      });
       if (error.code == 'stale_revision' || error.code == 'host_required') {
         _schedulePoll(_generation, immediate: true);
       }
@@ -976,7 +1192,7 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
       } else if (requestResync) {
         _completeResyncPublish(false);
       }
-      if (state.session == session) {
+      if (!_disposed && state.session == session) {
         final reconnecting =
             error.code == 'timeout' ||
             error.code == 'network_unavailable' ||
@@ -990,13 +1206,100 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
       }
     } finally {
       _publishing = false;
-      if (_publishAgain) {
+      if (_publishAgain && !_disposed) {
         _publishAgain = false;
         final pendingResync = _resyncPublishPending;
         _resyncPublishPending = false;
         unawaited(_publishHostSample(force: true, forceResync: pendingResync));
       }
     }
+  }
+
+  /// A room being joined is not enough: each connected guest must finish
+  /// opening the current media before the host starts its clock. This also
+  /// pauses an already-running host when another guest joins mid-session.
+  /// With no guests, only the local player and published media need to be ready.
+  void _syncHostStartGate({bool allowStart = true}) {
+    final port = _playbackPort;
+    final sample = _lastSample;
+    if (_disposed ||
+        !state.isHost ||
+        _hostBrowsing ||
+        _playbackAttachedRole != WatchPartyRole.host ||
+        _guestReconciliationInFlight ||
+        port == null ||
+        sample == null) {
+      return;
+    }
+    final mediaKey = _watchPartyHostGateMediaKey(sample.media);
+    if (mediaKey != _hostGateMediaKey) {
+      _hostGateMediaKey = mediaKey;
+      _hostStartPending = true;
+    }
+    final snapshot = state.snapshot;
+    final everyoneReady =
+        state.connection == WatchPartyConnection.connected &&
+        snapshot?.media != null &&
+        _watchPartyHostGateMediaKey(snapshot!.media!) == mediaKey &&
+        watchPartyAllGuestsReady(
+          participantCount: snapshot.participantCount,
+          readyCount: snapshot.readyCount,
+        );
+    if (!everyoneReady) {
+      if (sample.playing) {
+        _hostStartPending = true;
+        _runHostGateCommand(port: port, mediaKey: mediaKey, play: false);
+      }
+      return;
+    }
+    if (allowStart && sample.ready && _hostStartPending) {
+      _runHostGateCommand(port: port, mediaKey: mediaKey, play: true);
+    }
+  }
+
+  void _runHostGateCommand({
+    required WatchPartyPlaybackPort port,
+    required String mediaKey,
+    required bool play,
+  }) {
+    if (_hostGateCommandInFlight) return;
+    final controllerGeneration = _generation;
+    final attachmentGeneration = _playbackAttachmentGeneration;
+    final session = state.session;
+    _hostGateCommandInFlight = true;
+    unawaited(() async {
+      try {
+        if (play) {
+          await port.play();
+          if (!_disposed &&
+              state.isHost &&
+              state.session == session &&
+              controllerGeneration == _generation &&
+              attachmentGeneration == _playbackAttachmentGeneration &&
+              identical(_playbackPort, port) &&
+              _hostGateMediaKey == mediaKey) {
+            _hostStartPending = false;
+          }
+        } else {
+          await port.pause();
+        }
+        _recordDiagnostics('Watch Party host start gate', {
+          'event': play ? 'all_guests_ready_start' : 'waiting_for_guests_pause',
+          'state': <Map<String, Object>>[
+            {
+              'kind': 'connected_viewers',
+              'count': state.snapshot?.participantCount ?? 0,
+            },
+            {'kind': 'ready_viewers', 'count': state.snapshot?.readyCount ?? 0},
+          ],
+        });
+      } catch (_) {
+        // A player handoff may replace this port while the command is in
+        // flight. The next player sample or room poll retries safely.
+      } finally {
+        _hostGateCommandInFlight = false;
+      }
+    }());
   }
 
   Future<void> _applyGuestSnapshot(WatchPartySnapshot snapshot) async {
@@ -1028,14 +1331,46 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
     final sample = _lastSample;
     final remoteMedia = snapshot.media;
     if (port == null ||
+        _hostGateCommandInFlight ||
         sample == null ||
-        remoteMedia == null ||
         !_guestCommandContextIsCurrent(
           snapshot: snapshot,
           port: port,
           attachmentGeneration: attachmentGeneration,
           controllerGeneration: controllerGeneration,
         )) {
+      return;
+    }
+    if (remoteMedia == null) {
+      _setSyncFeedback(WatchPartySyncFeedback.idle);
+      // The host cleared the room target to browse. Keep the viewer on their
+      // current frame; do not seek to zero or require a ready/matching source.
+      if (!sample.playing) return;
+      if (snapshot.revision == _lastGuestCommandRevision &&
+          DateTime.now().toUtc().difference(
+                _lastGuestCommandAt ?? DateTime.fromMillisecondsSinceEpoch(0),
+              ) <
+              const Duration(milliseconds: 650)) {
+        return;
+      }
+      try {
+        await port.pause();
+      } catch (_) {
+        _recordDiagnostics('Watch Party browsing pause failed', {
+          'event': 'guest_browsing_pause_failed',
+          'reason': 'player_error',
+          'revision': snapshot.revision,
+        });
+      }
+      if (_guestCommandContextIsCurrent(
+        snapshot: snapshot,
+        port: port,
+        attachmentGeneration: attachmentGeneration,
+        controllerGeneration: controllerGeneration,
+      )) {
+        _lastGuestCommandRevision = snapshot.revision;
+        _lastGuestCommandAt = DateTime.now().toUtc();
+      }
       return;
     }
     // A website host intentionally has no app catalog/source capability, so
@@ -1048,7 +1383,10 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
         (sample.media.kind == remoteMedia.kind &&
             sample.media.anilistId == remoteMedia.anilistId &&
             sample.media.episode == remoteMedia.episode);
-    if (!sameEpisode) return;
+    if (!sameEpisode) {
+      _setSyncFeedback(WatchPartySyncFeedback.waitingForStream);
+      return;
+    }
     final remotePrivateTimelineUnverified =
         remotePrivateTimeline &&
         (sample.media.kind != 'private' ||
@@ -1115,6 +1453,7 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
               _acceptedGuestSourceAttachmentGeneration,
           acceptedAllowsDifferentSource: _acceptedGuestAllowsDifferentSource,
         )) {
+      _setSyncFeedback(WatchPartySyncFeedback.waitingForStream);
       return;
     }
     final target = timelineMapping.position;
@@ -1145,6 +1484,7 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
         )) {
           return;
         }
+        _setSyncFeedback(WatchPartySyncFeedback.correcting);
         await port.seekTo(target);
         issuedCommand = true;
         _recordDiagnostics('Watch Party guest timeline corrected', {
@@ -1167,6 +1507,7 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
         return;
       }
       if (snapshot.playing != sample.playing) {
+        _setSyncFeedback(WatchPartySyncFeedback.correcting);
         if (snapshot.playing) {
           await port.play();
         } else {
@@ -1185,6 +1526,7 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
         _lastGuestCommandAt = DateTime.now().toUtc();
         state = state.copyWith(
           message: 'Watch Party could not resync playback. Retrying shortly.',
+          syncFeedback: WatchPartySyncFeedback.retrying,
         );
         _recordDiagnostics('Watch Party guest command failed', {
           'event': 'guest_command_failed',
@@ -1211,7 +1553,13 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
       controllerGeneration: controllerGeneration,
     )) {
       _lastGuestResyncRevision = snapshot.resyncRevision;
+      _setSyncFeedback(WatchPartySyncFeedback.following);
     }
+  }
+
+  void _setSyncFeedback(WatchPartySyncFeedback feedback) {
+    if (_disposed || state.syncFeedback == feedback) return;
+    state = state.copyWith(syncFeedback: feedback);
   }
 
   bool _guestCommandContextIsCurrent({
@@ -1470,6 +1818,11 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
           state = state.copyWith(snapshot: snapshot);
         }
       } on WatchPartyClientException catch (error) {
+        _recordDiagnostics('Watch Party readiness update failed', {
+          'operation': 'guest_ready',
+          'status': 'failed',
+          ...error.diagnosticDetails,
+        });
         if (!_disposed && state.session == session) {
           state = state.copyWith(message: watchPartyFriendlyError(error));
         }
@@ -1483,6 +1836,7 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
   }
 
   WatchPartySession? _disconnectLocally() {
+    _previewUnsupported = false;
     _pollTimer?.cancel();
     _pollTimer = null;
     _pendingPublicIdentityUpdate = null;
@@ -1490,8 +1844,11 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
     _guestReady = false;
     _guestReadySession = null;
     _lastPublishedAt = null;
+    _hostGateMediaKey = null;
+    _hostStartPending = false;
     _resetGuestReconciliation();
     _resetGuestSourceAcceptance();
+    _hostBrowsing = false;
     _clearMembershipNotices();
     _consecutivePollFailures = 0;
     return session;
@@ -1501,6 +1858,12 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
     if (session == null) return;
     try {
       await _client.leave(session);
+    } on WatchPartyClientException catch (error) {
+      _recordDiagnostics('Watch Party leave request failed', {
+        'operation': 'room_leave',
+        'status': 'failed',
+        ...error.diagnosticDetails,
+      });
     } catch (_) {
       // Local exit must not depend on room-service reachability.
     }
@@ -1529,6 +1892,7 @@ class WatchPartyController extends StateNotifier<WatchPartyState> {
     _playbackSubscription = null;
     _playbackPort = null;
     _pendingPlaybackPort = null;
+    _playbackAttachedRole = null;
     unawaited(subscription?.cancel());
     if (shouldClearGuestReady) {
       unawaited(
@@ -1553,6 +1917,18 @@ int watchPartyViewerCount(WatchPartyState state) => state.session == null
         maximumWatchPartyRosterSize,
       );
 
+/// Counts exclude the host, so a solo room has no guests to wait for. Any
+/// connected guest still resolving must be ready before the host starts.
+bool watchPartyAllGuestsReady({
+  required int participantCount,
+  required int readyCount,
+}) => participantCount >= 0 && readyCount == participantCount;
+
+String _watchPartyHostGateMediaKey(WatchPartyMedia media) =>
+    media.kind == 'anilist'
+    ? 'anilist:${media.anilistId}:${media.episode}:${media.format ?? ''}:${media.sourceDescriptor?.sourceKey ?? ''}'
+    : 'private:${media.title}';
+
 String watchPartyAudienceLabel(int count) {
   final safeCount = count < 0 ? 0 : count;
   return '$safeCount ${safeCount == 1 ? 'person' : 'people'} watching';
@@ -1560,8 +1936,7 @@ String watchPartyAudienceLabel(int count) {
 
 String watchPartyFriendlyError(WatchPartyClientException error) =>
     switch (error.code) {
-      'invalid_room_code' =>
-        'Enter the eight-digit room code using numbers 2-9 only.',
+      'invalid_room_code' => 'Enter the six-digit room code.',
       'party_not_found' => 'That room ended or expired.',
       'party_full' => 'That room is full.',
       'party_capacity_reached' =>
@@ -1594,7 +1969,8 @@ bool _watchPartySnapshotIsOlder(
 ) =>
     current != null &&
     (candidate.revision < current.revision ||
-        candidate.rosterRevision < current.rosterRevision);
+        candidate.rosterRevision < current.rosterRevision ||
+        candidate.previewRevision < current.previewRevision);
 
 bool _watchPartySourceFingerprintsConflict(
   WatchPartySourceDescriptor? local,
@@ -1621,7 +1997,8 @@ bool _guestSampleMatchesRemoteMedia(
   final sameEpisode =
       local.kind == remote.kind &&
       local.anilistId == remote.anilistId &&
-      local.episode == remote.episode;
+      local.episode == remote.episode &&
+      (remote.format == null || local.format == remote.format);
   if (!sameEpisode) return false;
   final remoteDescriptor = remote.sourceDescriptor;
   if (remoteDescriptor == null) return true;

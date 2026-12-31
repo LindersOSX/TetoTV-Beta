@@ -1244,6 +1244,59 @@ video-720.m3u8
   });
 
   test(
+    'runtime selects matching catalog IDs and explicit episode numbers first',
+    () async {
+      final provider = SeanimeJavascriptProvider(
+        _javascriptAddon(
+          id: 'episode-metadata-fixture',
+          payload: r'''
+            class Provider {
+              getSettings() { return { supportsDub: false }; }
+              search(input) {
+                return [
+                  {id: 'wrong', title: input.query, anilistId: 999, season: 2},
+                  {id: 'correct', title: 'Alternate Translation', anilistId: 42, season: 2},
+                ];
+              }
+              findEpisodes(id) {
+                if (id !== 'correct') throw new Error('Wrong series selected');
+                return [
+                  {id: 'label-only', name: 'Episode 3'},
+                  {id: 'wrong-season', number: 3, season: 1},
+                  {id: 'correct-episode', number: 3, season: 2},
+                ];
+              }
+              findEpisodeServer(episode, server) {
+                if (episode.id !== 'correct-episode') throw new Error('Wrong episode selected');
+                return {server, sources: [{url: 'https://cdn.example.com/correct.mp4'}]};
+              }
+            }
+          ''',
+        ),
+        validateResultTarget: (_) async {},
+      );
+      final results = await provider.streams(
+        const EpisodeReference(
+          anilistMediaId: 42,
+          title: 'Fixture Season 2',
+          episode: 3,
+        ),
+      );
+      expect(results, isNotEmpty);
+      expect(
+        results.every((result) => result.uri.path == '/correct.mp4'),
+        isTrue,
+      );
+      expect(results.first.episodeIdentity?.seriesIds, {'anilist': '42'});
+      expect(results.first.matchedSeasonNumber, 2);
+    },
+    timeout: const Timeout(Duration(seconds: 15)),
+    skip: Platform.isWindows
+        ? 'flutter_js loads its bridge from the packaged Windows app.'
+        : false,
+  );
+
+  test(
     'runtime provides bounded timers and AbortSignal compatibility',
     () async {
       final provider = SeanimeJavascriptProvider(

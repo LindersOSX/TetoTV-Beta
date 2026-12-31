@@ -1,5 +1,6 @@
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
 import 'package:anime_tv/features/catalog/application/catalog_providers.dart';
+import 'package:anime_tv/features/catalog/application/calendar_tracking_provider.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
 import 'package:anime_tv/features/settings/application/settings_preferences_controller.dart';
 import 'package:anime_tv/features/tracking/application/tracking_home_provider.dart';
@@ -47,7 +48,7 @@ final airingReleaseNotificationCoordinatorProvider = FutureProvider<void>((
   }
 
   final schedule = ref.watch(airingWeekProvider);
-  final tracking = ref.watch(trackingHomeProvider);
+  final tracking = ref.watch(calendarTrackingProvider);
   final entries = schedule.valueOrNull;
   final trackingData = tracking.valueOrNull;
   if (entries == null || trackingData == null) {

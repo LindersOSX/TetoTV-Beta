@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
 import 'package:anime_tv/features/settings/application/app_update_controller.dart';
+import 'package:anime_tv/features/settings/data/update_request_guard.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -14,7 +15,469 @@ void main() {
 
   tearDown(() => FlutterSecureStorage.setMockInitialValues({}));
 
+  test(
+    'failed automatic checks are throttled across a restart, then retry later',
+    () async {
+      FlutterSecureStorage.setMockInitialValues({});
+      var now = DateTime.utc(2026, 11, 15, 3);
+      final source = _FailedReleaseSource();
+      final first = _controller(
+        storage: storage,
+        publicSource: source,
+        now: () => now,
+      );
+      await first.checkForUpdates(automatic: true, downloadAvailable: false);
+      expect(first.state.phase, AppUpdatePhase.error);
+      expect(first.state.message, updateRequestDeniedMessage);
+      await first.checkForUpdates(automatic: true, downloadAvailable: false);
+      expect(source.latestCalls, 1);
+      first.dispose();
+      final restarted = _controller(
+        storage: storage,
+        publicSource: source,
+        now: () => now,
+      );
+      addTearDown(restarted.dispose);
+      await restarted.checkForUpdates(
+        automatic: true,
+        downloadAvailable: false,
+      );
+      expect(source.latestCalls, 1);
+      now = now.add(const Duration(hours: 13));
+      await restarted.checkForUpdates(
+        automatic: true,
+        downloadAvailable: false,
+      );
+      expect(source.latestCalls, 2);
+    },
+  );
+
+  test(
+    'manual HTTP failures also prevent an immediate automatic retry',
+    () async {
+      FlutterSecureStorage.setMockInitialValues({});
+      final source = _FailedReleaseSource();
+      final controller = _controller(storage: storage, publicSource: source);
+      addTearDown(controller.dispose);
+      await controller.checkForUpdates(downloadAvailable: false);
+      await controller.checkForUpdates(
+        automatic: true,
+        downloadAvailable: false,
+      );
+      expect(source.latestCalls, 1);
+      expect(controller.state.message, updateRequestDeniedMessage);
+    },
+  );
+
+  test('overlapping checks do not race before the request begins', () async {
+    FlutterSecureStorage.setMockInitialValues({});
+    final source = _FailedReleaseSource();
+    final controller = _controller(storage: storage, publicSource: source);
+    addTearDown(controller.dispose);
+    await Future.wait([
+      controller.checkForUpdates(downloadAvailable: false),
+      controller.checkForUpdates(downloadAvailable: false),
+    ]);
+    expect(source.latestCalls, 1);
+  });
+
+  for (final inspectedVersion in ['0.1', '1.0']) {
+    test(
+      'Public 0.1 only installs when inspected APK identifies $inspectedVersion',
+      () async {
+        FlutterSecureStorage.setMockInitialValues({
+          updateChannelStorageKey: 'public',
+        });
+        final directory = await Directory.systemTemp.createTemp(
+          'prelaunch-apk-',
+        );
+        addTearDown(() => directory.delete(recursive: true));
+        final source = _MemoryReleaseSource(
+          '0.1',
+          androidVersionCodes: const {'0.1': 410091},
+        );
+        var installs = 0;
+        final controller = _controller(
+          storage: storage,
+          publicSource: source,
+          cache: directory,
+          currentVersion: () async => '1.0.91+410091',
+          inspector: (_) async => ApkCompatibilityInfo(
+            compatible: true,
+            issues: const [],
+            signerMatches: true,
+            packageName: 'dev.animetv.anime_tv',
+            versionCode: 410091,
+            versionName: inspectedVersion,
+          ),
+          installer: (_) async {
+            installs++;
+            return 'launched';
+          },
+        );
+        addTearDown(controller.dispose);
+        await controller.checkForUpdates(launchInstaller: true);
+        expect(source.downloadedVersions, ['0.1']);
+        expect(installs, inspectedVersion == '0.1' ? 1 : 0);
+        expect(
+          controller.state.phase,
+          inspectedVersion == '0.1'
+              ? AppUpdatePhase.ready
+              : AppUpdatePhase.error,
+        );
+      },
+    );
+  }
+
   group('version and channel policy', () {
+    test('two-part pre-launch versions belong only to Public', () {
+      for (final version in ['0.1', '0.2', '0.10']) {
+        expect(AppUpdateChannel.public.acceptsReleaseVersion(version), isTrue);
+        expect(AppUpdateChannel.beta.acceptsReleaseVersion(version), isFalse);
+        expect(
+          installedAppUpdateChannel('$version+410091'),
+          AppUpdateChannel.public,
+        );
+        expect(
+          installedBetaRuntimeFeaturesEnabled(
+            '$version+410091',
+            isDebugBuild: false,
+          ),
+          isFalse,
+        );
+      }
+      for (final version in [
+        '0.0',
+        '0.01',
+        '0.0.1',
+        '0.1.0',
+        '0.1-r1',
+        '0.1-test',
+        '3.1',
+      ]) {
+        expect(
+          AppUpdateChannel.public.acceptsReleaseVersion(version),
+          isFalse,
+          reason: version,
+        );
+        expect(
+          AppUpdateChannel.beta.acceptsReleaseVersion(version),
+          isFalse,
+          reason: version,
+        );
+      }
+    });
+
+    test(
+      'pre-launch counterparts switch both ways without allowing lower codes',
+      () {
+        for (final target in [
+          (
+            installed: '1.0.91+410091',
+            version: '0.1',
+            channel: AppUpdateChannel.public,
+          ),
+          (
+            installed: '0.1+410091',
+            version: '1.0.91',
+            channel: AppUpdateChannel.beta,
+          ),
+        ]) {
+          expect(
+            shouldOfferAppRelease(
+              currentVersion: target.installed,
+              releaseVersion: target.version,
+              releaseVersionCode: 410091,
+              channel: target.channel,
+            ),
+            isTrue,
+          );
+          expect(
+            shouldOfferAppRelease(
+              currentVersion: target.installed,
+              releaseVersion: target.version,
+              releaseVersionCode: 410090,
+              channel: target.channel,
+            ),
+            isFalse,
+          );
+        }
+        expect(
+          shouldOfferAppRelease(
+            currentVersion: '0.1+410091',
+            releaseVersion: '1.0',
+            releaseVersionCode: 410092,
+            channel: AppUpdateChannel.public,
+          ),
+          isTrue,
+        );
+        expect(
+          shouldOfferAppRelease(
+            currentVersion: '1.0+410092',
+            releaseVersion: '0.1',
+            releaseVersionCode: 410091,
+            channel: AppUpdateChannel.public,
+          ),
+          isFalse,
+        );
+      },
+    );
+
+    test(
+      'Public Android discovers real 0.1 assets but not the old 0.0.1 tag',
+      () async {
+        final release = await GitHubAppReleaseSource(
+          _metadataDio(
+            (_) => _githubRelease(
+              '0.1',
+              repository: tetoTvPublicReleaseRepository,
+              body: '<!-- tetotv-android-version-code: 410091 -->',
+            ),
+          ),
+          channel: AppUpdateChannel.public,
+        ).latest(deviceAbis: const ['armeabi-v7a']);
+        expect(release.version, '0.1');
+        expect(release.androidVersionCode, 410091);
+        expect(release.asset.name, 'TetoTV-v0.1-universal.apk');
+        for (final payload in [
+          _githubRelease('0.0.1', repository: tetoTvPublicReleaseRepository),
+          _githubRelease(
+            '0.1',
+            repository: tetoTvPublicReleaseRepository,
+            draft: true,
+          ),
+          _githubRelease(
+            '0.1',
+            repository: tetoTvPublicReleaseRepository,
+            prerelease: true,
+          ),
+        ]) {
+          await expectLater(
+            GitHubAppReleaseSource(
+              _metadataDio((_) => payload),
+              channel: AppUpdateChannel.public,
+            ).latest(deviceAbis: const []),
+            throwsFormatException,
+          );
+        }
+      },
+    );
+
+    test(
+      'current source is the next renumbered Beta with a higher Android code',
+      () {
+        final source = File('pubspec.yaml').readAsStringSync();
+        final version = RegExp(
+          r'^version:\s*(\S+)\s*$',
+          multiLine: true,
+        ).firstMatch(source)!.group(1)!;
+        expect(version, matches(r'^1\.\d+\.\d+\+\d+$'));
+        expect(
+          appVersionCode(version),
+          greaterThan(temporaryBetaBridgeVersionCode),
+        );
+        expect(installedAppUpdateChannel(version), AppUpdateChannel.beta);
+        expect(
+          installedBetaRuntimeFeaturesEnabled(version, isDebugBuild: false),
+          isTrue,
+        );
+        expect(
+          shouldOfferAppRelease(
+            currentVersion: '2.0.79+410056',
+            releaseVersion: normalizeAppVersion(version).split('+').first,
+            releaseVersionCode: appVersionCode(version),
+            channel: AppUpdateChannel.beta,
+          ),
+          isTrue,
+        );
+        expect(
+          shouldOfferAppRelease(
+            currentVersion: version,
+            releaseVersion: '2.0.79',
+            releaseVersionCode: 410056,
+            channel: AppUpdateChannel.beta,
+          ),
+          isFalse,
+        );
+      },
+    );
+
+    test('renumbered Beta and Public installs remain distinguishable', () {
+      for (final version in [
+        '2.0.79+410056',
+        '1.0.78+410057',
+        '1.0.79+410058',
+        '1.0.80+410059',
+      ]) {
+        expect(
+          resolveAppUpdateChannel(storedValue: null, installedVersion: version),
+          AppUpdateChannel.beta,
+        );
+      }
+      for (final version in ['1.0+410057', '1.1+410059', '1.0.4+410001']) {
+        expect(
+          resolveAppUpdateChannel(storedValue: null, installedVersion: version),
+          AppUpdateChannel.public,
+        );
+      }
+      expect(
+        appVersionNumberingNotice('2.0.79+410056'),
+        contains('prepares automatic updates to 1.0.80 Beta next'),
+      );
+      expect(
+        appVersionNumberingNotice('1.0.80+410057'),
+        contains('not an older release'),
+      );
+      expect(appVersionNumberingNotice('1.0+410057'), isNull);
+      expect(appVersionNumberingNotice('1.0.78+410057'), isNull);
+      expect(appVersionNumberingNotice('1.0.80+410001'), isNull);
+    });
+
+    test('only the known transition build may probe metadata-free 1.0.80', () {
+      expect(
+        shouldOfferAppRelease(
+          currentVersion: '2.0.79+410056',
+          releaseVersion: '1.0.80',
+          channel: AppUpdateChannel.beta,
+        ),
+        isTrue,
+      );
+      for (final installed in [
+        '2.0.78+410055',
+        '2.0.79',
+        '2.0.80+410058',
+        '1.0+410056',
+      ]) {
+        expect(
+          requiresBetaTransitionInspection(
+            currentVersion: installed,
+            releaseVersion: '1.0.80',
+            channel: AppUpdateChannel.beta,
+          ),
+          isFalse,
+        );
+      }
+      expect(
+        shouldOfferAppRelease(
+          currentVersion: '2.0.79+410056',
+          releaseVersion: '1.0.80',
+          releaseVersionCode: 410055,
+          channel: AppUpdateChannel.beta,
+        ),
+        isFalse,
+      );
+      expect(
+        requiresBetaTransitionInspection(
+          currentVersion: '2.0.79+410056',
+          releaseVersion: '1.0.80',
+          releaseVersionCode: 410058,
+          channel: AppUpdateChannel.beta,
+        ),
+        isFalse,
+      );
+    });
+
+    test('legacy Beta without build metadata cannot undo renumbering', () {
+      for (final version in ['2.0.77', '2.0.78', '2.0.79']) {
+        expect(
+          shouldOfferAppRelease(
+            currentVersion: '1.0.80+410057',
+            releaseVersion: version,
+            channel: AppUpdateChannel.beta,
+          ),
+          isFalse,
+        );
+      }
+      for (final target in [
+        (version: '1.0.81', code: null),
+        (version: '1.0.81', code: 410058),
+        (version: '2.0.81', code: 410058),
+        (version: '1.0', code: 410057),
+      ]) {
+        expect(
+          shouldOfferAppRelease(
+            currentVersion: '1.0.80+410057',
+            releaseVersion: target.version,
+            releaseVersionCode: target.code,
+            channel: target.version == '1.0'
+                ? AppUpdateChannel.public
+                : AppUpdateChannel.beta,
+          ),
+          isTrue,
+          reason: 'Do not block newer builds or equal-code channel switches.',
+        );
+      }
+    });
+
+    test(
+      'migration uses higher Android codes, never the lower display name',
+      () {
+        expect(
+          shouldOfferAppRelease(
+            currentVersion: '2.0.79+410056',
+            releaseVersion: '1.0.78',
+            releaseVersionCode: 410057,
+            channel: AppUpdateChannel.beta,
+          ),
+          isTrue,
+        );
+        expect(
+          shouldOfferAppRelease(
+            currentVersion: '2.0.79+410056',
+            releaseVersion: '1.0.78',
+            channel: AppUpdateChannel.beta,
+          ),
+          isFalse,
+          reason: 'The reset requires authoritative increasing build metadata.',
+        );
+        expect(
+          shouldOfferAppRelease(
+            currentVersion: '1.0.78+410057',
+            releaseVersion: '1.0.78',
+            releaseVersionCode: 410057,
+            channel: AppUpdateChannel.beta,
+          ),
+          isFalse,
+        );
+        expect(
+          shouldOfferAppRelease(
+            currentVersion: '1.0.78+410057',
+            releaseVersion: '2.0.79',
+            releaseVersionCode: 410056,
+            channel: AppUpdateChannel.beta,
+          ),
+          isFalse,
+        );
+        expect(
+          shouldOfferAppRelease(
+            currentVersion: '1.0.78+410057',
+            releaseVersion: '1.0.79',
+            releaseVersionCode: 410058,
+            channel: AppUpdateChannel.beta,
+          ),
+          isTrue,
+        );
+        expect(
+          shouldOfferAppRelease(
+            currentVersion: '1.0.78+410057',
+            releaseVersion: '1.0',
+            releaseVersionCode: 410057,
+            channel: AppUpdateChannel.public,
+          ),
+          isTrue,
+        );
+        expect(
+          shouldOfferAppRelease(
+            currentVersion: '1.0+410057',
+            releaseVersion: '1.0.78',
+            releaseVersionCode: 410057,
+            channel: AppUpdateChannel.beta,
+          ),
+          isTrue,
+        );
+      },
+    );
+
     test('compares release versions and Android build numbers numerically', () {
       expect(compareAppVersions('1.10.0', '1.9.9'), greaterThan(0));
       expect(compareAppVersions('v1.7.3', '1.7.3'), 0);
@@ -150,6 +613,7 @@ void main() {
         shouldOfferAppRelease(
           currentVersion: '2.0.4+410001',
           releaseVersion: '1.0.2',
+          releaseVersionCode: 410001,
           channel: AppUpdateChannel.beta,
         ),
         isFalse,
@@ -235,6 +699,399 @@ void main() {
   });
 
   group('anonymous GitHub release source', () {
+    for (final revision in [1, 2, 12]) {
+      test(
+        '1.0.81 accepts future r$revision updates with higher APK codes',
+        () async {
+          final payload = _githubRelease(
+            '1.0.81-r$revision',
+            repository: tetoTvBetaReleaseRepository,
+            body: '<!-- tetotv-android-version-code: ${410061 + revision} -->',
+          );
+          final release = await GitHubAppReleaseSource(
+            _metadataDio((_) => payload),
+            repository: tetoTvBetaReleaseRepository,
+            channel: AppUpdateChannel.beta,
+          ).latest(deviceAbis: const ['arm64-v8a']);
+          expect(release.version, '1.0.81');
+          expect(release.tagName, 'v1.0.81-r$revision');
+          expect(
+            shouldOfferAppRelease(
+              currentVersion: '1.0.81+410061',
+              releaseVersion: release.version,
+              releaseVersionCode: release.androidVersionCode,
+              channel: AppUpdateChannel.beta,
+            ),
+            isTrue,
+          );
+        },
+      );
+    }
+    for (final revision in [1, 2]) {
+      test(
+        'Beta revision r$revision keeps the manifest version and exact asset tag',
+        () async {
+          final payload = _githubRelease(
+            '1.0.80-r$revision',
+            repository: tetoTvBetaReleaseRepository,
+            body: '<!-- tetotv-android-version-code: ${410057 + revision} -->',
+          );
+          final result = await GitHubAppReleaseSource(
+            _metadataDio((_) => payload),
+            repository: tetoTvBetaReleaseRepository,
+            channel: AppUpdateChannel.beta,
+          ).latest(deviceAbis: const ['armeabi-v7a']);
+          expect(result.tagName, 'v1.0.80-r$revision');
+          expect(result.version, '1.0.80');
+          expect(result.androidVersionCode, 410057 + revision);
+          expect(result.asset.name, 'TetoTV-v1.0.80-r$revision-universal.apk');
+          expect(result.asset.publicUrl, contains('/v1.0.80-r$revision/'));
+          expect(
+            shouldOfferAppRelease(
+              currentVersion: '1.0.80+410058',
+              releaseVersion: result.version,
+              releaseVersionCode: result.androidVersionCode,
+              channel: AppUpdateChannel.beta,
+            ),
+            revision == 2,
+          );
+        },
+      );
+    }
+
+    test(
+      'Beta history orders same-name revisions by Android code, not suffix',
+      () async {
+        final history = await GitHubAppReleaseSource(
+          _listMetadataDio(
+            (_) => [
+              _githubRelease(
+                '1.0.80-r2',
+                repository: tetoTvBetaReleaseRepository,
+                body: '<!-- tetotv-android-version-code: 410059 -->',
+              ),
+              _githubRelease(
+                '1.0.80-r1',
+                repository: tetoTvBetaReleaseRepository,
+                body: '<!-- tetotv-android-version-code: 410058 -->',
+              ),
+              _githubRelease(
+                '1.0.80',
+                repository: tetoTvBetaReleaseRepository,
+                body: '<!-- tetotv-android-version-code: 410057 -->',
+              ),
+            ],
+          ),
+          repository: tetoTvBetaReleaseRepository,
+          channel: AppUpdateChannel.beta,
+        ).history(deviceAbis: const ['arm64-v8a']);
+        expect(history.map((release) => release.tagName), [
+          'v1.0.80-r2',
+          'v1.0.80-r1',
+          'v1.0.80',
+        ]);
+        expect(history.map((release) => release.version), [
+          '1.0.80',
+          '1.0.80',
+          '1.0.80',
+        ]);
+      },
+    );
+
+    test(
+      'revision suffix never outranks an equal or lower Android build',
+      () async {
+        final release = await GitHubAppReleaseSource(
+          _metadataDio(
+            (_) => _githubRelease(
+              '1.0.80-r99',
+              repository: tetoTvBetaReleaseRepository,
+              body: '<!-- tetotv-android-version-code: 410058 -->',
+            ),
+          ),
+          repository: tetoTvBetaReleaseRepository,
+          channel: AppUpdateChannel.beta,
+        ).latest(deviceAbis: const ['arm64-v8a']);
+        for (final installedCode in [410058, 410059]) {
+          expect(
+            shouldOfferAppRelease(
+              currentVersion: '1.0.80+$installedCode',
+              releaseVersion: release.version,
+              releaseVersionCode: release.androidVersionCode,
+              channel: AppUpdateChannel.beta,
+            ),
+            isFalse,
+          );
+        }
+      },
+    );
+
+    for (final tag in [
+      '1.0.80-r0',
+      '1.0.80-r01',
+      '1.0.80-r-1',
+      '1.0.80-r',
+      '1.0.80-r2-extra',
+      '1.0.80-compliance',
+      '1.0.80-rc2',
+      '1.0-r2',
+    ]) {
+      test('Beta rejects malformed or non-app revision tag $tag', () async {
+        await expectLater(
+          GitHubAppReleaseSource(
+            _metadataDio(
+              (_) =>
+                  _githubRelease(tag, repository: tetoTvBetaReleaseRepository),
+            ),
+            repository: tetoTvBetaReleaseRepository,
+            channel: AppUpdateChannel.beta,
+          ).latest(deviceAbis: const ['arm64-v8a']),
+          throwsA(isA<FormatException>()),
+        );
+      });
+    }
+
+    test('revision tags cannot cross into the Public feed', () async {
+      await expectLater(
+        GitHubAppReleaseSource(
+          _metadataDio(
+            (_) => _githubRelease(
+              '1.0.80-r2',
+              repository: tetoTvPublicReleaseRepository,
+            ),
+          ),
+          channel: AppUpdateChannel.public,
+        ).latest(deviceAbis: const ['arm64-v8a']),
+        throwsA(isA<FormatException>()),
+      );
+    });
+
+    test(
+      'revision asset URLs cannot silently point to another revision',
+      () async {
+        final payload = _githubRelease(
+          '1.0.80-r2',
+          repository: tetoTvBetaReleaseRepository,
+        );
+        final asset = (payload['assets'] as List).single as Map;
+        asset['browser_download_url'] =
+            (asset['browser_download_url'] as String).replaceFirst(
+              '/v1.0.80-r2/',
+              '/v1.0.80-r1/',
+            );
+        await expectLater(
+          GitHubAppReleaseSource(
+            _metadataDio((_) => payload),
+            repository: tetoTvBetaReleaseRepository,
+            channel: AppUpdateChannel.beta,
+          ).latest(deviceAbis: const ['arm64-v8a']),
+          throwsA(isA<FormatException>()),
+        );
+      },
+    );
+
+    test(
+      'Beta discovery finds the newer build when GitHub Latest remains 2.x',
+      () async {
+        final latest = _githubRelease(
+          '2.0.79',
+          repository: tetoTvBetaReleaseRepository,
+          body: '<!-- tetotv-android-version-code: 410056 -->',
+        );
+        final newer = _githubRelease(
+          '1.0.80',
+          repository: tetoTvBetaReleaseRepository,
+          body: '<!-- tetotv-android-version-code: 410058 -->',
+        );
+        final requests = <RequestOptions>[];
+        final dio = _releaseDiscoveryDio(latest, [newer, latest], requests);
+        final result = await GitHubAppReleaseSource(
+          dio,
+          repository: tetoTvBetaReleaseRepository,
+          channel: AppUpdateChannel.beta,
+        ).latest(deviceAbis: const ['arm64-v8a']);
+        expect(result.version, '1.0.80');
+        expect(result.androidVersionCode, 410058);
+        expect(
+          requests.last.queryParameters['per_page'],
+          maxUpdateReleaseHistory,
+        );
+        expect(
+          requests.every((request) => request.uri.host == 'api.github.com'),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'discovery can find a later metadata-free candidate, not an older one',
+      () async {
+        for (final later in [true, false]) {
+          final latest = _githubRelease(
+            '2.0.79',
+            repository: tetoTvBetaReleaseRepository,
+            publishedAt: '2026-10-03T12:00:00Z',
+          );
+          final newer = _githubRelease(
+            '1.0.80',
+            repository: tetoTvBetaReleaseRepository,
+            publishedAt: later
+                ? '2026-10-04T12:00:00Z'
+                : '2026-10-02T12:00:00Z',
+          );
+          final result = await GitHubAppReleaseSource(
+            _releaseDiscoveryDio(latest, [newer], []),
+            repository: tetoTvBetaReleaseRepository,
+            channel: AppUpdateChannel.beta,
+          ).latest(deviceAbis: const ['armeabi-v7a']);
+          expect(result.version, later ? '1.0.80' : '2.0.79');
+          expect(result.androidVersionCode, isNull);
+        }
+      },
+    );
+
+    test(
+      'discovery ignores drafts, foreign assets, companions, and lower codes',
+      () async {
+        final latest = _githubRelease(
+          '2.0.79',
+          repository: tetoTvBetaReleaseRepository,
+          body: '<!-- tetotv-android-version-code: 410058 -->',
+        );
+        final draft = _githubRelease(
+          '1.0.82',
+          repository: tetoTvBetaReleaseRepository,
+          draft: true,
+          body: '<!-- tetotv-android-version-code: 410060 -->',
+        );
+        final foreign = _githubRelease(
+          '1.0.82',
+          repository: 'other/forged',
+          body: '<!-- tetotv-android-version-code: 410060 -->',
+        );
+        final companion = _githubRelease(
+          '1.0.82-compliance',
+          repository: tetoTvBetaReleaseRepository,
+        );
+        final lower = _githubRelease(
+          '1.0.80',
+          repository: tetoTvBetaReleaseRepository,
+          body: '<!-- tetotv-android-version-code: 410057 -->',
+        );
+        final unknown = _githubRelease(
+          '1.0.81',
+          repository: tetoTvBetaReleaseRepository,
+          publishedAt: '2026-10-04T12:00:00Z',
+        );
+        final result = await GitHubAppReleaseSource(
+          _releaseDiscoveryDio(latest, [
+            draft,
+            foreign,
+            companion,
+            lower,
+            unknown,
+          ], []),
+          repository: tetoTvBetaReleaseRepository,
+          channel: AppUpdateChannel.beta,
+        ).latest(deviceAbis: const ['arm64-v8a']);
+        expect(result.version, '2.0.79');
+        expect(result.androidVersionCode, 410058);
+      },
+    );
+
+    test('capital V tags retain exact trusted URL identity', () async {
+      final release = _githubRelease(
+        '1.0.80',
+        repository: tetoTvBetaReleaseRepository,
+      );
+      release['tag_name'] = 'V1.0.80';
+      final asset = (release['assets'] as List).single as Map;
+      asset['browser_download_url'] = (asset['browser_download_url'] as String)
+          .replaceFirst('/v1.0.80/', '/V1.0.80/');
+      final result = await GitHubAppReleaseSource(
+        _metadataDio((_) => release),
+        repository: tetoTvBetaReleaseRepository,
+        channel: AppUpdateChannel.beta,
+      ).latest(deviceAbis: const ['arm64-v8a']);
+      expect(result.version, '1.0.80');
+      expect(result.asset.publicUrl, contains('/V1.0.80/'));
+    });
+    for (final version in ['2.0.79', '1.0.78']) {
+      test(
+        'Beta feed accepts $version with its canonical APK identity',
+        () async {
+          final code = version == '2.0.79' ? 410056 : 410057;
+          final dio = _metadataDio(
+            (_) => _githubRelease(
+              version,
+              repository: tetoTvBetaReleaseRepository,
+              body: '<!-- tetotv-android-version-code: $code -->',
+            ),
+          );
+          final release = await GitHubAppReleaseSource(
+            dio,
+            repository: tetoTvBetaReleaseRepository,
+            channel: AppUpdateChannel.beta,
+            channelName: 'Beta',
+          ).latest(deviceAbis: const ['armeabi-v7a']);
+          expect(release.version, version);
+          expect(release.androidVersionCode, code);
+          expect(release.asset.name, 'TetoTV-v$version-universal.apk');
+        },
+      );
+    }
+
+    test('Public feed accepts the two-part Public version', () async {
+      final dio = _metadataDio(
+        (_) => _githubRelease(
+          '1.0',
+          repository: tetoTvPublicReleaseRepository,
+          body: '<!-- tetotv-android-version-code: 410057 -->',
+        ),
+      );
+      final release = await GitHubAppReleaseSource(
+        dio,
+        channel: AppUpdateChannel.public,
+      ).latest(deviceAbis: const ['arm64-v8a']);
+      expect(release.version, '1.0');
+      expect(release.asset.name, 'TetoTV-v1.0-universal.apk');
+    });
+
+    test(
+      'Beta history stays ordered across the visible version reset',
+      () async {
+        final dio = _listMetadataDio(
+          (_) => [
+            _githubRelease(
+              '1.0.78',
+              repository: tetoTvBetaReleaseRepository,
+              body: '<!-- tetotv-android-version-code: 410057 -->',
+            ),
+            _githubRelease(
+              '2.0.79',
+              repository: tetoTvBetaReleaseRepository,
+              body: '<!-- tetotv-android-version-code: 410056 -->',
+            ),
+            _githubRelease(
+              '2.0.78',
+              repository: tetoTvBetaReleaseRepository,
+              body: '<!-- tetotv-android-version-code: 410055 -->',
+            ),
+          ],
+        );
+        final history = await GitHubAppReleaseSource(
+          dio,
+          repository: tetoTvBetaReleaseRepository,
+          channel: AppUpdateChannel.beta,
+        ).history(deviceAbis: const ['armeabi-v7a']);
+        expect(history.map((release) => release.version), [
+          '1.0.78',
+          '2.0.79',
+          '2.0.78',
+        ]);
+      },
+    );
+
     test('Public checks the exact public latest endpoint anonymously', () async {
       RequestOptions? request;
       final dio = _metadataDio((options) {
@@ -558,7 +1415,7 @@ void main() {
     );
 
     test(
-      'history rejects duplicate or non-descending release versions',
+      'history sorts unordered versions but rejects duplicate tags',
       () async {
         for (final versions in [
           const ['1.0.1', '1.0.2'],
@@ -574,11 +1431,68 @@ void main() {
                 )
                 .toList(),
           );
-          await expectLater(
-            GitHubAppReleaseSource(dio).history(deviceAbis: const []),
-            throwsA(isA<FormatException>()),
-          );
+          if (versions.toSet().length != versions.length) {
+            await expectLater(
+              GitHubAppReleaseSource(dio).history(deviceAbis: const []),
+              throwsA(isA<FormatException>()),
+            );
+          } else {
+            final releases = await GitHubAppReleaseSource(
+              dio,
+            ).history(deviceAbis: const []);
+            expect(releases.map((release) => release.version), [
+              '1.0.2',
+              '1.0.1',
+            ]);
+          }
         }
+      },
+    );
+
+    test(
+      'Beta history handles the live mixed 1.x/2.x ordering and skips broken entries',
+      () async {
+        Map<String, dynamic> release(String version, String date, int? code) =>
+            _githubRelease(version, repository: tetoTvBetaReleaseRepository)
+              ..['published_at'] = date
+              ..['body'] = code == null
+                  ? ''
+                  : '<!-- tetotv-android-version-code: $code -->';
+        final releases = await GitHubAppReleaseSource(
+          _listMetadataDio(
+            (_) => [
+              release('1.0.85', '2026-10-22T23:56:55Z', 410085),
+              release('2.0.80', '2026-10-05T03:16:58Z', 410060),
+              release('2.0.79', '2026-10-03T21:33:19Z', null),
+              release('2.0.76', '2026-09-19T01:39:46Z', null)..['assets'] = [],
+              release('1.0.84', '2026-10-19T04:39:41Z', 410084),
+              release('1.0.83', '2026-10-15T02:42:46Z', 410073),
+              release('1.0.81', '2026-10-05T03:17:27Z', 410061),
+              release('1.0.82', '2026-10-10T20:49:44Z', 410062)
+                ..['assets'] = [
+                  _githubAsset(
+                    version: '1.0.82',
+                    repository: tetoTvBetaReleaseRepository,
+                    name: 'TetoTV-v1.0.82.apk',
+                    id: 82,
+                  ),
+                ],
+            ],
+          ),
+          repository: tetoTvBetaReleaseRepository,
+          channel: AppUpdateChannel.beta,
+          channelName: 'Beta',
+          allowPrerelease: true,
+        ).history(deviceAbis: const ['arm64-v8a']);
+        expect(releases.map((r) => r.version), [
+          '1.0.85',
+          '1.0.84',
+          '1.0.83',
+          '1.0.82',
+          '1.0.81',
+          '2.0.80',
+          '2.0.79',
+        ]);
       },
     );
 
@@ -910,6 +1824,191 @@ void main() {
   });
 
   group('update controller behavior', () {
+    test(
+      'metadata-free numbering reset offers Download and verifies the actual newer APK',
+      () async {
+        FlutterSecureStorage.setMockInitialValues({
+          automaticUpdatesStorageKey: 'false',
+        });
+        final directory = await Directory.systemTemp.createTemp('beta-reset-');
+        addTearDown(() => directory.delete(recursive: true));
+        final source = _MemoryReleaseSource(
+          '1.0.80',
+          notes: 'New timing and numbering',
+        );
+        var installs = 0;
+        final controller = _controller(
+          storage: storage,
+          publicSource: source,
+          betaSource: source,
+          currentVersion: () async => '2.0.79+410056',
+          cache: directory,
+          inspector: (_) async => const ApkCompatibilityInfo(
+            compatible: true,
+            issues: [],
+            packageName: 'dev.animetv.anime_tv',
+            versionCode: 410058,
+            versionName: '1.0.80',
+            installedVersionCode: 410056,
+            signerMatches: true,
+          ),
+          installer: (_) async {
+            installs++;
+            return 'launched';
+          },
+        );
+        await controller.checkForUpdates(downloadAvailable: false);
+        expect(controller.state.phase, AppUpdatePhase.available);
+        expect(source.downloadCalls, 0);
+        await controller.downloadUpdate(launchInstaller: true);
+        expect(controller.state.phase, AppUpdatePhase.ready);
+        expect(installs, 1);
+        expect(
+          await storage.read(key: pendingReleaseNotesVersionStorageKey),
+          '1.0.80+410058',
+        );
+      },
+    );
+
+    test(
+      'metadata-free reset cannot install without inspection or with an equal/lower code',
+      () async {
+        for (final inspectedCode in [null, 410055, 410056]) {
+          FlutterSecureStorage.setMockInitialValues({});
+          final directory = await Directory.systemTemp.createTemp(
+            'beta-reset-rejected-',
+          );
+          addTearDown(() => directory.delete(recursive: true));
+          final source = _MemoryReleaseSource('1.0.80');
+          var installs = 0;
+          final controller = _controller(
+            storage: storage,
+            publicSource: source,
+            currentVersion: () async => '2.0.79+410056',
+            cache: directory,
+            inspector: inspectedCode == null
+                ? null
+                : (_) async => ApkCompatibilityInfo(
+                    compatible: true,
+                    issues: const [],
+                    packageName: 'dev.animetv.anime_tv',
+                    versionCode: inspectedCode,
+                    versionName: '1.0.80',
+                    installedVersionCode: 410056,
+                    signerMatches: true,
+                  ),
+            installer: (_) async {
+              installs++;
+              return 'launched';
+            },
+          );
+          await controller.checkForUpdates(launchInstaller: true);
+          expect(controller.state.phase, AppUpdatePhase.error);
+          expect(controller.state.downloadedPath, isNull);
+          expect(installs, 0);
+          expect(
+            File(
+              '${directory.path}/updates/TetoTV-v1.0.80-universal.apk',
+            ).existsSync(),
+            isFalse,
+          );
+        }
+      },
+    );
+    for (final automatic in [false, true]) {
+      for (final code in <int?>[null, 410056]) {
+        test(
+          '1.0.80 ignores 2.0.79 (automatic=$automatic, build=$code)',
+          () async {
+            FlutterSecureStorage.setMockInitialValues({});
+            final beta = _MemoryReleaseSource(
+              '2.0.79',
+              androidVersionCodes: {'2.0.79': ?code},
+            );
+            var installs = 0;
+            var inspections = 0;
+            final controller = _controller(
+              storage: storage,
+              publicSource: _MemoryReleaseSource('1.0'),
+              betaSource: beta,
+              currentVersion: () async => '1.0.80+410057',
+              installer: (_) async {
+                installs++;
+                return 'launched';
+              },
+              inspector: (_) async {
+                inspections++;
+                throw StateError('No APK should be downloaded.');
+              },
+            );
+            addTearDown(controller.dispose);
+
+            await controller.checkForUpdates(
+              automatic: automatic,
+              launchInstaller: true,
+            );
+
+            expect(controller.state.phase, AppUpdatePhase.upToDate);
+            expect(controller.state.publishedReleaseIsSuperseded, isTrue);
+            expect(
+              controller.state.message,
+              contains('installed build is newer'),
+            );
+            expect(controller.state.downloadedPath, isNull);
+            expect(beta.downloadCalls, 0);
+            expect(installs, 0);
+            expect(inspections, 0);
+            if (automatic) {
+              expect(
+                await storage.read(
+                  key: '${lastAutomaticUpdateCheckStorageKey}_beta',
+                ),
+                isNotNull,
+              );
+              await controller.checkForUpdates(automatic: true);
+              expect(beta.latestCalls, 1);
+            }
+
+            await controller.downloadUpdate(
+              release: beta._release('2.0.79'),
+              launchInstaller: true,
+            );
+            expect(controller.state.phase, AppUpdatePhase.upToDate);
+            expect(beta.downloadCalls, 0);
+            expect(installs, 0);
+          },
+        );
+      }
+    }
+
+    test('real GitHub payload without code cannot offer legacy Beta', () async {
+      FlutterSecureStorage.setMockInitialValues({});
+      final beta = GitHubAppReleaseSource(
+        _metadataDio(
+          (_) =>
+              _githubRelease('2.0.79', repository: tetoTvBetaReleaseRepository),
+        ),
+        repository: tetoTvBetaReleaseRepository,
+        channel: AppUpdateChannel.beta,
+        channelName: 'Beta',
+        allowPrerelease: true,
+      );
+      final controller = _controller(
+        storage: storage,
+        publicSource: _MemoryReleaseSource('1.0'),
+        betaSource: beta,
+        currentVersion: () async => '1.0.80+410057',
+      );
+      addTearDown(controller.dispose);
+
+      await controller.checkForUpdates();
+
+      expect(controller.state.release!.androidVersionCode, isNull);
+      expect(controller.state.phase, AppUpdatePhase.upToDate);
+      expect(controller.state.downloadedPath, isNull);
+      expect(controller.state.message, contains('installed build is newer'));
+    });
+
     test('coalesces concurrent storage loads', () async {
       FlutterSecureStorage.setMockInitialValues({});
       final version = Completer<String>();
@@ -952,6 +2051,9 @@ void main() {
         expect(controller.state.updateChannel, AppUpdateChannel.public);
         await controller.setUpdateChannel(AppUpdateChannel.beta);
         expect(controller.state.updateChannel, AppUpdateChannel.beta);
+        expect(beta.latestCalls, 1);
+        expect(beta.downloadCalls, 0);
+        expect(controller.state.phase, AppUpdatePhase.available);
         expect(await storage.read(key: updateChannelStorageKey), 'beta');
         expect(await storage.read(key: 'github_update_token'), isNull);
         expect(await storage.read(key: 'beta_update_access_key'), isNull);
@@ -964,6 +2066,83 @@ void main() {
         await restored.load();
         expect(restored.state.developerMode, isFalse);
         expect(restored.state.updateChannel, AppUpdateChannel.beta);
+      },
+    );
+
+    test(
+      'transition update accepts and installs the renumbered Beta automatically',
+      () async {
+        FlutterSecureStorage.setMockInitialValues({});
+        final directory = await Directory.systemTemp.createTemp(
+          'beta-renumbering-',
+        );
+        addTearDown(() => directory.delete(recursive: true));
+        final public = _MemoryReleaseSource(
+          '1.0',
+          androidVersionCodes: {'1.0': 410057},
+        );
+        final stages = [
+          (installed: '2.0.78+410055', target: '2.0.79', code: 410056),
+          (installed: '2.0.79+410056', target: '1.0.80', code: 410057),
+          (installed: '1.0.80+410057', target: '1.0.81', code: 410058),
+        ];
+        var installerCalls = 0;
+        for (final stage in stages) {
+          final beta = _MemoryReleaseSource(
+            stage.target,
+            androidVersionCodes: {stage.target: stage.code},
+            notes: 'Newer Beta release; numbering transition supported.',
+          );
+          final controller = _controller(
+            storage: storage,
+            publicSource: public,
+            betaSource: beta,
+            cache: directory,
+            currentVersion: () async => stage.installed,
+            inspector: (_) async => ApkCompatibilityInfo(
+              compatible: true,
+              issues: const [],
+              versionName: stage.target,
+              versionCode: stage.code,
+            ),
+            installer: (_) async {
+              installerCalls++;
+              return 'launched';
+            },
+          );
+          await controller.checkForUpdates(
+            automatic: true,
+            launchInstaller: true,
+          );
+          expect(controller.state.updateChannel, AppUpdateChannel.beta);
+          expect(controller.state.phase, AppUpdatePhase.ready);
+          expect(controller.state.latestVersion, stage.target);
+          expect(beta.downloadCalls, 1);
+          expect(public.latestCalls, 0);
+          expect(
+            await storage.read(key: pendingReleaseNotesVersionStorageKey),
+            '${stage.target}+${stage.code}',
+          );
+          await storage.delete(
+            key: '${lastAutomaticUpdateCheckStorageKey}_beta',
+          );
+          controller.dispose();
+        }
+        expect(installerCalls, 3);
+        final current = _MemoryReleaseSource(
+          '1.0.80',
+          androidVersionCodes: {'1.0.80': 410057},
+        );
+        final upToDate = _controller(
+          storage: storage,
+          publicSource: public,
+          betaSource: current,
+          currentVersion: () async => '1.0.80+410057',
+        );
+        await upToDate.checkForUpdates();
+        expect(upToDate.state.phase, AppUpdatePhase.upToDate);
+        expect(current.downloadCalls, 0);
+        upToDate.dispose();
       },
     );
 
@@ -1158,10 +2337,9 @@ void main() {
         await controller.checkForUpdates();
 
         expect(source.downloadCalls, 0);
-        expect(controller.state.phase, AppUpdatePhase.error);
+        expect(controller.state.phase, AppUpdatePhase.upToDate);
         expect(controller.state.latestVersion, '1.0.4');
-        expect(controller.state.message, contains('target build 410001'));
-        expect(controller.state.message, contains('installed build 410008'));
+        expect(controller.state.message, contains('installed build is newer'));
       },
     );
 
@@ -1313,6 +2491,37 @@ void main() {
       },
     );
 
+    test(
+      'rejects an APK with a different internal build than the release metadata',
+      () async {
+        FlutterSecureStorage.setMockInitialValues({});
+        final directory = await Directory.systemTemp.createTemp(
+          'wrong-release-build-',
+        );
+        addTearDown(() => directory.delete(recursive: true));
+        final controller = _controller(
+          storage: storage,
+          publicSource: _MemoryReleaseSource(
+            '1.0.2',
+            androidVersionCodes: {'1.0.2': 410010},
+          ),
+          cache: directory,
+          inspector: (_) async => const ApkCompatibilityInfo(
+            compatible: true,
+            issues: [],
+            packageName: 'dev.animetv.anime_tv',
+            versionCode: 410009,
+            versionName: '1.0.2',
+          ),
+        );
+        await controller.checkForUpdates();
+        expect(controller.state.phase, AppUpdatePhase.error);
+        expect(controller.state.message, contains('build code'));
+        expect(controller.state.downloadedPath, isNull);
+        expect(directory.listSync(recursive: true).whereType<File>(), isEmpty);
+      },
+    );
+
     test('accepts a matching SHA-256 digest', () async {
       FlutterSecureStorage.setMockInitialValues({});
       final directory = await Directory.systemTemp.createTemp('good-digest-');
@@ -1351,6 +2560,36 @@ void main() {
         );
         expect(await installed.takeInstalledReleaseNotes(), 'Public notes');
         expect(await installed.takeInstalledReleaseNotes(), isNull);
+      },
+    );
+
+    test(
+      'pending release notes follow installed build codes across renumbering',
+      () async {
+        for (final scenario in [
+          (target: '2.0.79+410056', installed: '1.0.78+410057', show: true),
+          (target: '1.0.78+410057', installed: '2.0.79+410056', show: false),
+          (target: '1.0.78+410057', installed: '1.0.78+410057', show: true),
+          (target: '1.0.78+410057', installed: '1.0+410057', show: false),
+        ]) {
+          FlutterSecureStorage.setMockInitialValues({
+            pendingReleaseNotesVersionStorageKey: scenario.target,
+            pendingReleaseNotesStorageKey: 'New version numbering',
+          });
+          final controller = _controller(
+            storage: storage,
+            publicSource: _MemoryReleaseSource('1.0'),
+            currentVersion: () async => scenario.installed,
+          );
+          expect(
+            await controller.takeInstalledReleaseNotes(),
+            scenario.show ? 'New version numbering' : isNull,
+          );
+          if (scenario.show) {
+            expect(await controller.takeInstalledReleaseNotes(), isNull);
+          }
+          controller.dispose();
+        }
       },
     );
 
@@ -1553,6 +2792,26 @@ String? _authorization(RequestOptions? request) {
   return null;
 }
 
+Dio _releaseDiscoveryDio(
+  Map<String, dynamic> latest,
+  List<Map<String, dynamic>> history,
+  List<RequestOptions> requests,
+) => Dio()
+  ..interceptors.add(
+    InterceptorsWrapper(
+      onRequest: (options, handler) {
+        requests.add(options);
+        handler.resolve(
+          Response<dynamic>(
+            requestOptions: options,
+            statusCode: HttpStatus.ok,
+            data: options.path.endsWith('/latest') ? latest : history,
+          ),
+        );
+      },
+    ),
+  );
+
 Dio _metadataDio(
   Map<String, dynamic> Function(RequestOptions options) response,
 ) => Dio()
@@ -1752,6 +3011,7 @@ AppUpdateController _controller({
   Directory? cache,
   Future<String> Function(String path)? installer,
   Future<ApkCompatibilityInfo> Function(String path)? inspector,
+  DateTime Function()? now,
 }) => AppUpdateController(
   storage,
   publicSource,
@@ -1761,4 +3021,22 @@ AppUpdateController _controller({
   installer ?? (_) async => 'launched',
   betaReleaseSource: betaSource,
   apkInspector: inspector,
+  now: now,
 );
+
+class _FailedReleaseSource extends _MemoryReleaseSource {
+  _FailedReleaseSource() : super('1.0.2');
+  @override
+  Future<AppReleaseInfo> latest({required List<String> deviceAbis}) async {
+    latestCalls++;
+    final options = RequestOptions(
+      path:
+          'https://api.github.com/repos/LindersOSX/TetoTV-Public/releases/latest',
+    );
+    throw DioException(
+      requestOptions: options,
+      type: DioExceptionType.badResponse,
+      response: Response<Object?>(requestOptions: options, statusCode: 403),
+    );
+  }
+}

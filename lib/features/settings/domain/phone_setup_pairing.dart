@@ -270,6 +270,8 @@ class PhoneSetupBundle {
     required this.preferences,
     required this.repositoryUrls,
     required this.manifestUrls,
+    this.aniyomiAnimeRepositoryUrls = const [],
+    this.aniyomiMangaRepositoryUrls = const [],
     required this.credentials,
   });
 
@@ -277,6 +279,8 @@ class PhoneSetupBundle {
   final PhoneSetupPreferences preferences;
   final List<String> repositoryUrls;
   final List<String> manifestUrls;
+  final List<String> aniyomiAnimeRepositoryUrls;
+  final List<String> aniyomiMangaRepositoryUrls;
   final PhoneSetupCredentials credentials;
 
   static PhoneSetupBundle parse(List<int> cleartext) {
@@ -293,8 +297,7 @@ class PhoneSetupBundle {
       throw const FormatException('The phone setup version is not supported.');
     }
     final versionValue = decoded['version'];
-    if (versionValue is! int ||
-        (versionValue != 1 && versionValue != 2 && versionValue != 3)) {
+    if (versionValue is! int || (versionValue < 1 || versionValue > 4)) {
       throw const FormatException('The phone setup version is not supported.');
     }
     final protocolVersion = versionValue;
@@ -332,7 +335,14 @@ class PhoneSetupBundle {
         'The phone setup contains an unknown preference.',
       );
     }
-    const sourceKeys = {'repository_urls', 'manifest_urls'};
+    final sourceKeys = {
+      'repository_urls',
+      'manifest_urls',
+      if (protocolVersion >= 4) ...[
+        'aniyomi_anime_repository_urls',
+        'aniyomi_manga_repository_urls',
+      ],
+    };
     if (sources.keys.any((key) => !sourceKeys.contains(key))) {
       throw const FormatException('The phone setup contains unknown sources.');
     }
@@ -411,6 +421,16 @@ class PhoneSetupBundle {
       preferences: parsedPreferences,
       repositoryUrls: repositories,
       manifestUrls: manifests,
+      aniyomiAnimeRepositoryUrls: _stringList(
+        sources['aniyomi_anime_repository_urls'],
+        maximumItems: 8,
+        field: 'Aniyomi Web Streams repository',
+      ),
+      aniyomiMangaRepositoryUrls: _stringList(
+        sources['aniyomi_manga_repository_urls'],
+        maximumItems: 8,
+        field: 'Aniyomi Manga repository',
+      ),
       credentials: parsedCredentials,
     );
   }

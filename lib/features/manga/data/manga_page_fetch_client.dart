@@ -968,6 +968,11 @@ MangaPageFetchException _httpPageFailure(int status) => switch (status) {
     reasonCode: 'http_not_found',
     statusCode: status,
   ),
+  HttpStatus.gone => MangaPageFetchException(
+    'This manga page link has expired or was removed by the source.',
+    reasonCode: 'http_gone',
+    statusCode: status,
+  ),
   HttpStatus.tooManyRequests => MangaPageFetchException(
     'The manga source is temporarily limiting requests. Try again shortly.',
     reasonCode: 'http_rate_limited',

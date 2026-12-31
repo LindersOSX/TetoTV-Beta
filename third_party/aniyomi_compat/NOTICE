@@ -5,6 +5,13 @@ Includes adapted runtime API sources from Aniyomi v0.18.1.2, commit
 Aniyomi, Tachiyomi and Mihon contributors retain their rights.
 See LICENSE-ANIYOMI, README.md and PROVENANCE.json.
 
+Manga API 1.6 contracts are adapted from Keiyoushi extensions-lib, commit
+42255ee5fa96d9425697b7c143587483207308d1, under Apache License 2.0.
+The host-owned KeiSource ABI adapter is adapted from Keiyoushi extensions-source,
+commit 63ac848765afc2ac2eb8d4f8f1d65203b2f13022, under Apache License 2.0.
+Keiyoushi contributors retain their rights. See LICENSE-ANIYOMI for the full
+Apache License 2.0, and PROVENANCE.json for reviewed files and TetoTV adaptations.
+
 Includes Injekt registry patch sources from mihonapp/injekt, commit
 91edab2317f605afcee2df94f59a49883fd5cdd0, under the MIT License.
 Copyright (c) 2015 Jayson Minard and Collokia. See LICENSE-INJEKT.

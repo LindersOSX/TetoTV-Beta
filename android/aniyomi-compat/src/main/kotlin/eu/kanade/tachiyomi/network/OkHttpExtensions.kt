@@ -19,6 +19,7 @@ import rx.Observable
 import rx.Producer
 import rx.Subscription
 import java.io.IOException
+import dev.animetv.anime_tv.aniyomi.compat.AniyomiBrokerDiagnosticContext
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resumeWithException
 
@@ -65,7 +66,7 @@ fun Call.asObservableSuccess(): Observable<Response> {
     return asObservable().doOnNext { response ->
         if (!response.isSuccessful) {
             response.close()
-            throw HttpException(response.code)
+            throw HttpException(response.code).withBrokerContext(response.request.tag(AniyomiBrokerDiagnosticContext::class.java))
         }
     }
 }
@@ -115,7 +116,8 @@ suspend fun Call.awaitSuccess(): Response {
     val response = await(callStack)
     if (!response.isSuccessful) {
         response.close()
-        throw HttpException(response.code).apply { stackTrace = callStack }
+        throw HttpException(response.code).withBrokerContext(response.request.tag(AniyomiBrokerDiagnosticContext::class.java))
+            .apply { stackTrace = callStack }
     }
     return response
 }
@@ -156,4 +158,13 @@ fun <T> decodeFromJsonResponse(
  * @since extensions-lib 1.5
  * @param code [Int] the HTTP status code
  */
-class HttpException(val code: Int) : IllegalStateException("HTTP error $code")
+class HttpException(val code: Int) : IllegalStateException("HTTP error $code") {
+    // Keep the published constructor unchanged. Only fixed response metadata is
+    // retained, never the response/request, body, URL or provider headers.
+    internal var brokerDiagnosticContext: AniyomiBrokerDiagnosticContext? = null
+        private set
+
+    internal fun withBrokerContext(context: AniyomiBrokerDiagnosticContext?): HttpException = apply {
+        if (context?.statusCode == code) brokerDiagnosticContext = context
+    }
+}

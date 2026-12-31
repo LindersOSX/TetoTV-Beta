@@ -1,9 +1,11 @@
+import 'package:anime_tv/features/manga/domain/manga_page_bookmark.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
+import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
 import 'package:anime_tv/features/discord/application/discord_presence_controller.dart';
 import 'package:anime_tv/features/manga/application/manga_discord_presence.dart';
@@ -25,10 +27,626 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 
+import 'support/setup_sources_capture.dart';
+
 void main() {
+  for (final mode in [MangaReadingMode.paged, MangaReadingMode.webtoon]) {
+    testWidgets('expired links refresh once and preserve position in $mode', (
+      tester,
+    ) async {
+      final client = _GoneMangaPageFetchClient();
+      final hub = _SilentMangaHubController();
+      var refreshes = 0;
+      await tester.pumpWidget(
+        _readerHarness(
+          request: _remoteRequest(
+            8,
+            initialPageIndex: 2,
+            initialPageOffset: mode == MangaReadingMode.webtoon ? .25 : 0,
+            refreshChapter: () async {
+              refreshes++;
+              client.fail = false;
+              return _remoteRequest(8);
+            },
+          ),
+          roots: _temporaryRoots(),
+          pageFetchClient: client,
+          mangaHubController: hub,
+          preferencesController: _FixedMangaPreferencesController(
+            MangaReaderPreferences(
+              loaded: true,
+              mode: mode,
+              spreadMode: MangaSpreadMode.single,
+              preloadPages: 0,
+              keepScreenAwake: false,
+              bookAnimationEnabled: false,
+            ),
+          ),
+        ),
+      );
+      await _pumpReader(tester);
+      await _pumpReader(tester);
+      expect(refreshes, 1);
+      expect(find.text('3 / 8'), findsOneWidget);
+      expect(hub.savedPageIndexes.first, 2);
+      if (mode == MangaReadingMode.webtoon) {
+        expect(hub.savedOffsets.first, closeTo(.25, .001));
+      }
+      expect(find.byKey(const ValueKey('manga-page-remote-2')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets(
+    'persistent expired links stop automatic recovery after one attempt',
+    (tester) async {
+      final client = _GoneMangaPageFetchClient();
+      var refreshes = 0;
+      late MangaReaderRequest Function() request;
+      request = () => _remoteRequest(
+        3,
+        initialPageIndex: 1,
+        refreshChapter: () async {
+          refreshes++;
+          return request();
+        },
+      );
+      await tester.pumpWidget(
+        _readerHarness(
+          request: request(),
+          roots: _temporaryRoots(),
+          pageFetchClient: client,
+        ),
+      );
+      for (var frame = 0; frame < 5; frame++) {
+        await _pumpReader(tester);
+      }
+      expect(refreshes, 1);
+      expect(find.text('2 / 3'), findsOneWidget);
+      expect(
+        find.text(
+          'This manga page link has expired or was removed by the source.',
+        ),
+        findsWidgets,
+      );
+      expect(
+        find.text(
+          'Check your connection and retry this page. Your reading position is unchanged.',
+        ),
+        findsNothing,
+      );
+      expect(find.text('Refresh source access'), findsWidgets);
+      expect(tester.takeException(), isNull);
+      // A deliberate retry remains available after automatic recovery stops.
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('manga-reader-reload')),
+      );
+      await tester.tap(find.byKey(const ValueKey('manga-reader-reload')));
+      await _pumpReader(tester);
+      await _pumpReader(tester);
+      expect(refreshes, 2);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'expired pages without a refresh resolver remain manually retryable',
+    (tester) async {
+      final client = _GoneMangaPageFetchClient();
+      await tester.pumpWidget(
+        _readerHarness(
+          request: _remoteRequest(1),
+          roots: _temporaryRoots(),
+          pageFetchClient: client,
+        ),
+      );
+      await _pumpReader(tester);
+      expect(find.text('Refresh source access'), findsNothing);
+      expect(find.text('Retry page'), findsOneWidget);
+      client.fail = false;
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('manga-reader-resume')),
+      );
+      await tester.tap(find.byKey(const ValueKey('manga-reader-resume')));
+      await _pumpReader(tester);
+      await tester.tap(find.text('Retry page'));
+      await _pumpReader(tester);
+      expect(find.byKey(const ValueKey('manga-page-remote-0')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets('access refusals do not trigger automatic source refresh', (
+    tester,
+  ) async {
+    var refreshes = 0;
+    await tester.pumpWidget(
+      _readerHarness(
+        request: _remoteRequest(
+          1,
+          refreshChapter: () async {
+            refreshes++;
+            return _remoteRequest(1);
+          },
+        ),
+        roots: _temporaryRoots(),
+        pageFetchClient: _FailingMangaPageFetchClient(),
+      ),
+    );
+    await _pumpReader(tester);
+    expect(refreshes, 0);
+    expect(
+      find.text('The manga source refused this page request.'),
+      findsOneWidget,
+    );
+    expect(find.text('Refresh source access'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  for (final size in [
+    const Size(960, 540),
+    const Size(844, 390),
+    const Size(320, 568),
+  ]) {
+    testWidgets('expired page recovery controls fit $size', (tester) async {
+      await tester.binding.setSurfaceSize(size);
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      MangaReaderRequest request() =>
+          _remoteRequest(1, refreshChapter: () async => request());
+      await tester.pumpWidget(
+        _readerHarness(
+          request: request(),
+          roots: _temporaryRoots(),
+          pageFetchClient: _GoneMangaPageFetchClient(),
+          isTelevision: size.width == 960,
+          textScale: 1.3,
+        ),
+      );
+      await _pumpReader(tester);
+      await _pumpReader(tester);
+      expect(tester.takeException(), isNull);
+      expect(find.text('Retry page'), findsOneWidget);
+      expect(find.text('Refresh source access'), findsOneWidget);
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('manga-reader-resume')),
+      );
+      await tester.tap(find.byKey(const ValueKey('manga-reader-resume')));
+      await _pumpReader(tester);
+      await tester.ensureVisible(find.text('Retry page'));
+      expect(find.text('Retry page').hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets(
+    'source refresh preserves page and Webtoon fraction and is single flight',
+    (tester) async {
+      final hub = _SilentMangaHubController();
+      final refreshed = Completer<MangaReaderRequest>();
+      var calls = 0;
+      final preferences = _FixedMangaPreferencesController(
+        const MangaReaderPreferences(
+          loaded: true,
+          mode: MangaReadingMode.webtoon,
+          preloadPages: 0,
+          bookAnimationEnabled: false,
+          keepScreenAwake: false,
+        ),
+      );
+      await tester.pumpWidget(
+        _readerHarness(
+          request: _remoteRequest(
+            8,
+            initialPageIndex: 2,
+            initialPageOffset: .25,
+            refreshChapter: () {
+              calls++;
+              return refreshed.future;
+            },
+          ),
+          roots: _temporaryRoots(),
+          preferencesController: preferences,
+          mangaHubController: hub,
+        ),
+      );
+      await _pumpReader(tester);
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('manga-reader-reload')),
+      );
+      await tester.tap(find.byKey(const ValueKey('manga-reader-reload')));
+      await tester.pump();
+      expect(calls, 1);
+      refreshed.complete(_remoteRequest(8));
+      await _pumpReader(tester);
+      expect(find.text('3 / 8'), findsOneWidget);
+      expect(hub.savedPageIndexes.first, 2);
+      expect(hub.savedOffsets.first, closeTo(.25, .001));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      expect(hub.savedPageIndexes.last, 2);
+      expect(hub.savedOffsets.last, closeTo(.25, .001));
+    },
+  );
+
+  for (final tv in [true, false]) {
+    testWidgets('saved page returns directly to reader on tv=$tv', (
+      tester,
+    ) async {
+      final hub = _SilentMangaHubController();
+      final store = _ReaderBookmarkStore()
+        ..marks = [
+          MangaPageBookmark(
+            chapterId: 'chapter-1',
+            chapterTitle: 'Chapter 1',
+            pageIndex: 4,
+            pageCount: 6,
+            pageOffset: .35,
+          ),
+        ];
+      await tester.pumpWidget(
+        _readerHarness(
+          request: _remoteRequest(6),
+          roots: _temporaryRoots(),
+          isTelevision: tv,
+          bookmarkStore: store,
+          mangaHubController: hub,
+        ),
+      );
+      await _pumpReader(tester);
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('manga-reader-library')),
+      );
+      await tester.tap(find.byKey(const ValueKey('manga-reader-library')));
+      await _pumpReader(tester);
+      await tester.tap(find.text('Page bookmarks'));
+      await _pumpReader(tester);
+      await tester.tap(find.text('Page 5 of 6'));
+      await _pumpReader(tester);
+      expect(find.text('5 / 6'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      expect(hub.savedPageIndexes.last, 4);
+      expect(hub.savedOffsets.last, closeTo(.35, .001));
+    });
+  }
+
+  testWidgets('failed source refresh keeps the chapter and page intact', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _readerHarness(
+        request: _remoteRequest(
+          5,
+          initialPageIndex: 2,
+          refreshChapter: () async => _remoteRequest(1),
+        ),
+        roots: _temporaryRoots(),
+      ),
+    );
+    await _pumpReader(tester);
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('manga-reader-reload')),
+    );
+    await tester.tap(find.byKey(const ValueKey('manga-reader-reload')));
+    await _pumpReader(tester);
+    expect(find.text('3 / 5'), findsOneWidget);
+    expect(
+      find.text(
+        'This chapter could not be opened. Your current page is unchanged. Check the source and try again.',
+      ),
+      findsOneWidget,
+    );
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'reader chapter picker and exact-page bookmark work without leaving reader',
+    (tester) async {
+      final store = _ReaderBookmarkStore();
+      final selected = <String>[];
+      await tester.pumpWidget(
+        _readerHarness(
+          request: _remoteRequest(
+            6,
+            initialPageIndex: 2,
+            chapters: [
+              MangaReaderChapter(id: 'chapter-1', title: 'Chapter 1'),
+              MangaReaderChapter(id: 'chapter-2', title: 'Chapter 2'),
+            ],
+            resolveChapter: (id) async {
+              selected.add(id);
+              return _remoteRequest(4, chapterId: id);
+            },
+          ),
+          roots: _temporaryRoots(),
+          bookmarkStore: store,
+        ),
+      );
+      await _pumpReader(tester);
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('manga-reader-library')),
+      );
+      await tester.tap(find.byKey(const ValueKey('manga-reader-library')));
+      await _pumpReader(tester);
+      await tester.tap(find.byKey(const ValueKey('manga-bookmark-page')));
+      await _pumpReader(tester);
+      expect(store.marks.single.pageIndex, 2);
+      expect(find.text('Remove page bookmark'), findsOneWidget);
+      await tester.ensureVisible(find.text('Chapter 2'));
+      await tester.tap(find.text('Chapter 2'));
+      await _pumpReader(tester);
+      expect(selected, ['chapter-2']);
+      expect(find.byType(MangaReaderScreen), findsOneWidget);
+      expect(find.text('1 / 4'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  setUpAll(loadSetupCaptureFonts);
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
+
+  for (final tv in [true, false]) {
+    testWidgets('page thumbnails jump only on selection; television=$tv', (
+      tester,
+    ) async {
+      await tester.binding.setSurfaceSize(
+        tv ? const Size(1280, 720) : const Size(360, 740),
+      );
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        _readerHarness(
+          request: _remoteRequest(30),
+          roots: _temporaryRoots(),
+          isTelevision: tv,
+        ),
+      );
+      await _pumpReader(tester);
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('manga-reader-pages')),
+      );
+      await tester.tap(find.byKey(const ValueKey('manga-reader-pages')));
+      await _pumpReader(tester);
+      expect(
+        find.byKey(const ValueKey('manga-page-thumbnail-strip')),
+        findsOneWidget,
+      );
+      final target = tv ? 10 : 1;
+      for (var index = 0; index < target; index++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        await _pumpReader(tester);
+      }
+      expect(find.text('1 / 30'), findsOneWidget);
+      await captureSetupSourcesWidget(
+        tester,
+        find.byKey(const ValueKey('manga-page-picker-preview')),
+        tv ? 'manga-page-thumbnails-tv' : 'manga-page-thumbnails-phone',
+      );
+      await tester.tap(find.byKey(ValueKey('manga-page-thumbnail-$target')));
+      await _pumpReader(tester);
+      expect(
+        find.byKey(const ValueKey('manga-page-thumbnail-strip')),
+        findsNothing,
+      );
+      expect(find.text('${target + 1} / 30'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('reader download-ahead requires a deliberate count selection', (
+    tester,
+  ) async {
+    final counts = <int>[];
+    await tester.pumpWidget(
+      _readerHarness(
+        request: _remoteRequest(
+          3,
+          downloadNextChapters: (count) async => counts.add(count),
+        ),
+        roots: _temporaryRoots(),
+      ),
+    );
+    await _pumpReader(tester);
+    expect(counts, isEmpty);
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('manga-reader-download-ahead')),
+    );
+    await tester.tap(find.byKey(const ValueKey('manga-reader-download-ahead')));
+    await _pumpReader(tester);
+    expect(counts, isEmpty);
+    await tester.tap(find.text('Next 2 unread chapters'));
+    await _pumpReader(tester);
+    expect(counts, [2]);
+    expect(find.text('1 / 3'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  for (final size in const [Size(320, 568), Size(844, 390)]) {
+    testWidgets('phone reader remains usable at $size with large text', (
+      tester,
+    ) async {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(
+        _readerHarness(
+          request: _remoteRequest(3),
+          roots: _temporaryRoots(),
+          isTelevision: false,
+          textScale: 1.8,
+        ),
+      );
+      await _pumpReader(tester);
+      expect(
+        find.byKey(const ValueKey('manga-reader-settings')),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+      await captureSetupSourcesWidget(
+        tester,
+        find.byKey(const ValueKey('manga-reader-capture')),
+        'manga-reader-phone-${size.width.toInt()}-large-text',
+      );
+    });
+  }
+  for (final hasNext in [false, true]) {
+    testWidgets(
+      'last page waits for deliberate forward action; next=$hasNext',
+      (tester) async {
+        var nextCalls = 0;
+        await tester.pumpWidget(
+          _readerHarness(
+            request: _remoteRequest(
+              2,
+              resolveNextChapter: hasNext
+                  ? () async {
+                      nextCalls++;
+                      return _remoteRequest(3);
+                    }
+                  : null,
+            ),
+            roots: _temporaryRoots(),
+          ),
+        );
+        await _pumpReader(tester);
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+        await _pumpReader(tester);
+        expect(
+          find.byKey(const ValueKey('manga-chapter-end-dialog')),
+          findsNothing,
+        );
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+        await _pumpReader(tester);
+        expect(
+          find.byKey(const ValueKey('manga-chapter-end-dialog')),
+          findsOneWidget,
+        );
+        expect(nextCalls, 0);
+        if (hasNext) {
+          await tester.tap(find.byKey(const ValueKey('manga-end-next')));
+          await _pumpReader(tester);
+          expect(nextCalls, 1);
+          expect(
+            find.byKey(const ValueKey('manga-chapter-end-dialog')),
+            findsNothing,
+          );
+        } else {
+          expect(find.byKey(const ValueKey('manga-end-next')), findsNothing);
+          await tester.tap(find.byKey(const ValueKey('manga-end-keepReading')));
+          await _pumpReader(tester);
+          expect(
+            FocusManager.instance.primaryFocus?.debugLabel,
+            'manga.reader',
+          );
+        }
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  for (final size in const [Size(960, 540), Size(390, 844)]) {
+    testWidgets('reader panels fit $size with a long series title', (
+      tester,
+    ) async {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(
+        _readerHarness(
+          request: MangaReaderRequest(
+            sourceId: 'remote-source',
+            publicationId: 'polish-test',
+            chapterId: 'chapter-1',
+            seriesTitle: 'A manga with a long series title for the living room',
+            chapterTitle: 'Chapter 1: The beginning of a new adventure',
+            resolvePreviousChapter: () async => _remoteRequest(3),
+            resolveNextChapter: () async => _remoteRequest(3),
+            pages: _remoteRequest(3).pages,
+          ),
+          roots: _temporaryRoots(),
+          isTelevision: size.width >= 720,
+        ),
+      );
+      await _pumpReader(tester);
+      for (final key in const [
+        'manga-reader-previous-chapter',
+        'manga-reader-next-chapter',
+        'manga-reader-zoom',
+        'manga-reader-reload',
+        'manga-reader-settings',
+      ]) {
+        final rect = tester.getRect(find.byKey(ValueKey(key)));
+        expect(rect.width, greaterThanOrEqualTo(48));
+        expect(rect.height, greaterThanOrEqualTo(48));
+        final bounds = Offset.zero & size;
+        expect(bounds.contains(rect.topLeft), isTrue);
+        expect(bounds.contains(rect.bottomRight), isTrue);
+      }
+      expect(tester.takeException(), isNull);
+      await captureSetupSourcesWidget(
+        tester,
+        find.byKey(const ValueKey('manga-reader-capture')),
+        'manga-reader-${size.width.toInt()}',
+      );
+    });
+  }
+
+  testWidgets('TV action strip stays reachable with enlarged text', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(960, 540);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      _readerHarness(
+        request: MangaReaderRequest(
+          sourceId: 'remote-source',
+          publicationId: 'scaled-controls',
+          chapterId: 'chapter-1',
+          seriesTitle: 'Large-text living room reader',
+          chapterTitle: 'Chapter 1',
+          resolvePreviousChapter: () async => _remoteRequest(3),
+          resolveNextChapter: () async => _remoteRequest(3),
+          pages: _remoteRequest(3).pages,
+        ),
+        roots: _temporaryRoots(),
+        textScale: 1.8,
+      ),
+    );
+    await _pumpReader(tester);
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    for (var i = 0; i < 4; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pumpAndSettle();
+    }
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'manga.reader.settings',
+    );
+    final rect = tester.getRect(
+      find.byKey(const ValueKey('manga-reader-settings')),
+    );
+    expect(rect.left, greaterThanOrEqualTo(0));
+    expect(rect.right, lessThanOrEqualTo(960));
+    expect(tester.takeException(), isNull);
+    await captureSetupSourcesWidget(
+      tester,
+      find.byKey(const ValueKey('manga-reader-capture')),
+      'manga-reader-large-text-tv',
+    );
+  });
 
   testWidgets(
     'remote zoom pans without page turns and Back resets before leaving',
@@ -82,10 +700,13 @@ void main() {
     await _pumpReader(tester);
     expect(find.byKey(const ValueKey('manga-page-retry')), findsOneWidget);
     client.fail = false;
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-    for (var i = 0; i < 3; i++) {
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-    }
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'manga.reader.reload',
+    );
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
     await _pumpReader(tester);
     expect(find.byKey(const ValueKey('manga-page-retry')), findsNothing);
@@ -462,7 +1083,11 @@ void main() {
     await tester.pump(const Duration(milliseconds: 350));
     await tester.pump(const Duration(milliseconds: 180));
     expect(
-      tester.widget<AnimatedOpacity>(find.byType(AnimatedOpacity)).opacity,
+      tester
+          .widget<AnimatedOpacity>(
+            find.byKey(const ValueKey('manga-reader-hud-opacity')),
+          )
+          .opacity,
       0,
     );
   });
@@ -578,6 +1203,31 @@ void main() {
       FocusManager.instance.primaryFocus?.debugLabel,
       'manga.reader.progress',
     );
+    await tester.pump(const Duration(milliseconds: 150));
+    final progressRing = tester.widget<AnimatedContainer>(
+      find.byKey(const ValueKey('manga-reader-progress-focus')),
+    );
+    expect(
+      (progressRing.decoration! as BoxDecoration).border!.top.color,
+      AppColors.focusRing,
+    );
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'manga.reader.zoom');
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(
+      (tester
+                  .widget<AnimatedContainer>(
+                    find.byKey(const ValueKey('manga-reader-progress-focus')),
+                  )
+                  .decoration!
+              as BoxDecoration)
+          .border!
+          .top
+          .color,
+      Colors.transparent,
+    );
 
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.pump();
@@ -585,22 +1235,156 @@ void main() {
 
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
     await tester.pump();
+    await tester.pump();
     expect(FocusManager.instance.primaryFocus?.debugLabel, 'manga.reader.back');
 
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump();
     expect(
       FocusManager.instance.primaryFocus?.debugLabel,
-      'manga.reader.settings',
+      'manga.reader.resume',
     );
 
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pump();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'manga.reader');
+  });
+
+  testWidgets(
+    'OK opens controls from a hidden HUD and page seeking steps by one',
+    (tester) async {
+      await tester.pumpWidget(
+        _readerHarness(request: _remoteRequest(100), roots: _temporaryRoots()),
+      );
+      await _pumpReader(tester);
+      await tester.pump(const Duration(seconds: 6));
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await tester.pump();
+      await tester.pump();
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.reader.progress',
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(
+        tester
+            .widget<Slider>(find.byKey(const ValueKey('manga-reader-progress')))
+            .value,
+        1,
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pump();
+      expect(
+        tester
+            .widget<Slider>(find.byKey(const ValueKey('manga-reader-progress')))
+            .value,
+        0,
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'manga.reader');
+      expect(
+        tester
+            .widget<AnimatedOpacity>(
+              find.byKey(const ValueKey('manga-reader-hud-opacity')),
+            )
+            .opacity,
+        0,
+      );
+    },
+  );
+
+  testWidgets('single-page chapter skips the disabled progress control', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _readerHarness(request: _remoteRequest(1), roots: _temporaryRoots()),
+    );
+    await _pumpReader(tester);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pump();
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'manga.reader.zoom');
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump();
     expect(
       FocusManager.instance.primaryFocus?.debugLabel,
-      'manga.reader.progress',
+      'manga.reader.reload',
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'manga.reader.chapters',
     );
   });
+
+  for (final mode in [MangaReadingMode.vertical, MangaReadingMode.webtoon]) {
+    testWidgets('$mode uses Up/Down to read and OK to open the toolbar', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        _readerHarness(
+          request: _remoteRequest(6),
+          roots: _temporaryRoots(),
+          preferencesController: _FixedMangaPreferencesController(
+            MangaReaderPreferences(
+              loaded: true,
+              mode: mode,
+              spreadMode: MangaSpreadMode.single,
+              keepScreenAwake: false,
+              bookAnimationEnabled: false,
+              preloadPages: 0,
+            ),
+          ),
+        ),
+      );
+      await _pumpReader(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await _pumpReader(tester);
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'manga.reader');
+      if (mode == MangaReadingMode.webtoon) {
+        expect(_webtoonView(tester).controller!.offset, greaterThan(0));
+      } else {
+        expect(
+          tester
+              .widget<Slider>(
+                find.byKey(const ValueKey('manga-reader-progress')),
+              )
+              .value,
+          1,
+        );
+      }
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await _pumpReader(tester);
+      if (mode == MangaReadingMode.webtoon) {
+        // Image decoding can re-anchor page 1 after its small top inset.
+        expect(_webtoonView(tester).controller!.offset, lessThanOrEqualTo(8));
+      } else {
+        expect(
+          tester
+              .widget<Slider>(
+                find.byKey(const ValueKey('manga-reader-progress')),
+              )
+              .value,
+          0,
+        );
+      }
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await _pumpReader(tester);
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'manga.reader.progress',
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await _pumpReader(tester);
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'manga.reader');
+    });
+  }
 
   testWidgets('preserves the exact page when reading mode changes', (
     tester,
@@ -899,6 +1683,8 @@ void main() {
     );
 
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pump(const Duration(milliseconds: 200));
     expect(
       tester
@@ -1018,6 +1804,68 @@ void main() {
     expect(platform.chapterLabels, <String>['Private chapter', 'Chapter 1']);
   });
 
+  testWidgets(
+    'reader resolves an Aniyomi cover only after title sharing loads',
+    (tester) async {
+      final preferences = _DelayedMangaPreferencesController();
+      final platform = _RecordingMangaDiscordPresencePlatform();
+      var lookups = 0;
+      await tester.pumpWidget(
+        _readerHarness(
+          request: _remoteRequest(
+            1,
+            resolveDiscordArtwork: () async {
+              lookups++;
+              return 'https://covers.example.com/steins.jpg';
+            },
+          ),
+          roots: _temporaryRoots(),
+          preferencesController: preferences,
+          mangaDiscordPlatform: platform,
+          discordController: _ConnectedDiscordPresenceController(),
+        ),
+      );
+      await tester.pump();
+      expect(lookups, 0);
+      expect(platform.artworkUrls, [null]);
+      preferences.completePersistedPrivacyLoad(shareTitle: true);
+      await _pumpReader(tester);
+      expect(lookups, 1);
+      expect(
+        platform.artworkUrls.last,
+        'https://covers.example.com/steins.jpg',
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('reader drops late artwork when title sharing is disabled', (
+    tester,
+  ) async {
+    final preferences = _FixedMangaPreferencesController(
+      const MangaReaderPreferences(loaded: true, showDiscordTitle: true),
+    );
+    final platform = _RecordingMangaDiscordPresencePlatform();
+    final cover = Completer<String?>();
+    await tester.pumpWidget(
+      _readerHarness(
+        request: _remoteRequest(1, resolveDiscordArtwork: () => cover.future),
+        roots: _temporaryRoots(),
+        preferencesController: preferences,
+        mangaDiscordPlatform: platform,
+        discordController: _ConnectedDiscordPresenceController(),
+      ),
+    );
+    await tester.pump();
+    await preferences.setShowDiscordTitle(false);
+    await tester.pump();
+    cover.complete('https://covers.example.com/steins.jpg');
+    await _pumpReader(tester);
+    expect(platform.artworkUrls.every((url) => url == null), isTrue);
+    expect(platform.titles.last, 'Reading manga');
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('reader settings opens and Back closes only the settings sheet', (
     tester,
   ) async {
@@ -1032,6 +1880,12 @@ void main() {
     await _pumpReader(tester);
     expect(find.byType(MangaReaderSettingsSheet), findsNothing);
     expect(find.byType(MangaReaderScreen), findsOneWidget);
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'manga.reader.settings',
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await _pumpReader(tester);
     expect(FocusManager.instance.primaryFocus?.debugLabel, 'manga.reader');
   });
 
@@ -1071,7 +1925,11 @@ void main() {
       await tester.tapAt(Offset(size.width * .1, size.height * .5));
       await tester.pump(const Duration(milliseconds: 200));
       expect(
-        tester.widget<AnimatedOpacity>(find.byType(AnimatedOpacity)).opacity,
+        tester
+            .widget<AnimatedOpacity>(
+              find.byKey(const ValueKey('manga-reader-hud-opacity')),
+            )
+            .opacity,
         1,
       );
       expect(find.text('1 / 3'), findsOneWidget);
@@ -1446,8 +2304,14 @@ MangaReaderRequest _remoteRequest(
   String sourceId = 'remote-source',
   String chapterId = 'chapter-1',
   int initialPageIndex = 0,
+  double initialPageOffset = 0,
+  Future<MangaReaderRequest> Function()? refreshChapter,
+  List<MangaReaderChapter> chapters = const [],
+  Future<MangaReaderRequest> Function(String)? resolveChapter,
   String? ownerKey,
   Future<MangaReaderRequest?> Function()? resolveNextChapter,
+  Future<String?> Function()? resolveDiscordArtwork,
+  Future<void> Function(int)? downloadNextChapters,
 }) => MangaReaderRequest(
   sourceId: sourceId,
   publicationId: 'customization-test',
@@ -1455,8 +2319,14 @@ MangaReaderRequest _remoteRequest(
   seriesTitle: 'Reader test series',
   chapterTitle: chapterId == 'chapter-1' ? 'Chapter 1' : chapterId,
   initialPageIndex: initialPageIndex,
+  initialPageOffset: initialPageOffset,
+  refreshChapter: refreshChapter,
+  chapters: chapters,
+  resolveChapter: resolveChapter,
   ownerKey: ownerKey,
   resolveNextChapter: resolveNextChapter,
+  resolveDiscordArtwork: resolveDiscordArtwork,
+  downloadNextChapters: downloadNextChapters,
   pages: List.generate(
     count,
     (index) => MangaReaderPage(
@@ -1493,7 +2363,10 @@ Widget _readerHarness({
   MangaDiscordPresencePlatform? mangaDiscordPlatform,
   DiscordPresenceController? discordController,
   MangaHubController? mangaHubController,
+  MangaStore? bookmarkStore,
   List<DisplayFeature> displayFeatures = const <DisplayFeature>[],
+  bool isTelevision = true,
+  double textScale = 1,
 }) => _readerScope(
   roots: roots,
   pageFetchClient: pageFetchClient,
@@ -1501,12 +2374,20 @@ Widget _readerHarness({
   mangaDiscordPlatform: mangaDiscordPlatform,
   discordController: discordController,
   mangaHubController: mangaHubController,
+  bookmarkStore: bookmarkStore,
+  isTelevision: isTelevision,
   child: MaterialApp(
     theme: AppTheme.dark,
     home: Builder(
       builder: (context) => MediaQuery(
-        data: MediaQuery.of(context).copyWith(displayFeatures: displayFeatures),
-        child: MangaReaderScreen(request: request),
+        data: MediaQuery.of(context).copyWith(
+          displayFeatures: displayFeatures,
+          textScaler: TextScaler.linear(textScale),
+        ),
+        child: RepaintBoundary(
+          key: const ValueKey('manga-reader-capture'),
+          child: MangaReaderScreen(request: request),
+        ),
       ),
     ),
   ),
@@ -1520,8 +2401,13 @@ Widget _readerScope({
   MangaDiscordPresencePlatform? mangaDiscordPlatform,
   DiscordPresenceController? discordController,
   MangaHubController? mangaHubController,
+  MangaStore? bookmarkStore,
+  bool isTelevision = true,
 }) => ProviderScope(
   overrides: [
+    isTelevisionProvider.overrideWithValue(isTelevision),
+    if (bookmarkStore != null)
+      mangaStoreProvider.overrideWithValue(bookmarkStore),
     mangaReaderPreferencesProvider.overrideWith(
       (_) =>
           preferencesController ??
@@ -1676,6 +2562,22 @@ class _FailingMangaPageFetchClient extends MangaPageFetchClient {
       );
 }
 
+class _GoneMangaPageFetchClient extends _MemoryMangaPageFetchClient {
+  bool fail = true;
+  @override
+  Future<Uint8List> fetch(MangaFetchablePageResource resource) async {
+    if (fail) {
+      fetchCount++;
+      throw const MangaPageFetchException(
+        'This manga page link has expired or was removed by the source.',
+        reasonCode: 'http_gone',
+        statusCode: HttpStatus.gone,
+      );
+    }
+    return super.fetch(resource);
+  }
+}
+
 class _RecoverableMangaPageFetchClient extends _MemoryMangaPageFetchClient {
   bool fail = true;
   @override
@@ -1815,6 +2717,7 @@ class _RecordingMangaDiscordPresencePlatform
     implements MangaDiscordPresencePlatform {
   final titles = <String>[];
   final chapterLabels = <String>[];
+  final artworkUrls = <String?>[];
 
   @override
   Future<void> updateReading({
@@ -1826,8 +2729,30 @@ class _RecordingMangaDiscordPresencePlatform
   }) async {
     titles.add(title);
     chapterLabels.add(chapterLabel);
+    artworkUrls.add(artworkUrl);
   }
 
   @override
   Future<void> clear() async {}
+}
+
+class _ReaderBookmarkStore extends MangaStore {
+  _ReaderBookmarkStore()
+    : super(databaseProvider: () => throw UnsupportedError('Not used'));
+  List<MangaPageBookmark> marks = [];
+  @override
+  Future<List<MangaPageBookmark>> pageBookmarks({
+    required String ownerKey,
+    required String sourceId,
+    required String entryId,
+  }) async => marks;
+  @override
+  Future<void> togglePageBookmark({
+    required String ownerKey,
+    required String sourceId,
+    required String entryId,
+    required MangaPageBookmark bookmark,
+  }) async {
+    marks = marks.any((m) => m.key == bookmark.key) ? [] : [bookmark];
+  }
 }

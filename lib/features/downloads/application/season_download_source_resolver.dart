@@ -177,6 +177,7 @@ class CatalogSeasonEpisodeDownloadResolver
       final debrid = await _resolveDebrid(plan, episode, affinity, settings);
       if (debrid != null) return debrid;
     } on DebridProviderFailure catch (error) {
+      if (!settings.webStreamsEnabled) rethrow;
       // Rate limiting applies to every torrent candidate but does not make an
       // already-discovered Web source unsafe. Automatic downloads may fall
       // back once to Web; explicit Debrid-only requests still surface the
@@ -206,6 +207,7 @@ class CatalogSeasonEpisodeDownloadResolver
       releases,
       quality: plan.quality,
       preferredAudio: plan.preferredAudio,
+      preferredAudioLanguage: plan.preferredAudioLanguage,
       affinity: affinity,
     );
     final episodeClock = Stopwatch()..start();
@@ -285,6 +287,7 @@ class CatalogSeasonEpisodeDownloadResolver
       ),
       quality: plan.quality,
       preferredAudio: plan.preferredAudio,
+      preferredAudioLanguage: plan.preferredAudioLanguage,
       affinity: affinity,
     );
     for (final stream in ranked.take(5)) {
@@ -353,6 +356,7 @@ class CatalogSeasonEpisodeDownloadResolver
       await _findReleases(episode),
       quality: plan.quality,
       preferredAudio: plan.preferredAudio,
+      preferredAudioLanguage: plan.preferredAudioLanguage,
       affinity: affinity,
     );
     if (ranked.isEmpty) return null;
@@ -377,12 +381,12 @@ class CatalogSeasonEpisodeDownloadResolver
         directPeerCapability: DirectPeerDownloadCapability(
           magnet: release.magnetUri,
           episode: episode.episode,
-          season: catalogSeasonNumber(episode),
+          season: torrentCandidateRequestedSeason(episode, release),
           absoluteEpisode: absoluteEpisodeNumber(episode),
           requestedSpecial: episodeReferenceIsSpecial(episode),
           allowSeasonRelativeBare: torrentContainerScopesRequestedSeason(
             release.releaseName,
-            catalogSeasonNumber(episode),
+            torrentCandidateRequestedSeason(episode, release),
           ),
           requireNumberingSchemeEvidence:
               episodeReferenceHasUnresolvedSequelNumbering(episode),
@@ -435,14 +439,23 @@ List<ReleaseCandidate> rankSeasonReleaseCandidates(
   Iterable<ReleaseCandidate> input, {
   required SeasonDownloadQuality quality,
   required PlaybackAudioPreference preferredAudio,
+  String preferredAudioLanguage = 'auto',
   SeasonDownloadAffinity affinity = const SeasonDownloadAffinity(),
 }) {
   final result = input.toList(growable: false);
   result.sort((left, right) {
-    final audio = releaseAudioPreferenceRank(
-      left,
-      preferredAudio,
-    ).compareTo(releaseAudioPreferenceRank(right, preferredAudio));
+    final audio =
+        releaseAudioPreferenceRank(
+          left,
+          preferredAudio,
+          preferredLanguage: preferredAudioLanguage,
+        ).compareTo(
+          releaseAudioPreferenceRank(
+            right,
+            preferredAudio,
+            preferredLanguage: preferredAudioLanguage,
+          ),
+        );
     if (audio != 0) return audio;
     final qualityOrder = _qualityPreferenceRank(
       releaseQualityHeight(left),
@@ -459,6 +472,7 @@ List<ReleaseCandidate> rankSeasonReleaseCandidates(
       right,
       sort: DebridStreamSort.bestQuality,
       preferredAudio: preferredAudio,
+      preferredAudioLanguage: preferredAudioLanguage,
     );
   });
   return result;
@@ -468,14 +482,23 @@ List<WebStreamResult> rankSeasonWebCandidates(
   Iterable<WebStreamResult> input, {
   required SeasonDownloadQuality quality,
   required PlaybackAudioPreference preferredAudio,
+  String preferredAudioLanguage = 'auto',
   SeasonDownloadAffinity affinity = const SeasonDownloadAffinity(),
 }) {
   final result = input.toList(growable: false);
   result.sort((left, right) {
-    final audio = webStreamAudioPreferenceRank(
-      left,
-      preferredAudio,
-    ).compareTo(webStreamAudioPreferenceRank(right, preferredAudio));
+    final audio =
+        webStreamAudioPreferenceRank(
+          left,
+          preferredAudio,
+          preferredLanguage: preferredAudioLanguage,
+        ).compareTo(
+          webStreamAudioPreferenceRank(
+            right,
+            preferredAudio,
+            preferredLanguage: preferredAudioLanguage,
+          ),
+        );
     if (audio != 0) return audio;
     final qualityOrder = _qualityPreferenceRank(
       webStreamQualityHeight(left),
@@ -491,6 +514,7 @@ List<WebStreamResult> rankSeasonWebCandidates(
       right,
       quality: WebStreamQualityPreference.bestAvailable,
       preferredAudio: preferredAudio,
+      preferredAudioLanguage: preferredAudioLanguage,
     );
   });
   return result;

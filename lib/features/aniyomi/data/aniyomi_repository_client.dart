@@ -1,9 +1,9 @@
-import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:anime_tv/features/aniyomi/data/aniyomi_gateway.dart';
 import 'package:anime_tv/features/aniyomi/data/aniyomi_repository_parser.dart';
+import 'package:anime_tv/features/aniyomi/data/aniyomi_repository_binary.dart';
 import 'package:anime_tv/features/aniyomi/domain/aniyomi_repository_models.dart';
 import 'package:anime_tv/features/marketplace/data/public_https_dio.dart';
 import 'package:anime_tv/features/marketplace/domain/addon_models.dart';
@@ -32,25 +32,68 @@ class AniyomiRepositoryClient {
     AniyomiMediaKind kind, {
     required void Function() check,
   }) async {
-    final bytes = await _read(uri, 4 * 1024 * 1024, check);
-    check();
-    var doc = parseAniyomiRepository(
-      utf8.decode(bytes.$2),
-      repositoryUri: bytes.$1,
-      kind: kind,
+    final bytes = await _read(
+      uri,
+      AniyomiRepositoryLimits.maxPayloadBytes,
+      check,
     );
+    check();
+    var doc = await _parseCatalog(bytes, kind, check);
     if (doc.isMetadataOnly) {
       final index = doc.legacyIndexUri!;
-      final content = await _read(index, 4 * 1024 * 1024, check);
+      final content = await _read(
+        index,
+        AniyomiRepositoryLimits.maxPayloadBytes,
+        check,
+      );
       check();
-      doc = parseAniyomiRepository(
-        utf8.decode(content.$2),
+      doc = parseAniyomiRepositoryBytes(
+        content.$2,
         repositoryUri: content.$1,
         kind: kind,
+        detectMediaKind: true,
       );
       if (doc.isMetadataOnly) throw const AniyomiFailure('invalid_repository');
     }
     return doc;
+  }
+
+  Future<AniyomiRepositoryDocument> _parseCatalog(
+    (Uri, Uint8List) response,
+    AniyomiMediaKind kind,
+    void Function() check,
+  ) async {
+    try {
+      return parseAniyomiRepositoryBytes(
+        response.$2,
+        repositoryUri: response.$1,
+        kind: kind,
+        detectMediaKind: true,
+      );
+    } on AniyomiRepositoryParseException catch (error) {
+      if (error.code != AniyomiRepositoryParseError.obsoleteCatalog ||
+          !const [
+            'index.min.json',
+            'index.json',
+          ].contains(response.$1.pathSegments.lastOrNull)) {
+        rethrow;
+      }
+      // Only a recognized migration stub permits this one bounded sibling
+      // fetch. Revalidate HTTPS/DNS/redirects as for the user-supplied URL;
+      // never fall back after malformed, unsafe or oversized catalog errors.
+      final current = await _read(
+        response.$1.resolve('index.pb'),
+        AniyomiRepositoryLimits.maxPayloadBytes,
+        check,
+      );
+      check();
+      return parseAniyomiRepositoryBytes(
+        current.$2,
+        repositoryUri: current.$1,
+        kind: kind,
+        detectMediaKind: true,
+      );
+    }
   }
 
   Future<Map<String, dynamic>> inspect(

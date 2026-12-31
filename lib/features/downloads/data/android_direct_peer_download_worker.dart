@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
+import 'package:anime_tv/core/platform/platform_capabilities.dart';
 import 'package:anime_tv/features/downloads/data/dio_download_transfer_client.dart';
 import 'package:anime_tv/features/downloads/domain/download_job.dart';
 import 'package:flutter/foundation.dart';
@@ -80,7 +81,7 @@ final class DirectPeerDownloadCapability {
       'DirectPeerDownloadCapability(<redacted>, episode: $episode)';
 }
 
-/// Injectable boundary around the Android direct-torrent bridge.
+/// Injectable boundary around the shared Android/Windows direct-torrent bridge.
 abstract interface class DirectPeerNativePlatform {
   bool get isAvailable;
 
@@ -113,7 +114,9 @@ final class AndroidDirectPeerNativePlatform
 
   @override
   bool get isAvailable =>
-      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          PlatformCapabilities.windows);
 
   @override
   Future<DirectTorrentCapability> capability() =>

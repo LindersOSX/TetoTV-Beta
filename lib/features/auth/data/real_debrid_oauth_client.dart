@@ -1,6 +1,7 @@
 import 'dart:io' show HttpDate;
 
 import 'package:dio/dio.dart';
+import 'package:anime_tv/core/network/service_health_interceptor.dart';
 
 enum RealDebridOAuthStage { start, poll, exchange, refresh }
 
@@ -126,7 +127,9 @@ class RealDebridOAuthClient {
               maxRedirects: 0,
               headers: const {'Accept': 'application/json'},
             ),
-          );
+          ) {
+    withServiceHealthMonitoring(_dio, MonitoredService.realDebrid);
+  }
 
   static const openSourceClientId = 'X245A4XAIBGVM';
   static const deviceGrant = 'http://oauth.net/grant_type/device/1.0';

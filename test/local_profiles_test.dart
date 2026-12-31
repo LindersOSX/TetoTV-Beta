@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:anime_tv/core/widgets/teto_confirmation_dialog.dart';
 
 import 'package:anime_tv/features/auth/application/tracking_token_service.dart';
 import 'package:anime_tv/features/auth/domain/tracking_provider.dart';
@@ -320,6 +321,7 @@ void main() {
       );
       const preferences = SettingsPreferences(
         settingsEntryPlacement: SettingsEntryPlacement.profileMenu,
+        showSettings: false,
       );
 
       Future<void> pumpNavigation(Widget navigation) => tester.pumpWidget(
@@ -575,8 +577,8 @@ void main() {
 
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
-      expect(find.byType(AlertDialog), findsOneWidget);
-      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+      expect(find.byType(TetoConfirmationDialog), findsOneWidget);
+      await tester.tap(find.widgetWithText(TetoPanelButton, 'Delete'));
       await tester.pumpAndSettle();
 
       expect(localController.state.profiles, [livingRoom]);
@@ -587,7 +589,7 @@ void main() {
 
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+      await tester.tap(find.widgetWithText(TetoPanelButton, 'Delete'));
       await tester.pumpAndSettle();
       expect(localController.state.profiles, isEmpty);
       expect(

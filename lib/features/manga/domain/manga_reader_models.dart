@@ -201,10 +201,19 @@ class MangaReaderPage {
 
 /// Identifies the runtime boundary which created a reader request.
 ///
-/// Core requests are available whenever the viewer enables Manga. Aniyomi
-/// requests retain the experimental boundary even though both runtimes share
-/// the same polished reader UI.
-enum MangaReaderOrigin { core, aniyomiExperimental }
+/// Both runtimes are available whenever the viewer enables Manga. Provenance
+/// keeps chapter callbacks bound to the runtime which authorized their source.
+enum MangaReaderOrigin { core, aniyomi }
+
+/// Display-only chapter identity. No source URLs or credentials are persisted.
+@immutable
+class MangaReaderChapter {
+  MangaReaderChapter({required String id, required String title})
+    : id = _requiredBoundedLabel(id, 'chapterId'),
+      title = _requiredBoundedLabel(title, 'chapterTitle', maxLength: 512);
+  final String id;
+  final String title;
+}
 
 /// Typed, in-memory request used to open one manga chapter.
 @immutable
@@ -221,12 +230,17 @@ class MangaReaderRequest {
     this.initialPageOffset = 0,
     this.resolvePreviousChapter,
     this.resolveNextChapter,
+    this.downloadNextChapters,
+    this.refreshChapter,
+    this.resolveChapter,
+    Iterable<MangaReaderChapter> chapters = const [],
     this.ownerKey,
     this.coverUri,
+    this.resolveDiscordArtwork,
     MangaReaderOrigin origin = MangaReaderOrigin.core,
   }) : sourceId = _requiredBoundedLabel(sourceId, 'sourceId'),
        origin = _isReservedAniyomiSourceId(sourceId)
-           ? MangaReaderOrigin.aniyomiExperimental
+           ? MangaReaderOrigin.aniyomi
            : origin,
        publicationId = _requiredBoundedLabel(publicationId, 'publicationId'),
        chapterId = _requiredBoundedLabel(chapterId, 'chapterId'),
@@ -240,7 +254,12 @@ class MangaReaderRequest {
          'chapterTitle',
          maxLength: 512,
        ),
+       chapters = List<MangaReaderChapter>.unmodifiable(chapters),
        pages = List<MangaReaderPage>.unmodifiable(pages) {
+    if (this.chapters.length > 10000 ||
+        this.chapters.map((c) => c.id).toSet().length != this.chapters.length) {
+      throw ArgumentError('Invalid reader chapter list.');
+    }
     if (this.pages.isEmpty || this.pages.length > 1000) {
       throw ArgumentError.value(
         this.pages.length,
@@ -290,13 +309,11 @@ class MangaReaderRequest {
 
   final String sourceId;
 
-  /// Runtime provenance used by the route guard. The reserved `aniyomi.`
-  /// namespace is promoted to experimental in the constructor so an older or
-  /// incomplete caller cannot accidentally make an Aniyomi request public.
+  /// Runtime provenance. The reserved `aniyomi.` namespace is classified in the
+  /// constructor so an incomplete caller cannot bypass the native source lease.
   final MangaReaderOrigin origin;
 
-  bool get requiresDeveloperMode =>
-      origin == MangaReaderOrigin.aniyomiExperimental;
+  bool get usesAniyomiRuntime => origin == MangaReaderOrigin.aniyomi;
 
   final String publicationId;
   final String chapterId;
@@ -314,12 +331,69 @@ class MangaReaderRequest {
   final Future<MangaReaderRequest?> Function()? resolvePreviousChapter;
   final Future<MangaReaderRequest?> Function()? resolveNextChapter;
 
+  /// Runtime capabilities bound to the opening profile and source lease.
+  final Future<MangaReaderRequest> Function()? refreshChapter;
+  final List<MangaReaderChapter> chapters;
+  final Future<MangaReaderRequest> Function(String chapterId)? resolveChapter;
+
+  /// Reposition without losing runtime capabilities or changing identity.
+  MangaReaderRequest atPosition(int index, double offset) => MangaReaderRequest(
+    sourceId: sourceId,
+    publicationId: publicationId,
+    chapterId: chapterId,
+    seriesTitle: seriesTitle,
+    chapterTitle: chapterTitle,
+    pages: pages,
+    chapterNumber: chapterNumber,
+    initialPageIndex: index,
+    initialPageOffset: offset,
+    resolvePreviousChapter: resolvePreviousChapter,
+    resolveNextChapter: resolveNextChapter,
+    downloadNextChapters: downloadNextChapters,
+    refreshChapter: refreshChapter,
+    chapters: chapters,
+    resolveChapter: resolveChapter,
+    ownerKey: ownerKey,
+    coverUri: coverUri,
+    resolveDiscordArtwork: resolveDiscordArtwork,
+    origin: origin,
+  );
+
+  /// A recovery must never silently jump to a different chapter or profile.
+  MangaReaderRequest recoveringPosition(
+    MangaReaderRequest previous,
+    int index,
+    double offset,
+  ) {
+    if (sourceId != previous.sourceId ||
+        publicationId != previous.publicationId ||
+        chapterId != previous.chapterId ||
+        ownerKey != previous.ownerKey ||
+        origin != previous.origin ||
+        pages.length != previous.pages.length) {
+      throw StateError(
+        'Chapter identity or page order changed. Reopen it explicitly.',
+      );
+    }
+    // Adapters use stable page IDs, including for expiring opaque resources.
+    if (pages[index].id != previous.pages[index].id) {
+      throw StateError('The saved page is no longer identifiable.');
+    }
+    return atPosition(index, offset);
+  }
+
+  /// Explicit user action only; runtime capability, never serialized.
+  final Future<void> Function(int count)? downloadNextChapters;
+
   /// Protected profile digest, never a raw tracker/account identifier.
   final String? ownerKey;
 
   /// Header-free cover metadata only. Presence applies its own stricter URL
   /// policy and the user's title-sharing preference before any disclosure.
   final Uri? coverUri;
+
+  /// Runtime-only public cover projection; never persisted or used for pages.
+  final Future<String?> Function()? resolveDiscordArtwork;
 
   @override
   String toString() =>

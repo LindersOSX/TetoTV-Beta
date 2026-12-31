@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:anime_tv/core/diagnostics/aniyomi_failure_details.dart';
 
 import 'package:anime_tv/core/preferences/caption_language.dart';
 import 'package:anime_tv/core/preferences/playback_audio_preference.dart';
@@ -16,6 +17,8 @@ typedef AniyomiRuntimeRequestStarter =
 typedef AniyomiProviderDiagnostic = void Function(Map<String, Object?> fields);
 
 const _maximumAniyomiSearchQueries = 5;
+const aniyomiDiscoveryRuntimeLimit = Duration(seconds: 40);
+const _minimumRetryBudget = Duration(seconds: 8);
 
 /// Restricted anime adapter for the separately approved developer-mode runtime.
 /// No native code is loaded here. [request] must recheck developer opt-in and
@@ -30,7 +33,9 @@ class AniyomiWebProvider implements WebStreamingProvider {
     required this.request,
     this.startRequest,
     this.validateResultTarget = validatePublicNetworkTarget,
-    this.runtimeLimit = const Duration(seconds: 28),
+    this.runtimeLimit = aniyomiDiscoveryRuntimeLimit,
+    this.requiresLocalProxy = false,
+    this.apkSha256,
     this.preferredSubtitleLanguage = 'eng',
     this.preferredAudio = PlaybackAudioPreference.dub,
     this.preferredAudioLanguage = 'auto',
@@ -45,6 +50,20 @@ class AniyomiWebProvider implements WebStreamingProvider {
   final AniyomiRuntimeRequestStarter? startRequest;
   final Future<void> Function(Uri uri) validateResultTarget;
   final Duration runtimeLimit;
+
+  /// From the verified native APK descriptor, never repository metadata.
+  final bool requiresLocalProxy;
+  final String? apkSha256;
+
+  /// Exact approved binary/source identity. Missing legacy identity metadata
+  /// is deliberately not cacheable.
+  (String, String, String)? get capabilityIdentity {
+    final hash = apkSha256;
+    return hash != null && RegExp(r'^[a-f0-9]{64}$').hasMatch(hash)
+        ? (extensionId, sourceId, hash)
+        : null;
+  }
+
   final String preferredSubtitleLanguage;
   final PlaybackAudioPreference preferredAudio;
   final String preferredAudioLanguage;
@@ -69,6 +88,21 @@ class AniyomiWebProvider implements WebStreamingProvider {
         throw const FormatException('Invalid Aniyomi discovery identity.');
       }
       final budget = _DiscoveryBudget(runtimeLimit, cancellation);
+      if (requiresLocalProxy) {
+        // Native already disallows this APK's videos operation. Do not spend
+        // the entire search/episode budget on a known non-playable source.
+        const failure = AniyomiFailure(
+          'extension_local_proxy_required',
+          stage: 'source_videos',
+          cause: 'unsupported_capability',
+          capabilityCode: 'local_streaming_proxy',
+        );
+        trace.captureNativeFailure(failure);
+        throw AniyomiWebProviderFailure.fromNative(
+          operation: 'videos',
+          failure: failure,
+        );
+      }
       final titles = <String>[];
       final titleKeys = <String>{};
       for (final title in <String?>[
@@ -91,52 +125,66 @@ class AniyomiWebProvider implements WebStreamingProvider {
         String operation,
         Map<String, dynamic> arguments,
       ) async {
-        trace.beginOperation(operation);
-        budget.check();
-        late final Map<String, dynamic> result;
-        try {
-          final payload = <String, dynamic>{
-            'operation': operation,
-            'extensionId': extensionId,
-            'sourceId': sourceId,
-            // Native enforces an independent ten-second ceiling per
-            // operation. The longer workflow budget lets a slow search and
-            // details request finish sequentially while the stream picker is
-            // already displaying faster providers in the background.
-            'timeoutMs': budget.remaining.inMilliseconds.clamp(1, 10000),
-            ...arguments,
-          };
-          AniyomiRequestHandle? handle;
-          result = await budget.wait(
-            () {
-              handle = startRequest?.call(payload);
-              return handle?.result ?? request(payload);
-            },
-            cancelOperation: startRequest == null
-                ? null
-                : () => handle?.cancel() ?? Future.value(),
-          );
-        } on AniyomiFailure catch (failure) {
-          trace.captureNativeFailure(failure);
-          if (operation == 'search' &&
-              failure.code == 'extension_execution_failed' &&
-              failure.stage == 'source_search' &&
-              failure.cause == 'invalid_input' &&
-              failure.brokerFailure == null) {
-            // An extension can reject one alias while constructing its search
-            // request (for example, non-ASCII text in an ordinary HTTP header).
-            // Try another catalog alias, never a modified or repeated query.
-            // Broker, approval, capability and cancellation failures stay fatal.
-            throw _AniyomiSearchAliasFailure(failure);
+        while (true) {
+          trace.beginOperation(operation);
+          budget.check();
+          late final Map<String, dynamic> result;
+          try {
+            final payload = <String, dynamic>{
+              'operation': operation,
+              'extensionId': extensionId,
+              'sourceId': sourceId,
+              // Allow more time for catalog lookups, but never for extraction
+              // or beyond the one shared discovery deadline.
+              'timeoutMs': budget.remaining.inMilliseconds.clamp(
+                1,
+                aniyomiOperationBudgetLimitMs(operation),
+              ),
+              ...arguments,
+            };
+            AniyomiRequestHandle? handle;
+            result = await budget.wait(
+              () {
+                handle = startRequest?.call(payload);
+                return handle?.result ?? request(payload);
+              },
+              cancelOperation: startRequest == null
+                  ? null
+                  : () => handle?.cancel() ?? Future.value(),
+            );
+          } on AniyomiFailure catch (failure) {
+            trace.captureNativeFailure(failure);
+            if (trace.transientRetryCount == 0 &&
+                budget.remaining >= _minimumRetryBudget &&
+                _canRetryCatalogOperation(operation, failure)) {
+              // The gateway has already settled/cancelled the failed request.
+              // Retry only this lookup, once across the whole episode workflow.
+              trace.transientRetryCount++;
+              await budget.wait(
+                () => Future<void>.delayed(const Duration(milliseconds: 250)),
+              );
+              continue;
+            }
+            if (operation == 'search' &&
+                failure.code == 'extension_execution_failed' &&
+                failure.stage == 'source_search' &&
+                failure.cause == 'invalid_input' &&
+                failure.brokerFailure == null) {
+              // An extension can reject one alias while constructing its search
+              // request (for example, non-ASCII text in an ordinary HTTP header).
+              // Try another catalog alias, never a modified or repeated query.
+              // Broker, approval, capability and cancellation failures stay fatal.
+              throw _AniyomiSearchAliasFailure(failure);
+            }
+            throw AniyomiWebProviderFailure.fromNative(
+              operation: operation,
+              failure: failure,
+            );
           }
-          throw AniyomiWebProviderFailure.fromNative(
-            operation: operation,
-            failure: failure,
-          );
+          _checkResponse(result);
+          trace.captureSuccessfulOperation(operation, result);
+          return result;
         }
-        _checkResponse(result);
-        trace.captureSuccessfulOperation(operation, result);
-        return result;
       }
 
       // No fuzzy search, first-result, season-stripping, or ordinal fallback.
@@ -203,6 +251,8 @@ class AniyomiWebProvider implements WebStreamingProvider {
       final response = await call('details', {
         'url': selectedUrl,
         'title': selectedCandidate.item['title'],
+        if (selectedCandidate.item['fetchType'] == 'seasons')
+          'fetchType': 'seasons',
       });
       final rawDetails = response['item'];
       if (rawDetails is! Map) _invalidResponse();
@@ -283,6 +333,7 @@ class AniyomiWebProvider implements WebStreamingProvider {
         'targetSeason': ?requestedSeason,
       });
       final matching = <String, Map<String, dynamic>>{};
+      final labelMatches = <String, Map<String, dynamic>>{};
       final chapterItems = _items(episodes, 'chapters', maximum: 4096);
       trace.episodeCount = chapterItems.length;
       for (final chapter in chapterItems) {
@@ -294,18 +345,13 @@ class AniyomiWebProvider implements WebStreamingProvider {
           label: label,
           requestedEpisode: episode.episode,
           requestedSeason: requestedSeason,
-        );
-        final numberAssessment = assessEpisodeIdentityLabel(
-          label: label,
-          requestedEpisode: episode.episode,
+          allowSeasonRelativeBare: true,
         );
         final hasExactNumber =
             number is num && number.isFinite && number == episode.episode;
         final hasUsableDifferentNumber =
             number is num && number.isFinite && number > 0 && !hasExactNumber;
-        if (hasUsableDifferentNumber ||
-            assessment.isMismatch ||
-            numberAssessment.isMismatch) {
+        if (hasUsableDifferentNumber || assessment.isMismatch) {
           continue;
         }
         if (!hasExactNumber) {
@@ -313,10 +359,14 @@ class AniyomiWebProvider implements WebStreamingProvider {
           // its sentinel value and encode the episode only in the label.
           // Accept only an explicit season-aware label match; unknown labels
           // remain excluded and duplicate matches remain fail-closed below.
-          if (!numberAssessment.isMatch) continue;
-          trace.episodeLabelFallbackCount++;
+          if (assessment.isExactMatch) labelMatches[url] = chapter;
+          continue;
         }
         matching[url] = chapter;
+      }
+      if (matching.isEmpty) {
+        matching.addAll(labelMatches);
+        trace.episodeLabelFallbackCount += labelMatches.length;
       }
       trace.exactEpisodeMatchCount = matching.length;
       if (matching.length != 1) {
@@ -467,7 +517,14 @@ class AniyomiWebProvider implements WebStreamingProvider {
           audioCapability: audioCapability,
           audioLanguages: audioLanguages,
           matchedEpisodeNumber: episode.episode,
-          matchedSeasonNumber: requestedSeason,
+          matchedSeasonNumber:
+              usesSeasonContainer ||
+                  torrentContainerScopesRequestedSeason(
+                    selectedTitle,
+                    requestedSeason,
+                  )
+              ? requestedSeason
+              : null,
           matchedSeriesTitle: selectedTitle,
         );
         if (seen.add(webStreamPlaybackVariantKey(streamCandidate))) {
@@ -563,6 +620,34 @@ class AniyomiWebProvider implements WebStreamingProvider {
   }
 }
 
+bool _canRetryCatalogOperation(String operation, AniyomiFailure failure) {
+  if (!aniyomiCatalogOperations.contains(operation) ||
+      failure.capabilityCode != null ||
+      failure.cause == 'security_denied' ||
+      const {
+        'policy',
+        'invalid',
+        'unsupported',
+      }.contains(failure.brokerFailure)) {
+    return false;
+  }
+  final status = aniyomiDiagnosticHttpStatus(
+    failure.brokerStatusCode,
+    failure.brokerStatusClass,
+  );
+  // A refusal or rate limit is not transient retry permission.
+  if (status != null && status >= 400 && status < 500) return false;
+  if (failure.code == 'request_deadline_exceeded') return true;
+  return failure.code == 'extension_execution_failed' &&
+      (const {502, 503, 504}.contains(status) ||
+          (failure.brokerFailure == 'network' &&
+              const {
+                'network_timeout',
+                'network_connect',
+                'network_io',
+              }.contains(failure.brokerReason)));
+}
+
 /// Fixed, privacy-safe metadata for a native Aniyomi operation failure.
 ///
 /// Provider exception messages never cross the native boundary. The marker
@@ -573,6 +658,8 @@ class AniyomiWebProviderFailure implements Exception {
     required this.stage,
     required this.reason,
     this.requiresLocalProxy = false,
+    this.catalogOnly = false,
+    this.hint,
   });
 
   factory AniyomiWebProviderFailure.fromNative({
@@ -587,19 +674,62 @@ class AniyomiWebProviderFailure implements Exception {
       _ => 'runtime',
     },
     reason: _aniyomiFailureReason(failure),
-    requiresLocalProxy: failure.code == 'extension_local_proxy_required',
+    requiresLocalProxy:
+        failure.code == 'extension_local_proxy_required' ||
+        failure.capabilityCode == 'local_streaming_proxy',
+    catalogOnly: failure.capabilityCode == 'catalog_only',
+    hint: switch (failure.code) {
+      'worker_start_failed' ||
+      'worker_disconnected' ||
+      'worker_terminated' => aniyomiFailureMessageKey(
+        'The isolated extension worker stopped before returning results. Retry this source.',
+      ),
+      'invalid_or_revoked_extension_result'
+          when failure.stage == 'result_validation' =>
+        aniyomiFailureMessageKey(
+          'The extension returned data that failed validation. Check for an extension update.',
+        ),
+      _ => aniyomiProviderFailureHint(
+        statusCode: aniyomiDiagnosticHttpStatus(
+          failure.brokerStatusCode,
+          failure.brokerStatusClass,
+        ),
+        networkReason: failure.brokerReason,
+        capabilityCode: failure.capabilityCode,
+      ),
+    },
   );
 
   final String stage;
   final String reason;
   final bool requiresLocalProxy;
+  final bool catalogOnly;
+  final String? hint;
 
   @override
   String toString() {
     final message = requiresLocalProxy
-        ? 'This extension requires its own local streaming server, which '
-              'TetoTV does not support yet. Try another extension.'
-        : 'Aniyomi provider operation failed.';
+        ? aniyomiFailureMessageKey(
+            'This extension requires its own local streaming server, which '
+            'TetoTV does not support yet. Try another extension.',
+          )
+        : reason == 'timeout'
+        ? aniyomiFailureMessageKey(switch (stage) {
+            'search' =>
+              'Title search timed out. Retry this source or choose another.',
+            'title_matching' || 'episode_lookup' =>
+              'The title was found, but the episode lookup timed out. Retry this source.',
+            'stream_extraction' =>
+              'The episode was found, but stream extraction timed out. Retry this source.',
+            _ =>
+              'The source request timed out. Try again later or choose another source.',
+          })
+        : reason == 'empty_sources'
+        ? aniyomiFailureMessageKey(
+            'The episode was found, but no compatible stream was returned. Try another source.',
+          )
+        : hint ??
+              aniyomiFailureMessageKey('Aniyomi provider operation failed.');
     return '$message [stage=$stage; reason=$reason]';
   }
 }
@@ -627,12 +757,16 @@ String _aniyomiFailureReason(AniyomiFailure failure) {
     'invalid_request' => 'invalid_payload',
     'extension_result_too_large' => 'response_limit',
     'invalid_or_revoked_extension_result' => 'invalid_response',
+    'worker_start_failed' ||
+    'worker_disconnected' ||
+    'worker_terminated' => 'provider_error',
     _ when failure.cause == 'security_denied' => 'unsafe_target',
     'unsupported_extension_capability' ||
     'extension_local_proxy_required' ||
     'unsupported_extension_abi' ||
     'unsupported_api' => 'runtime_api',
-    _ when failure.cause == 'io' => 'network',
+    _ when failure.cause == 'io' || failure.cause == 'http_access_denied' =>
+      'network',
     _ when failure.cause == 'invalid_input' => 'invalid_response',
     _ => 'provider_error',
   };
@@ -770,6 +904,7 @@ final class _AniyomiProviderTrace {
 
   int titleAliasCount = 0;
   int searchQueryCount = 0;
+  int transientRetryCount = 0;
   int searchResultCount = 0;
   int exactTitleMatchCount = 0;
   int episodeCount = 0;
@@ -965,6 +1100,7 @@ final class _AniyomiProviderTrace {
         ..._resultCounts,
         ..._httpContext,
         'title_alias_count': titleAliasCount.clamp(0, 32),
+        'transient_retry_count': transientRetryCount.clamp(0, 1),
         'search_query_count': searchQueryCount.clamp(
           0,
           _maximumAniyomiSearchQueries,

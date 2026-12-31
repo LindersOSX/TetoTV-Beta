@@ -1,7 +1,8 @@
 import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:anime_tv/core/tv/desktop_back_navigation.dart';
+import 'package:anime_tv/core/tv/windows_gamepad_input.dart';
 
 /// Maps the Android TV remote's center button to Flutter's standard activate
 /// action. Arrow keys continue to use Flutter's directional focus traversal.
@@ -12,22 +13,26 @@ class TvShortcuts extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Shortcuts(
-      shortcuts: const <ShortcutActivator, Intent>{
-        SingleActivator(LogicalKeyboardKey.select): ActivateIntent(),
-        SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
-        SingleActivator(LogicalKeyboardKey.numpadEnter): ActivateIntent(),
-        SingleActivator(LogicalKeyboardKey.gameButtonA): ActivateIntent(),
-      },
-      child: Actions(
-        actions: <Type, Action<Intent>>{
-          DirectionalFocusIntent: CallbackAction<DirectionalFocusIntent>(
-            onInvoke: _moveFocusOrScroll,
-          ),
+    return WindowsGamepadScope(
+      child: Shortcuts(
+        shortcuts: const <ShortcutActivator, Intent>{
+          SingleActivator(LogicalKeyboardKey.select): ActivateIntent(),
+          SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+          SingleActivator(LogicalKeyboardKey.numpadEnter): ActivateIntent(),
+          SingleActivator(LogicalKeyboardKey.gameButtonA): ActivateIntent(),
         },
-        child: FocusTraversalGroup(
-          policy: ReadingOrderTraversalPolicy(),
-          child: child,
+        child: Actions(
+          actions: <Type, Action<Intent>>{
+            DirectionalFocusIntent: CallbackAction<DirectionalFocusIntent>(
+              onInvoke: _moveFocusOrScroll,
+            ),
+          },
+          child: DesktopBackNavigation(
+            child: FocusTraversalGroup(
+              policy: ReadingOrderTraversalPolicy(),
+              child: child,
+            ),
+          ),
         ),
       ),
     );
@@ -40,7 +45,8 @@ Object? _moveFocusOrScroll(DirectionalFocusIntent intent) {
   // accounts for directional bands and avoids jumping across the screen to a
   // barely closer row. Screens with intentional cross-column movement define
   // an explicit focus graph in their own key handler.
-  if (focus == null || _focusInDirectionIfMounted(focus, intent.direction)) {
+  if (focus == null ||
+      _focusInDirectionIfMounted(focus, intent.direction) != false) {
     return null;
   }
 
@@ -89,17 +95,38 @@ Object? _moveFocusOrScroll(DirectionalFocusIntent intent) {
   return null;
 }
 
-bool _focusInDirectionIfMounted(FocusNode focus, TraversalDirection direction) {
+/// false is a real traversal edge; null is transient/unavailable geometry and
+/// must not start scrolling as though the user had reached an edge.
+bool? _focusInDirectionIfMounted(
+  FocusNode focus,
+  TraversalDirection direction,
+) {
   final context = focus.context;
-  if (context == null || !context.mounted) return false;
-  if (FocusTraversalGroup.maybeOf(context) == null) return false;
+  if (context == null || !context.mounted) return null;
+  FocusTraversalPolicy? policy;
   try {
+    policy = FocusTraversalGroup.maybeOf(context);
+    if (policy == null) return null;
+    final renderObject = context.findRenderObject();
+    if (renderObject == null ||
+        !renderObject.attached ||
+        (renderObject is RenderBox && !renderObject.hasSize)) {
+      return null;
+    }
     return focus.focusInDirection(direction);
-  } on FlutterError {
-    // A focused route can be removed between the mounted/group checks above
-    // and Flutter resolving its traversal policy. Treat that frame as having
-    // no directional target; a later D-pad event will run against the new
-    // focus tree instead of surfacing a framework exception.
-    return false;
+  } catch (error) {
+    final unlaidBox = error is StateError
+        ? error.message.startsWith('RenderBox was not laid out:')
+        : error is AssertionError &&
+              error.message.toString().contains('RenderBox was not laid out:');
+    if (error is! FlutterError && !unlaidBox) rethrow;
+    // A route/keyboard transition can expose a newly attached candidate before
+    // layout, including a child queried by a clip's semantic bounds. Flutter
+    // throws an assertion in debug but StateError in release. Neither is an
+    // actual navigation edge. Clear stale policy history and leave focus/scroll
+    // alone until the new layout is ready; unrelated StateErrors still surface.
+    final scope = focus.nearestScope;
+    if (scope != null) policy?.invalidateScopeData(scope);
+    return null;
   }
 }

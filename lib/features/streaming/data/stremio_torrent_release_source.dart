@@ -4,6 +4,8 @@ import 'dart:typed_data';
 import 'package:anime_tv/features/marketplace/domain/addon_models.dart';
 import 'package:anime_tv/features/marketplace/data/public_https_dio.dart';
 import 'package:anime_tv/features/streaming/domain/stream_resolver.dart';
+import 'package:anime_tv/features/streaming/domain/episode_identity_guard.dart';
+import 'package:anime_tv/features/streaming/domain/release_audio_language.dart';
 import 'package:dio/dio.dart';
 
 /// Reads any Stremio-compatible stream add-on that returns torrent info hashes.
@@ -18,7 +20,14 @@ class StremioTorrentReleaseSource implements ReleaseSource {
     Dio? kitsuDio,
     Dio? cinemetaDio,
     Future<void> Function(Uri uri)? targetValidator,
+    CancelToken? cancelToken,
+    bool strictIdentity = false,
   }) : _manifestUri = _validateManifestUrl(manifestUrl),
+       // Keep transport-only options private without changing named callers.
+       // ignore: prefer_initializing_formals
+       _cancelToken = cancelToken,
+       // ignore: prefer_initializing_formals
+       _strictIdentity = strictIdentity,
        _targetValidator = targetValidator ?? validatePublicNetworkTarget,
        _addonDio =
            addonDio ??
@@ -68,51 +77,110 @@ class StremioTorrentReleaseSource implements ReleaseSource {
   final Dio _addonDio;
   final Dio _kitsuDio;
   final Dio _cinemetaDio;
+  final CancelToken? _cancelToken;
+  final bool _strictIdentity;
   final Future<void> Function(Uri uri) _targetValidator;
   final Map<int, String> _kitsuIds = {};
-  final Map<int, String> _imdbVideoIds = {};
+  final Map<(int, int, int?, String?), String> _imdbVideoIds = {};
   Future<_StremioStreamCapability>? _streamCapability;
   static const _maximumStreamResponseBytes = 2 * 1024 * 1024;
 
   @override
   String get id => 'stremio:${_manifestUri.host}${_manifestUri.path}';
 
+  void close() {
+    _addonDio.close(force: true);
+    _kitsuDio.close(force: true);
+    _cinemetaDio.close(force: true);
+  }
+
   @override
-  Future<List<ReleaseCandidate>> search(EpisodeReference episode) async {
+  Future<List<ReleaseCandidate>> search(EpisodeReference episode) =>
+      searchStreams(
+        episode,
+        // A route returning only explicit mismatches is not a successful
+        // search; let the next supported identifier route try the episode.
+        decode: (body, _, _) => parseStreams(body, sourceId: id)
+            .where(
+              (release) => !assessReleaseCandidateEpisodeIdentity(
+                episode,
+                release,
+              ).isMismatch,
+            )
+            .toList(growable: false),
+      );
+
+  /// Shares bounded transport and identity mapping with HTTP add-ons without
+  /// changing or routing their streams through the torrent/debrid model.
+  Future<List<T>> searchStreams<T>(
+    EpisodeReference episode, {
+    required List<T> Function(
+      Map<String, dynamic> body,
+      String type,
+      String videoId,
+    )
+    decode,
+  }) async {
     final capability = await (_streamCapability ??= _loadStreamCapability());
+    final movie = _strictIdentity && episode.format == 'MOVIE';
     Object? identifierError;
     var completedRequest = false;
     int? lastHttpStatus;
     Object? lastRequestError;
 
-    if (capability.acceptsPrefix('kitsu')) {
-      try {
-        final kitsuId = await _resolveKitsuId(episode);
-        final videoId = 'kitsu:$kitsuId:${episode.episode}';
-        final requests = <({String type, String videoId})>[];
-        if (capability.types.contains('anime')) {
-          requests.add((type: 'anime', videoId: videoId));
-        }
-        if (capability.types.contains('series')) {
-          requests.add((type: 'series', videoId: videoId));
-        }
-        final outcome = await _searchRoutes(requests);
-        if (outcome.releases.isNotEmpty) return outcome.releases;
-        completedRequest |= outcome.completedRequest;
-        lastHttpStatus = outcome.lastHttpStatus ?? lastHttpStatus;
-        lastRequestError = outcome.lastRequestError ?? lastRequestError;
-      } catch (error) {
-        identifierError = error;
-      }
+    final supportsKitsu =
+        capability.mightAccept('anime', 'kitsu:') ||
+        (!movie && capability.mightAccept('series', 'kitsu:'));
+    final supportsImdb = capability.mightAccept(
+      movie ? 'movie' : 'series',
+      'tt',
+    );
+    // A valid stream add-on can legitimately support a different content type.
+    // That is a no-match for this item, not evidence of a broken manifest.
+    if (!capability.hasCompatibleRoute) {
+      throw const StremioResponseException(StremioRequestStage.manifest);
+    }
+    if (!supportsKitsu && !supportsImdb) return const [];
+    // Keep the normal Kitsu-first route lazy, but use a known IMDb crosswalk
+    // before asking Kitsu to identify an unknown title.
+    final preferImdb =
+        catalogEpisodeSeriesId(episode, 'imdb') != null &&
+        catalogEpisodeSeriesId(episode, 'kitsu') == null;
+    Future<List<({String type, String videoId})>> kitsuRequests() async {
+      final kitsuId = await _resolveKitsuId(episode);
+      final videoId = 'kitsu:$kitsuId:${episode.episode}';
+      return [
+        if (capability.accepts('anime', videoId))
+          (type: 'anime', videoId: videoId),
+        if (!movie && capability.accepts('series', videoId))
+          (type: 'series', videoId: videoId),
+      ];
     }
 
-    // IMDb lookup is intentionally lazy: compatible Kitsu results do not
-    // disclose the title to another metadata service or pay its latency cost.
-    if (capability.types.contains('series') && capability.acceptsPrefix('tt')) {
+    Future<List<({String type, String videoId})>> imdbRequests() async => [
+      (
+        type: movie ? 'movie' : 'series',
+        videoId: movie
+            ? await _resolveImdbMovieId(episode)
+            : await _resolveImdbVideoId(episode),
+      ),
+    ];
+    for (final requests in [
+      if (supportsImdb && preferImdb) imdbRequests,
+      if (supportsKitsu) kitsuRequests,
+      if (supportsImdb && !preferImdb) imdbRequests,
+    ]) {
       try {
-        final outcome = await _searchRoutes([
-          (type: 'series', videoId: await _resolveImdbVideoId(episode)),
-        ]);
+        final routes = (await requests())
+            .where((route) => capability.accepts(route.type, route.videoId))
+            .toList(growable: false);
+        if (routes.isEmpty) {
+          // Explicit ID prefixes can exclude this title even though another
+          // title in the same namespace is supported. Do not send that ID.
+          completedRequest = true;
+          continue;
+        }
+        final outcome = await _searchRoutes<T>(routes, decode);
         if (outcome.releases.isNotEmpty) return outcome.releases;
         completedRequest |= outcome.completedRequest;
         lastHttpStatus = outcome.lastHttpStatus ?? lastHttpStatus;
@@ -124,9 +192,7 @@ class StremioTorrentReleaseSource implements ReleaseSource {
 
     if (completedRequest) return const [];
     if (lastHttpStatus != null) {
-      throw FormatException(
-        'The Stremio add-on could not load streams (HTTP $lastHttpStatus).',
-      );
+      throw StremioAddonHttpException(lastHttpStatus);
     }
     if (lastRequestError != null) throw lastRequestError;
     if (identifierError != null) throw identifierError;
@@ -135,33 +201,40 @@ class StremioTorrentReleaseSource implements ReleaseSource {
     );
   }
 
-  Future<_StremioRouteOutcome> _searchRoutes(
+  Future<_StremioRouteOutcome<T>> _searchRoutes<T>(
     List<({String type, String videoId})> requests,
+    List<T> Function(Map<String, dynamic>, String, String) decode,
   ) async {
     int? lastHttpStatus;
     Object? lastRequestError;
     var completedRequest = false;
     for (final request in requests) {
-      final streamUri = _manifestUri.resolve(
-        'stream/${request.type}/${Uri.encodeComponent(request.videoId)}.json',
-      );
+      final streamUri = _manifestUri
+          .resolve(
+            'stream/${request.type}/${Uri.encodeComponent(request.videoId)}.json',
+          )
+          .replace(
+            query: _strictIdentity && _manifestUri.hasQuery
+                ? _manifestUri.query
+                : null,
+          );
       try {
         final body = await _getAddonJson(streamUri, responseKind: 'stream');
+        final releases = decode(body, request.type, request.videoId);
         completedRequest = true;
-        final releases = parseStreams(body, sourceId: id);
         if (releases.isNotEmpty) {
-          return _StremioRouteOutcome(
+          return _StremioRouteOutcome<T>(
             releases: releases,
             completedRequest: true,
           );
         }
-      } on _StremioHttpException catch (error) {
+      } on StremioAddonHttpException catch (error) {
         lastHttpStatus = error.statusCode;
       } catch (error) {
         lastRequestError = error;
       }
     }
-    return _StremioRouteOutcome(
+    return _StremioRouteOutcome<T>(
       completedRequest: completedRequest,
       lastHttpStatus: lastHttpStatus,
       lastRequestError: lastRequestError,
@@ -169,17 +242,83 @@ class StremioTorrentReleaseSource implements ReleaseSource {
   }
 
   Future<String> _resolveImdbVideoId(EpisodeReference episode) async {
-    final cached = _imdbVideoIds[episode.anilistMediaId];
-    if (cached != null) {
-      return _withImdbEpisode(cached, episode.episode);
+    if (_strictIdentity &&
+        RegExp(
+          r'\b(?:part|cour)\s*\d+\b',
+          caseSensitive: false,
+        ).hasMatch([episode.title, ...episode.alternativeTitles].join(' '))) {
+      throw StateError('This split season needs an exact episode mapping.');
     }
+    final season = catalogSeasonNumber(episode);
+    final knownImdbId = catalogEpisodeSeriesId(episode, 'imdb');
+    final key = (episode.anilistMediaId, episode.episode, season, knownImdbId);
+    final cached = _imdbVideoIds[key];
+    if (cached != null) return cached;
+    final imdbId = knownImdbId ?? await _findImdbSeriesId(episode);
+    final metaBody = await _getCinemetaJson(
+      '/meta/series/${Uri.encodeComponent(imdbId)}.json',
+    );
+    final meta = metaBody['meta'];
+    final videos = meta is Map<String, dynamic> ? meta['videos'] : null;
+    if (videos is! List<dynamic>) {
+      throw StateError('IMDb metadata did not include episode information.');
+    }
+    final matching = videos
+        .whereType<Map<String, dynamic>>()
+        .where((video) {
+          final number = _intValue(video['episode']);
+          final videoSeason = _intValue(video['season']);
+          if (number != episode.episode ||
+              videoSeason == null ||
+              (season == null ? videoSeason <= 0 : videoSeason != season)) {
+            return false;
+          }
+          // Both parts of the returned record must agree. Do not construct a
+          // new ID from contradictory metadata or cache a guessed season.
+          return video['id'] == '$imdbId:$videoSeason:$number';
+        })
+        .where(
+          (video) =>
+              !_strictIdentity ||
+              (knownImdbId != null && season != null) ||
+              episode.year == null ||
+              _episodeYearDistance(video, episode.year) == 0,
+        )
+        .toList(growable: false);
+    if (matching.isEmpty) {
+      throw StateError(
+        'IMDb metadata did not include this season and episode.',
+      );
+    }
+    matching.sort(
+      (left, right) => _episodeYearDistance(
+        left,
+        episode.year,
+      ).compareTo(_episodeYearDistance(right, episode.year)),
+    );
+    final bestDistance = _episodeYearDistance(matching.first, episode.year);
+    final bestIds = matching
+        .where(
+          (video) => _episodeYearDistance(video, episode.year) == bestDistance,
+        )
+        .map((video) => video['id'] as String)
+        .toSet();
+    if (bestIds.length != 1) {
+      throw StateError('Could not verify this season and episode.');
+    }
+    if (_imdbVideoIds.length >= 128) {
+      _imdbVideoIds.remove(_imdbVideoIds.keys.first);
+    }
+    return _imdbVideoIds[key] = bestIds.single;
+  }
 
+  Future<String> _findImdbSeriesId(EpisodeReference episode) async {
     final queries = <String>[
       episode.title,
       ...episode.alternativeTitles,
     ].where((value) => value.trim().isNotEmpty).take(3);
     final targets = queries.map(_normalizeTitle).toSet();
-    Map<String, dynamic>? best;
+    final bestIds = <String>{};
     var bestScore = -1;
     for (final query in queries) {
       final body = await _getCinemetaJson(
@@ -189,8 +328,8 @@ class StremioTorrentReleaseSource implements ReleaseSource {
       if (metas is! List<dynamic>) continue;
       for (final value in metas) {
         if (value is! Map<String, dynamic>) continue;
-        final id = value['id']?.toString() ?? '';
-        if (!RegExp(r'^tt\d+$').hasMatch(id)) continue;
+        final id = normalizedEpisodeSeriesId('imdb', value['id']);
+        if (id == null) continue;
         final title = _normalizeTitle(value['name']?.toString() ?? '');
         var score = targets.contains(title) ? 1000 : 0;
         if (score == 0 &&
@@ -204,61 +343,55 @@ class StremioTorrentReleaseSource implements ReleaseSource {
           score += 100;
         }
         if (score > bestScore) {
-          best = value;
+          bestIds.clear();
           bestScore = score;
         }
+        if (score == bestScore) bestIds.add(id);
       }
       if (bestScore >= 1100) break;
     }
-    final imdbId = best?['id']?.toString();
-    if (imdbId == null || bestScore < 700) {
+    if (bestIds.length != 1 || bestScore < (_strictIdentity ? 1000 : 700)) {
       throw StateError('Could not match this title to an IMDb series ID.');
     }
 
-    final metaBody = await _getCinemetaJson(
-      '/meta/series/${Uri.encodeComponent(imdbId)}.json',
-    );
-    final meta = metaBody['meta'];
-    final videos = meta is Map<String, dynamic> ? meta['videos'] : null;
-    if (videos is! List<dynamic>) {
-      throw StateError('IMDb metadata did not include episode information.');
-    }
-    final matching = videos
-        .whereType<Map<String, dynamic>>()
-        .where((video) => _intValue(video['episode']) == episode.episode)
-        .where((video) => (_intValue(video['season']) ?? 0) > 0)
-        .toList(growable: false);
-    if (matching.isEmpty) {
-      throw StateError('IMDb metadata did not include this episode.');
-    }
-    matching.sort((left, right) {
-      final leftDistance = _episodeYearDistance(left, episode.year);
-      final rightDistance = _episodeYearDistance(right, episode.year);
-      final year = leftDistance.compareTo(rightDistance);
-      if (year != 0) return year;
-      return (_intValue(left['season']) ?? 999).compareTo(
-        _intValue(right['season']) ?? 999,
-      );
-    });
-    final selectedId = matching.first['id']?.toString();
-    final match = selectedId == null
-        ? null
-        : RegExp(r'^(tt\d+):(\d+):(\d+)$').firstMatch(selectedId);
-    if (match == null) {
-      throw StateError('IMDb metadata returned an invalid episode ID.');
-    }
-    final seriesAndSeason = '${match.group(1)}:${match.group(2)}';
-    _imdbVideoIds[episode.anilistMediaId] = seriesAndSeason;
-    return _withImdbEpisode(seriesAndSeason, episode.episode);
+    return bestIds.single;
   }
 
-  String _withImdbEpisode(String seriesAndSeason, int episode) =>
-      '$seriesAndSeason:$episode';
+  Future<String> _resolveImdbMovieId(EpisodeReference episode) async {
+    final known = catalogEpisodeSeriesId(episode, 'imdb');
+    if (known != null) return known;
+    final targets = [
+      episode.title,
+      ...episode.alternativeTitles,
+    ].where((title) => title.trim().isNotEmpty).take(3).toList();
+    final names = targets.map(_normalizeTitle).toSet();
+    final matches = <String>{};
+    for (final title in targets) {
+      final body = await _getCinemetaJson(
+        '/catalog/movie/top/search=${Uri.encodeComponent(title)}.json',
+      );
+      for (final item in body['metas'] as List? ?? const []) {
+        if (item is! Map) continue;
+        final id = item['id']?.toString() ?? '';
+        if (RegExp(r'^tt\d+$').hasMatch(id) &&
+            names.contains(_normalizeTitle('${item['name']}')) &&
+            (episode.year == null ||
+                _releaseYears(item['releaseInfo']).contains(episode.year))) {
+          matches.add(id);
+        }
+      }
+    }
+    if (matches.length != 1) {
+      throw StateError('Could not verify this movie identity.');
+    }
+    return matches.single;
+  }
 
   Future<Map<String, dynamic>> _getCinemetaJson(String path) async {
     final uri = Uri.parse('https://v3-cinemeta.strem.io').resolve(path);
     final response = await _cinemetaDio.getUri<dynamic>(
       uri,
+      cancelToken: _cancelToken,
       options: Options(
         followRedirects: false,
         responseType: ResponseType.stream,
@@ -268,14 +401,33 @@ class StremioTorrentReleaseSource implements ReleaseSource {
     );
     final status = response.statusCode ?? 500;
     if (status >= 300) {
-      throw FormatException('IMDb metadata lookup failed (HTTP $status).');
+      throw StremioResponseException(
+        StremioRequestStage.metadata,
+        reason: 'http_$status',
+      );
     }
-    return _boundedStreamResponse(response.data);
+    try {
+      return await _boundedStreamResponse(response.data);
+    } on FormatException {
+      throw const StremioResponseException(StremioRequestStage.metadata);
+    }
   }
 
   Future<_StremioStreamCapability> _loadStreamCapability() async {
     final body = await _getAddonJson(_manifestUri, responseKind: 'manifest');
+    if (_strictIdentity &&
+        body['behaviorHints'] is Map &&
+        (body['behaviorHints'] as Map)['configurationRequired'] == true) {
+      throw const StremioResponseException(StremioRequestStage.manifest);
+    }
     return _StremioStreamCapability.fromManifest(body);
+  }
+
+  Future<void> validateManifest() async {
+    final capability = await (_streamCapability ??= _loadStreamCapability());
+    if (!capability.hasCompatibleRoute) {
+      throw const StremioResponseException(StremioRequestStage.manifest);
+    }
   }
 
   Future<Map<String, dynamic>> _getAddonJson(
@@ -285,6 +437,7 @@ class StremioTorrentReleaseSource implements ReleaseSource {
     await _targetValidator(uri);
     final response = await _addonDio.getUri<dynamic>(
       uri,
+      cancelToken: _cancelToken,
       options: Options(
         followRedirects: false,
         responseType: ResponseType.stream,
@@ -294,24 +447,46 @@ class StremioTorrentReleaseSource implements ReleaseSource {
     );
     final status = response.statusCode ?? 500;
     if (status >= 300 && status < 400) {
-      throw const FormatException(
-        'Torrent source redirects are not accepted. Enter its final public HTTPS manifest URL.',
+      throw StremioResponseException(
+        responseKind == 'manifest'
+            ? StremioRequestStage.manifest
+            : StremioRequestStage.stream,
       );
     }
-    if (status >= 400) throw _StremioHttpException(status);
+    if (status >= 400) {
+      throw StremioAddonHttpException(
+        status,
+        stage: responseKind == 'manifest'
+            ? StremioRequestStage.manifest
+            : StremioRequestStage.stream,
+      );
+    }
     final declaredLength = int.tryParse(
       response.headers.value('content-length') ?? '',
     );
     if (declaredLength != null &&
         declaredLength > _maximumStreamResponseBytes) {
-      throw FormatException(
-        'The Stremio add-on returned an oversized $responseKind response.',
+      throw StremioResponseException(
+        responseKind == 'manifest'
+            ? StremioRequestStage.manifest
+            : StremioRequestStage.stream,
+        reason: 'response_limit',
       );
     }
-    return _boundedStreamResponse(response.data);
+    try {
+      return await _boundedStreamResponse(response.data);
+    } on FormatException {
+      throw StremioResponseException(
+        responseKind == 'manifest'
+            ? StremioRequestStage.manifest
+            : StremioRequestStage.stream,
+      );
+    }
   }
 
   Future<String> _resolveKitsuId(EpisodeReference episode) async {
+    final known = catalogEpisodeSeriesId(episode, 'kitsu');
+    if (known != null) return known;
     final cached = _kitsuIds[episode.anilistMediaId];
     if (cached != null) return cached;
 
@@ -319,6 +494,7 @@ class StremioTorrentReleaseSource implements ReleaseSource {
       try {
         final response = await _kitsuDio.get<dynamic>(
           '/mappings',
+          cancelToken: _cancelToken,
           queryParameters: {
             'filter[externalSite]': 'myanimelist/anime',
             'filter[externalId]': episode.malMediaId.toString(),
@@ -328,13 +504,15 @@ class StremioTorrentReleaseSource implements ReleaseSource {
         final body = response.data;
         if (body is Map<String, dynamic>) {
           final data = body['data'];
-          if (data is List<dynamic> && data.isNotEmpty) {
-            final first = data.first;
+          if (data is List<dynamic> && data.length == 1) {
+            final first = data.single;
             if (first is Map<String, dynamic>) {
               final item = first['relationships']?['item']?['data'];
               if (item is Map<String, dynamic>) {
-                final id = item['id']?.toString();
-                if (id != null && id.isNotEmpty) {
+                final id = normalizedEpisodeSeriesId('kitsu', item['id']);
+                if (id != null &&
+                    (item['type'] == 'anime' ||
+                        (!_strictIdentity && item['type'] == null))) {
                   _kitsuIds[episode.anilistMediaId] = id;
                   return id;
                 }
@@ -358,25 +536,38 @@ class StremioTorrentReleaseSource implements ReleaseSource {
     for (final query in queries.take(3)) {
       final response = await _kitsuDio.get<dynamic>(
         '/anime',
+        cancelToken: _cancelToken,
         queryParameters: {'filter[text]': query, 'page[limit]': 10},
       );
       final body = response.data;
       if (body is! Map<String, dynamic>) continue;
       final data = body['data'];
       if (data is! List<dynamic>) continue;
+      final exactIds = <String>{};
       for (final value in data) {
         if (value is! Map<String, dynamic>) continue;
+        if (_strictIdentity && episode.year != null) {
+          final attributes = value['attributes'];
+          final started = attributes is Map
+              ? DateTime.tryParse('${attributes['startDate']}')
+              : null;
+          if (started == null || started.year != episode.year) continue;
+        }
         final score = _titleScore(value, targets);
+        if (_strictIdentity && score >= 1000) exactIds.add('${value['id']}');
         if (score > bestScore) {
           best = value;
           bestScore = score;
         }
       }
+      if (_strictIdentity && exactIds.length > 1) {
+        throw StateError('Ambiguous anime identity.');
+      }
       if (bestScore >= 1000) break;
     }
 
-    final kitsuId = best?['id']?.toString();
-    if (kitsuId == null || kitsuId.isEmpty || bestScore < 700) {
+    final kitsuId = normalizedEpisodeSeriesId('kitsu', best?['id']);
+    if (kitsuId == null || bestScore < (_strictIdentity ? 1000 : 700)) {
       throw StateError('Could not match this title to a Kitsu anime ID.');
     }
     _kitsuIds[episode.anilistMediaId] = kitsuId;
@@ -420,7 +611,9 @@ class StremioTorrentReleaseSource implements ReleaseSource {
           0;
       final size = _sizeMatch(searchable);
       final provider = _firstMatch(RegExp(r'⚙️\s*([^\r\n]+)'), searchable);
+      final audioLanguages = releaseAudioLanguagesFromLabel(searchable);
       final isDubbed =
+          audioLanguages.any((language) => language != 'jpn') ||
           lower.contains('dubbed') ||
           RegExp(r'(^|[^a-z0-9])dub([^a-z0-9]|$)').hasMatch(lower) ||
           RegExp(r'\b(?:eng|english)\s+audio\b').hasMatch(lower) ||
@@ -461,8 +654,13 @@ class StremioTorrentReleaseSource implements ReleaseSource {
           sizeLabel: size,
           provider: provider,
           isDubbed: isDubbed,
+          audioLanguages: audioLanguages,
           hasSubtitles: hasSubtitles,
           isHdr: lower.contains('hdr') || lower.contains('dolby vision'),
+          providerEpisodeIdentity: providerEpisodeIdentityFromWire(
+            value['episodeIdentity'],
+          ),
+          episodeFileNameHint: boundedEpisodeFileNameHint(filename),
         ),
       );
     }
@@ -587,66 +785,95 @@ class StremioTorrentReleaseSource implements ReleaseSource {
 }
 
 class _StremioStreamCapability {
-  const _StremioStreamCapability({
-    required this.types,
-    required this.idPrefixes,
-  });
+  const _StremioStreamCapability(this.resources);
 
   factory _StremioStreamCapability.fromManifest(Map<String, dynamic> body) {
     final manifestTypes = _stringSet(body['types']);
     final manifestPrefixes = _stringSet(body['idPrefixes']);
     final resources = body['resources'];
     if (resources is! List<dynamic>) {
-      throw const FormatException(
-        'The Torrent source manifest does not declare stream resources.',
-      );
+      throw const StremioResponseException(StremioRequestStage.manifest);
     }
-    for (final resource in resources) {
+    final declarations = <({Set<String> types, Set<String> idPrefixes})>[];
+    for (final resource in resources.take(64)) {
       if (resource is String && resource.toLowerCase() == 'stream') {
-        return _StremioStreamCapability(
-          types: manifestTypes,
-          idPrefixes: manifestPrefixes,
-        );
+        declarations.add((types: manifestTypes, idPrefixes: manifestPrefixes));
       }
       if (resource is Map &&
           resource['name']?.toString().toLowerCase() == 'stream') {
         final resourceTypes = _stringSet(resource['types']);
         final resourcePrefixes = _stringSet(resource['idPrefixes']);
-        return _StremioStreamCapability(
-          types: resourceTypes.isEmpty ? manifestTypes : resourceTypes,
-          idPrefixes: resourcePrefixes.isEmpty
-              ? manifestPrefixes
-              : resourcePrefixes,
-        );
+        // An object resource's omitted/empty idPrefixes means all IDs; only
+        // string resources inherit the global restriction (Stremio protocol).
+        declarations.add((
+          types: resource.containsKey('types') ? resourceTypes : manifestTypes,
+          idPrefixes: resourcePrefixes,
+        ));
       }
     }
-    throw const FormatException(
-      'The Torrent source manifest does not declare a stream resource.',
-    );
+    if (declarations.isEmpty) {
+      throw const StremioResponseException(StremioRequestStage.manifest);
+    }
+    return _StremioStreamCapability(List.unmodifiable(declarations));
   }
 
-  final Set<String> types;
-  final Set<String> idPrefixes;
+  final List<({Set<String> types, Set<String> idPrefixes})> resources;
 
-  bool acceptsPrefix(String prefix) =>
-      idPrefixes.isEmpty || idPrefixes.any(prefix.startsWith);
+  bool mightAccept(String type, String namespace) => resources.any(
+    (resource) =>
+        resource.types.contains(type) &&
+        (resource.idPrefixes.isEmpty ||
+            resource.idPrefixes.any(
+              (prefix) =>
+                  namespace.startsWith(prefix) || prefix.startsWith(namespace),
+            )),
+  );
+
+  bool accepts(String type, String videoId) => resources.any(
+    (resource) =>
+        resource.types.contains(type) &&
+        (resource.idPrefixes.isEmpty ||
+            resource.idPrefixes.any(videoId.startsWith)),
+  );
+
+  bool get hasCompatibleRoute =>
+      mightAccept('anime', 'kitsu:') ||
+      mightAccept('series', 'kitsu:') ||
+      mightAccept('series', 'tt') ||
+      mightAccept('movie', 'tt');
 
   static Set<String> _stringSet(Object? value) {
     if (value is! List<dynamic>) return const {};
     return value
-        .map((item) => item.toString().trim().toLowerCase())
+        .whereType<String>()
+        .take(64)
+        .map((item) => item.trim().toLowerCase())
         .where((item) => item.isNotEmpty)
         .toSet();
   }
 }
 
-class _StremioHttpException implements Exception {
-  const _StremioHttpException(this.statusCode);
+class StremioAddonHttpException extends FormatException {
+  StremioAddonHttpException(
+    this.statusCode, {
+    this.stage = StremioRequestStage.stream,
+  }) : super('The Stremio add-on request failed (HTTP $statusCode).');
 
   final int statusCode;
+  final StremioRequestStage stage;
 }
 
-class _StremioRouteOutcome {
+enum StremioRequestStage { manifest, metadata, stream }
+
+/// Fixed technical evidence only; never copy a personal manifest or body.
+class StremioResponseException extends FormatException {
+  const StremioResponseException(this.stage, {this.reason = 'invalid_response'})
+    : super('The stream add-on response could not be used.');
+  final StremioRequestStage stage;
+  final String reason;
+}
+
+class _StremioRouteOutcome<T> {
   const _StremioRouteOutcome({
     this.releases = const [],
     required this.completedRequest,
@@ -654,7 +881,7 @@ class _StremioRouteOutcome {
     this.lastRequestError,
   });
 
-  final List<ReleaseCandidate> releases;
+  final List<T> releases;
   final bool completedRequest;
   final int? lastHttpStatus;
   final Object? lastRequestError;

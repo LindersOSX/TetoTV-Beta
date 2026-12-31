@@ -5,6 +5,22 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   test(
+    'notification highlights retain full sentences without exposing metadata',
+    () {
+      final sentence =
+          '${List.filled(15, 'Improved caption positioning and update notifications.').join(' ')} Complete ending.';
+      final notes =
+          '## Highlights\n- $sentence\n<!-- tetotv-android-version-code: 410085 -->\n## Verification\n- Internal build details.';
+      expect(customerReleaseHighlights(notes, truncateItems: false), [
+        sentence,
+      ]);
+      expect(
+        customerReleaseHighlights(notes).single.length,
+        lessThan(sentence.length),
+      );
+    },
+  );
+  test(
     'authored customer copy keeps technical and machine details off the screen',
     () {
       final notes = File('docs/RELEASE_NOTES_2.0.74.md').readAsStringSync();

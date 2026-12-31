@@ -81,9 +81,13 @@ class RealDebridStreamResolver implements StreamResolver {
           final file = selectEpisodeFile(
             info.files,
             episode.episode,
-            requestedSeason: catalogSeasonNumber(episode),
+            requestedSeason: torrentCandidateRequestedSeason(
+              episode,
+              selectedRelease,
+            ),
             requestedAbsoluteEpisode: absoluteEpisodeNumber(episode),
             requestedSpecial: episodeReferenceIsSpecial(episode),
+            requestedMovie: episodeReferenceIsMovie(episode),
             containerLabel: selectedRelease.releaseName,
             requireNumberingSchemeEvidence:
                 episodeReferenceHasUnresolvedSequelNumbering(episode),
@@ -124,9 +128,13 @@ class RealDebridStreamResolver implements StreamResolver {
       final episodeFile = selectEpisodeFile(
         info.files,
         episode.episode,
-        requestedSeason: catalogSeasonNumber(episode),
+        requestedSeason: torrentCandidateRequestedSeason(
+          episode,
+          selectedRelease,
+        ),
         requestedAbsoluteEpisode: absoluteEpisodeNumber(episode),
         requestedSpecial: episodeReferenceIsSpecial(episode),
+        requestedMovie: episodeReferenceIsMovie(episode),
         containerLabel: selectedRelease.releaseName,
         requireNumberingSchemeEvidence:
             episodeReferenceHasUnresolvedSequelNumbering(episode),
@@ -135,9 +143,13 @@ class RealDebridStreamResolver implements StreamResolver {
       final link = selectEpisodeDownloadLink(
         info,
         episode.episode,
-        requestedSeason: catalogSeasonNumber(episode),
+        requestedSeason: torrentCandidateRequestedSeason(
+          episode,
+          selectedRelease,
+        ),
         requestedAbsoluteEpisode: absoluteEpisodeNumber(episode),
         requestedSpecial: episodeReferenceIsSpecial(episode),
+        requestedMovie: episodeReferenceIsMovie(episode),
         containerLabel: selectedRelease.releaseName,
         requireNumberingSchemeEvidence:
             episodeReferenceHasUnresolvedSequelNumbering(episode),
@@ -210,6 +222,7 @@ String selectEpisodeDownloadLink(
   int? requestedSeason,
   int? requestedAbsoluteEpisode,
   bool requestedSpecial = false,
+  bool requestedMovie = false,
   String? containerLabel,
   bool requireNumberingSchemeEvidence = false,
   int? preferredFileIndex,
@@ -223,6 +236,7 @@ String selectEpisodeDownloadLink(
     requestedSeason: requestedSeason,
     requestedAbsoluteEpisode: requestedAbsoluteEpisode,
     requestedSpecial: requestedSpecial,
+    requestedMovie: requestedMovie,
     containerLabel: containerLabel,
     requireNumberingSchemeEvidence: requireNumberingSchemeEvidence,
     preferredFileIndex: preferredFileIndex,
@@ -258,6 +272,7 @@ RealDebridTorrentFile selectEpisodeFile(
   int? requestedSeason,
   int? requestedAbsoluteEpisode,
   bool requestedSpecial = false,
+  bool requestedMovie = false,
   String? containerLabel,
   bool requireNumberingSchemeEvidence = false,
   int? preferredFileIndex,
@@ -274,6 +289,7 @@ RealDebridTorrentFile selectEpisodeFile(
     requestedSeason: requestedSeason,
     requestedAbsoluteEpisode: requestedAbsoluteEpisode,
     requestedSpecial: requestedSpecial,
+    requestedMovie: requestedMovie,
     containerLabel: containerLabel,
     requireNumberingSchemeEvidence: requireNumberingSchemeEvidence,
     preferredFileIndex: preferredFileIndex,

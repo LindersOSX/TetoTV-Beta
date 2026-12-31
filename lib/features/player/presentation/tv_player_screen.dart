@@ -1,4 +1,17 @@
+import 'package:anime_tv/features/player/application/playback_compatibility_feedback.dart';
+import 'package:anime_tv/features/player/application/player_smoothness_policy.dart';
+import 'package:anime_tv/core/widgets/teto_dialog.dart';
 import 'dart:async';
+import 'dart:ui' show KeyEventDeviceType;
+import 'package:anime_tv/core/desktop/desktop_workflow_scope.dart';
+import 'package:anime_tv/core/desktop/desktop_shortcuts.dart';
+import 'package:anime_tv/core/desktop/desktop_window_controls.dart';
+import 'package:anime_tv/features/player/presentation/desktop_player_tools.dart';
+import 'package:anime_tv/features/player/presentation/desktop_mini_player_chrome.dart';
+import 'package:anime_tv/features/player/presentation/player_surface_interactions.dart';
+import 'package:anime_tv/core/preferences/caption_position.dart';
+import 'package:anime_tv/core/preferences/saved_caption_settings.dart';
+import 'package:anime_tv/features/settings/domain/scoped_caption_settings.dart';
 
 import 'package:anime_tv/core/localization/teto_localizations.dart';
 import 'package:anime_tv/core/localization/app_language.dart';
@@ -8,17 +21,34 @@ import 'package:anime_tv/core/diagnostics/playback_diagnostic_recorder.dart';
 import 'package:anime_tv/core/diagnostics/playback_performance_monitor.dart';
 import 'package:anime_tv/core/diagnostics/playback_session_diagnostics.dart';
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
+import 'package:anime_tv/core/platform/platform_capabilities.dart';
+import 'package:anime_tv/core/platform/windows_desktop_bridge.dart';
+import 'package:anime_tv/core/widgets/teto_compact_menu.dart';
+import 'desktop_playback_shortcuts.dart';
 import 'package:anime_tv/core/preferences/caption_language.dart';
+import 'package:anime_tv/core/preferences/caption_track_preference.dart';
 import 'package:anime_tv/core/preferences/playback_audio_preference.dart';
 import 'package:anime_tv/core/storage/storage_providers.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
+import 'package:anime_tv/core/theme/teto_ui_tokens.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/features/player/application/audio_track_selector.dart';
 import 'package:anime_tv/features/player/application/external_player_proxy_lease_keeper.dart';
+import 'package:anime_tv/core/platform/windows_lifecycle.dart';
+import 'package:anime_tv/features/downloads/data/offline_download_locations.dart';
 import 'package:anime_tv/features/player/application/library_playback_session.dart';
 import 'package:anime_tv/features/player/application/media3_platform_player.dart';
 import 'package:anime_tv/features/player/application/playback_audio_diagnostics.dart';
+import 'package:anime_tv/core/preferences/title_language_preference.dart';
+import 'package:anime_tv/features/player/application/playback_tracking_policy.dart';
+import 'package:anime_tv/features/player/application/player_teardown_cleanup.dart';
+import 'package:anime_tv/features/player/application/player_startup_play_gate.dart';
+import 'package:anime_tv/features/player/application/player_caption_style.dart';
+import 'package:anime_tv/features/player/application/player_resume_policy.dart';
+import 'package:anime_tv/features/player/application/player_track_updates.dart';
+import 'package:anime_tv/features/player/application/caption_preview_capture.dart';
 import 'package:anime_tv/features/catalog/application/filler_episode_providers.dart';
 import 'package:anime_tv/features/catalog/domain/filler_episode_lookup.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
@@ -29,13 +59,21 @@ import 'package:anime_tv/features/player/application/next_episode_prewarm_policy
 import 'package:anime_tv/features/player/application/skip_segment_service.dart';
 import 'package:anime_tv/features/player/data/aniskip_cache_store.dart';
 import 'package:anime_tv/features/player/domain/library_playback_request.dart';
+import 'package:anime_tv/features/player/domain/playback_presence_metadata.dart';
+import 'package:anime_tv/features/player/domain/playback_presence_presentation.dart';
 import 'package:anime_tv/features/player/presentation/filler_skip_notification.dart';
 import 'package:anime_tv/features/player/presentation/media3_video_surface.dart';
 import 'package:anime_tv/features/player/presentation/player_control_overlay.dart';
+import 'package:anime_tv/features/player/presentation/player_resolution_badge.dart';
+import 'package:anime_tv/features/player/presentation/player_caption_picker.dart';
+import 'package:anime_tv/features/player/presentation/player_audio_picker.dart';
+import 'package:anime_tv/features/player/presentation/player_failure_message.dart';
 import 'package:anime_tv/features/player/presentation/player_failover_coordinator.dart';
 import 'package:anime_tv/features/player/presentation/player_failover_notification.dart';
 import 'package:anime_tv/features/player/presentation/player_paused_metadata_overlay.dart';
+import 'package:anime_tv/features/player/presentation/player_playback_error_panel.dart';
 import 'package:anime_tv/features/player/presentation/player_presentation_palette.dart';
+import 'package:anime_tv/features/player/presentation/player_route_exit.dart';
 import 'package:anime_tv/features/player/presentation/player_stream_source_picker.dart';
 import 'package:anime_tv/features/player/presentation/teto_player_chrome.dart';
 import 'package:anime_tv/features/player/presentation/watch_party_player_status.dart';
@@ -46,6 +84,7 @@ import 'package:anime_tv/features/marketplace/data/web_playback_proxy.dart';
 import 'package:anime_tv/features/marketplace/domain/addon_models.dart';
 import 'package:anime_tv/features/settings/application/display_preferences_controller.dart';
 import 'package:anime_tv/features/settings/application/settings_preferences_controller.dart';
+import 'package:anime_tv/features/settings/presentation/caption_studio_screen.dart';
 import 'package:anime_tv/features/streaming/application/debrid_resolver_factory.dart';
 import 'package:anime_tv/features/streaming/application/debrid_token_service.dart';
 import 'package:anime_tv/features/streaming/application/next_episode_preparation_controller.dart';
@@ -67,6 +106,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:anime_tv/features/catalog/application/catalog_providers.dart';
+import 'package:anime_tv/features/player/application/playback_presence_artwork_provider.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 // media_kit_video has no public Android surface-detach API. The concrete
@@ -78,9 +118,9 @@ import 'package:media_kit_video/src/video_controller/android_video_controller/an
 const tetoTvVideoControllerConfiguration = VideoControllerConfiguration(
   enableHardwareAcceleration: true,
   // Start on MediaCodec because Android TV devices consistently render it
-  // more smoothly than libmpv's auto-safe probing path. TetoTV's decoded-
-  // format and frame-drop watchdogs still move incompatible streams to the
-  // software decoder automatically.
+  // more smoothly than libmpv's auto-safe probing path. Decoded-format checks
+  // still correct software-only profiles; rendering loss instead recovers to
+  // a more compatible source, rather than forcing heavy 4K software decoding.
   vo: 'gpu',
   hwdec: 'mediacodec',
   androidAttachSurfaceAfterVideoParameters: true,
@@ -91,6 +131,10 @@ const tetoTvVideoControllerConfiguration = VideoControllerConfiguration(
 // forever. New mutations are already closed before either drain begins.
 const _playerMutationReleaseTimeout = Duration(seconds: 5);
 const _playerSubscriptionCancelTimeout = Duration(seconds: 1);
+const _playerExitPauseTimeout = Duration(seconds: 1);
+const _playerStopReleaseTimeout = Duration(seconds: 2);
+const _playerPersistenceCleanupTimeout = Duration(seconds: 2);
+const _playerPlatformCleanupTimeout = Duration(seconds: 2);
 
 enum PlaybackDecoderMode { hardwareSafe, hardwareDirect, software }
 
@@ -122,6 +166,19 @@ bool useBuiltInMedia3({
     !isWeb &&
     platform == TargetPlatform.android &&
     preference == PreferredPlayer.media3;
+
+/// The AFTKRT Fire TV has produced green/corrupt 2160p HEVC output through
+/// Media3's SurfaceView while the same stream renders with MPV. Keep Media3's
+/// TextureView path on that device until the firmware's SurfaceView output can
+/// be validated. Other devices retain the viewer's rendering preference.
+bool media3SurfaceViewForDevice({
+  required bool requested,
+  required String manufacturer,
+  required String model,
+}) =>
+    requested &&
+    !(manufacturer.toLowerCase() == 'amazon' &&
+        model.toLowerCase() == 'aftkrt');
 
 /// Decides whether a sidecar registered by a provider or private library may
 /// remain selected after the viewer's saved caption intent is reapplied.
@@ -158,14 +215,20 @@ bool playerMediaOpenCanCommit({
     expectedRevision == activeRevision &&
     identical(expectedStream, activeStream);
 
-String _mpvColor(Color color) =>
-    '#${color.toARGB32().toRadixString(16).padLeft(8, '0').toUpperCase()}';
-
 typedef _PlaybackMenuResult = ({String type, Object value});
 
-String hwdecForPlaybackMode(PlaybackDecoderMode mode) => switch (mode) {
-  PlaybackDecoderMode.hardwareSafe => 'mediacodec',
-  PlaybackDecoderMode.hardwareDirect => 'mediacodec',
+String hwdecForPlaybackMode(
+  PlaybackDecoderMode mode, {
+  TargetPlatform? platform,
+}) => switch (mode) {
+  PlaybackDecoderMode.hardwareSafe =>
+    (platform ?? defaultTargetPlatform) == TargetPlatform.android
+        ? 'mediacodec'
+        : 'auto-safe',
+  PlaybackDecoderMode.hardwareDirect =>
+    (platform ?? defaultTargetPlatform) == TargetPlatform.android
+        ? 'mediacodec'
+        : 'auto',
   PlaybackDecoderMode.software => 'no',
 };
 
@@ -200,10 +263,9 @@ bool isH264TenBitVideoProfile({
 }
 
 bool resumeSeekNeedsRetry(Duration target, Duration actual) =>
-    target > const Duration(seconds: 15) &&
-    actual + const Duration(seconds: 5) < target;
+    !playerResumeSeekVerified(target: target, actual: actual);
 
-/// Keeps an inherited checkpoint authoritative until MPV actually reaches it.
+/// Keeps a checkpoint authoritative until the active engine actually reaches it.
 /// A decoder or host can fail while ordinary playback has already advanced
 /// several seconds; recovery must not mistake that progress for a successful
 /// resume seek and silently restart far behind the saved checkpoint.
@@ -239,7 +301,11 @@ bool playerResumeTargetReached({
   required Duration target,
   required Duration actual,
   Duration tolerance = const Duration(seconds: 2),
-}) => actual + tolerance >= target;
+}) => playerResumeSeekVerified(
+  target: target,
+  actual: actual,
+  tolerance: tolerance,
+);
 
 /// Detects the terminal jump some network demuxers emit when a response ends
 /// early. In that failure mode MPV reports both position and duration as the
@@ -292,16 +358,9 @@ bool shouldFailOverPrematureNetworkCompletion({
 /// Media3, independently of whether the source is web or debrid-backed.
 bool preferMpvForInitialStream(StreamReady stream) => true;
 
-/// Provisional scene-preview seeks are safe only when every byte is already on
-/// the device. Seeking a web, debrid, torrent, Plex, or Jellyfin stream while a
-/// thumb is still moving can leave multiple HTTP ranges active and exhaust a
-/// provider/proxy request budget. Network playback therefore seeks once, when
-/// the viewer releases the thumb or D-pad key.
-bool supportsProvisionalSeekPreview(StreamReady stream) {
-  if (stream.isDownloaded) return true;
-  final scheme = stream.uri.scheme.toLowerCase();
-  return scheme == 'file' || scheme == 'content';
-}
+/// Scrubbing shows the target time only. Commit one seek when the thumb or
+/// D-pad key is released; never decode/capture provisional thumbnail frames.
+bool supportsProvisionalSeekPreview(StreamReady stream) => false;
 
 typedef ExternalPlayerTarget = ({Uri? uri, String? localPath});
 
@@ -313,7 +372,11 @@ typedef ExternalPlayerTarget = ({Uri? uri, String? localPath});
 /// and verifies the canonical path again before granting temporary read
 /// access through FileProvider.
 ExternalPlayerTarget? externalPlayerTargetForStream(StreamReady stream) {
-  if (stream.isDirectTorrent || stream.headers.isNotEmpty) return null;
+  if (stream.isDirectTorrent ||
+      stream.headers.isNotEmpty ||
+      (stream.providerId?.startsWith('http-addon:') ?? false)) {
+    return null;
+  }
   final uri = stream.uri;
   if (uri.userInfo.isNotEmpty || uri.hasFragment) return null;
   final mediaType = stream.mediaContentType
@@ -341,7 +404,9 @@ ExternalPlayerTarget? externalPlayerTargetForStream(StreamReady stream) {
       return uri.authority.isEmpty ? null : (uri: uri, localPath: null);
     case 'file':
       if (!stream.isDownloaded || uri.hasQuery) return null;
-      final path = uri.path;
+      final path = PlatformCapabilities.windows
+          ? uri.toFilePath(windows: true)
+          : uri.path;
       return _isTetoOfflineDownloadPath(path)
           ? (uri: null, localPath: path)
           : null;
@@ -386,6 +451,14 @@ bool configuredExternalPlayerEligible({
 
 bool _isTetoOfflineDownloadPath(String path) {
   final normalized = path.replaceAll('\\', '/');
+  if (PlatformCapabilities.windows &&
+      OfflineDownloadLocations.instance.roots.values.any(
+        (root) => normalized.toLowerCase().startsWith(
+          '${root.replaceAll('\\', '/').toLowerCase()}/',
+        ),
+      )) {
+    return true;
+  }
   return normalized.isNotEmpty &&
       RegExp(r'(^|/)offline_downloads/[^/]+').hasMatch(normalized);
 }
@@ -861,13 +934,16 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       _uiLocalizations.text(source, arguments);
 
   late final Player _player;
+  double _lastDesktopVolume = 100;
   VideoController? _controller;
   late final bool _usesMedia3;
-  late final bool _media3SurfaceViewEnabled;
+  late bool _media3SurfaceViewEnabled;
+  Future<void>? _media3SurfaceCompatibility;
   Media3PlatformPlayer? _media3Player;
   String get _engineKey => _usesMedia3 ? 'media3' : 'mpv';
   String get _engineLabel => _usesMedia3 ? 'Media3 (Built in)' : 'MPV';
   late final TetoTvDatabase _database;
+  late TitleLanguagePreference _checkpointTitlePreference;
   late final AniSkipClient _aniSkipClient;
   late final PlaybackDiagnosticSessionRecorder _playbackDiagnostics;
   late final PlaybackPerformanceMonitor _playbackPerformance;
@@ -905,10 +981,18 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
   StreamSubscription<Tracks>? _tracksSubscription;
   StreamSubscription<String>? _errorSubscription;
   bool _controlsVisible = true;
+  bool _desktopVolumeDragging = false;
+  int _skipHudInteractionVersion = 0;
   bool _progressScrubActive = false;
   int _hudAutoHideHoldCount = 0;
   int _positionEventGeneration = 0;
   bool _progressHandled = false;
+  bool _watchingHandled = false;
+  bool _watchingSyncInFlight = false;
+  Future<void>? _watchingSyncFuture;
+  DateTime? _watchingRetryAfter;
+  bool _trackingTargetMissingReported = false;
+  DateTime? _progressRetryAfter;
   bool _completionHandled = false;
   bool _libraryCompletionThresholdHandled = false;
   final PlayerHandoffGate _episodeHandoff = PlayerHandoffGate();
@@ -920,9 +1004,16 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
   bool _mediaOpenInProgress = false;
   int _mediaOpenVerifications = 0;
   int _mediaOpenRevision = 0;
+  final PlayerStartupPlayGate _startupPlay = PlayerStartupPlayGate();
   bool _preferredSubtitleSelected = false;
   String? _trackMessage;
   String? _playbackError;
+  bool _playbackErrorDismissed = false;
+  bool _retryInProgress = false;
+  bool _audioPickerOpen = false;
+
+  bool get _playbackErrorVisible =>
+      _playbackError != null && !_playbackErrorDismissed;
   StreamSubscription<void>? _completedSubscription;
   List<SkipSegment> _skips = const [];
   Timer? _skipLoadTimer;
@@ -942,12 +1033,14 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
   bool _softwareFallbackUsed = false;
   bool _changingDecoder = false;
   String? _media3DecoderSwitchError;
+  String? _media3OpenError;
   int _watchdogAttempts = 0;
-  int _lastDroppedFrames = 0;
-  int _highDropSamples = 0;
+  final _smoothnessPolicy = PlayerSmoothnessPolicy();
+  final _smoothnessClock = Stopwatch()..start();
   bool _checkingPerformance = false;
   bool _checkingDecodedVideo = false;
   bool _playbackPersistenceReady = false;
+  bool _watchPartyStreamOpened = false;
   PlaybackDecoderMode _decoderMode = PlaybackDecoderMode.hardwareSafe;
   BoxFit _videoFit = BoxFit.contain;
   double _playbackRate = 1;
@@ -981,26 +1074,40 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
   CatalogEpisodeMetadata? _pausedHudEpisodeMetadata;
   int _pausedHudMetadataGeneration = 0;
   StreamSubscription<MediaAction>? _mediaActionSubscription;
+  StreamSubscription<Uri>? _desktopSubtitleSubscription;
+  StreamSubscription<MethodCall>? _desktopWorkflowSubscription;
+  DesktopMiniPlayerController? _desktopMiniController;
   SeriesPlaybackPreferences _seriesPreferences =
       const SeriesPlaybackPreferences();
   bool _seriesPreferencesReady = false;
   PlaybackAudioPreference _audioPreference = PlaybackAudioPreference.dub;
   late PlaybackAudioPreference? _requestedAudio;
-  Uint8List? _seekPreview;
-  Duration? _seekPreviewPosition;
-  Timer? _seekPreviewTimer;
   Duration? _queuedSeekTarget;
-  bool _queuedSeekCapturePreview = false;
-  int _queuedSeekGeneration = 0;
   Completer<void>? _seekDrainCompleter;
-  final Set<Future<void>> _trickplayOperations = <Future<void>>{};
-  int _trickplayGeneration = 0;
   Future<VerifiedSkipSeekResult>? _skipSeekOperation;
   bool _skipInProgress = false;
   int _seekBackSeconds = 10;
   int _seekForwardSeconds = 10;
   Color _captionTextColor = Colors.white;
   Color _captionBackgroundColor = Colors.transparent;
+  Color _captionOutlineColor = Colors.black;
+  double _captionOutlineWidth = 2.5;
+  CaptionPosition _captionPosition = const CaptionPosition();
+  bool _captionPickerOpen = false;
+
+  PlayerCaptionStyle get _captionStyle => PlayerCaptionStyle(
+    textSize: _subtitleSize,
+    textColor: _captionTextColor.toARGB32(),
+    backgroundColor:
+        (_highContrastSubtitles
+                ? const Color(0xDD000000)
+                : _captionBackgroundColor)
+            .toARGB32(),
+    outlineColor: _captionOutlineColor.toARGB32(),
+    outlineWidth: _captionOutlineWidth,
+    position: _captionPosition,
+    fallbackPosition: _subtitlePosition,
+  );
   final PlayerSkipAutoFocusGate _skipAutoFocusGate = PlayerSkipAutoFocusGate();
   final Set<String> _consumedSkipSegments = {};
   final Set<String> _suppressedAutomaticSkipSegments = {};
@@ -1017,7 +1124,9 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
   bool _routePopScheduled = false;
   bool _libraryStartupFailureExitScheduled = false;
   Duration? _pendingHandoffPosition;
-  final PlayerReleaseCoordinator _handoffRelease = PlayerReleaseCoordinator();
+  final PlayerReleaseCoordinator _handoffRelease = PlayerReleaseCoordinator(
+    waitTimeout: const Duration(seconds: 12),
+  );
   final Set<Future<void>> _playerMutationOperations = <Future<void>>{};
   Future<void> _mediaOpenQueue = Future<void>.value();
   Duration? _pendingInheritedResume;
@@ -1063,6 +1172,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     seriesPreferenceSet: _seriesPreferences.audioPreferenceSet,
   );
   bool get _animeFeaturesEnabled => widget.libraryPlayback == null;
+  void Function()? _removeWindowsLifecycle;
   ExternalPlayerTarget? get _externalPlayerTarget {
     if (_watchPartyActive ||
         !ref.read(settingsPreferencesProvider).externalPlayerEnabled ||
@@ -1119,6 +1229,45 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         maxLength: 1600,
       ) ??
       '';
+
+  PlaybackPresencePresentation? _resolvedPresencePresentation;
+  ProviderSubscription<AsyncValue<PlaybackPresencePresentation?>>?
+  _presencePresentationSubscription;
+  int _presencePresentationGeneration = 0;
+
+  String? get _mediaSessionArtworkUrl =>
+      _resolvedPresencePresentation?.artworkUrl ??
+      nonEmptyPlaybackArtwork(widget.coverImageUrl) ??
+      nonEmptyPlaybackArtwork(widget.launch.episode.coverImageUrl);
+
+  void _listenForPresenceArtwork() {
+    final generation = ++_presencePresentationGeneration;
+    _presencePresentationSubscription?.close();
+    _resolvedPresencePresentation = null;
+    final request = widget.libraryPlayback?.request;
+    _presencePresentationSubscription = ref.listenManual(
+      playbackPresencePresentationProvider((
+        catalogMediaId: _animeFeaturesEnabled
+            ? widget.anilistMediaId ?? widget.launch.episode.anilistMediaId
+            : null,
+        libraryRequest: request,
+      )),
+      (_, next) {
+        final presentation = next.asData?.value;
+        if (!mounted ||
+            generation != _presencePresentationGeneration ||
+            _engineHandoffInProgress ||
+            _playerReleasedForHandoff ||
+            presentation == null ||
+            presentation == _resolvedPresencePresentation) {
+          return;
+        }
+        _resolvedPresencePresentation = presentation;
+        unawaited(_updateMediaSession(force: true));
+      },
+      fireImmediately: true,
+    );
+  }
 
   Future<void> _loadPausedHudMetadata() async {
     final mediaId = _catalogAnilistMediaId;
@@ -1338,15 +1487,25 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
   Future<void> _bootstrapPlayback() async {
     Duration? resume = widget.initialPosition;
     try {
-      final appearance = ref.read(settingsPreferencesProvider);
+      var appearance = ref.read(settingsPreferencesProvider);
       _audioPreference = appearance.preferredAudio;
       _seekBackSeconds = appearance.seekBackSeconds;
       _seekForwardSeconds = appearance.seekForwardSeconds;
       _captionTextColor = Color(appearance.captionTextColor);
       _captionBackgroundColor = Color(appearance.captionBackgroundColor);
+      _captionOutlineColor = Color(appearance.captionOutlineColor);
+      _captionOutlineWidth = appearance.captionOutlineWidth;
+      _captionPosition = appearance.captionPosition;
+      _subtitleSize = appearance.captionTextSize;
       if (_catalogAnilistMediaId case final mediaId?) {
         _seriesPreferences = await _database.seriesPreferences(mediaId);
         _seriesPreferencesReady = true;
+        appearance = effectiveCaptionSettings(appearance, _seriesPreferences);
+        _captionTextColor = Color(appearance.captionTextColor);
+        _captionBackgroundColor = Color(appearance.captionBackgroundColor);
+        _captionOutlineColor = Color(appearance.captionOutlineColor);
+        _captionOutlineWidth = appearance.captionOutlineWidth;
+        _captionPosition = appearance.captionPosition;
         if (_seriesPreferences.audioPreferenceSet) {
           _audioPreference =
               playbackAudioPreferenceForLanguage(
@@ -1367,9 +1526,9 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
           'fill' => BoxFit.fill,
           _ => BoxFit.contain,
         };
-        _subtitleSize = _seriesPreferences.subtitleSize == 34
-            ? appearance.captionTextSize
-            : _seriesPreferences.subtitleSize;
+        // Appearance has one owner: Caption Studio. Legacy per-show size
+        // snapshots must not silently shadow a newly applied global value.
+        _subtitleSize = appearance.captionTextSize;
         _subtitlePosition = _seriesPreferences.subtitlePosition;
         _subtitleDelayMs = _seriesPreferences.subtitleDelayMs;
         _audioDelayMs = _seriesPreferences.audioDelayMs;
@@ -1387,6 +1546,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
               checkpoint.position > const Duration(seconds: 15) &&
               checkpoint.progress < .95) {
             resume = checkpoint.position;
+            _pendingInheritedResume = resume;
           }
         }
       }
@@ -1398,6 +1558,9 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       }
       _applyCaptionDefaultForRelease(_currentRelease);
       _watchPartyPlayback.updateRequestedAudio(_effectiveAudioPreference);
+      if (_media3SurfaceCompatibility case final compatibility?) {
+        await compatibility;
+      }
       if (!mounted || _engineHandoffInProgress) return;
       if (await _openConfiguredDefaultPlayer(appearance, resume: resume)) {
         return;
@@ -1433,6 +1596,12 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       }
     } finally {
       _playbackPersistenceReady = true;
+      // The initial position/duration callbacks can arrive while persistence
+      // is still guarded. Publish the newly ready sample explicitly so a
+      // Watch Party host does not remain invisible until the next player tick.
+      if (mounted && !_engineHandoffInProgress) {
+        _publishWatchPartyPlayback();
+      }
     }
   }
 
@@ -1444,11 +1613,14 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       platform: defaultTargetPlatform,
       isWeb: kIsWeb,
     );
-    // Rendering is fixed for this playback session. Settings changes apply on
-    // the next open, without recreating a playing surface or affecting MPV.
+    // Settings changes apply on the next open. Resolve the known device
+    // compatibility choice before the first Media3 source is opened.
     _media3SurfaceViewEnabled =
         _usesMedia3 &&
         ref.read(settingsPreferencesProvider).media3SurfaceViewEnabled;
+    if (_media3SurfaceViewEnabled) {
+      _media3SurfaceCompatibility = _applyMedia3DeviceSurfaceCompatibility();
+    }
     final initialParty = ref.read(watchPartyControllerProvider);
     _watchPartyStatus = watchPartyPlayerStatus(initialParty);
     _watchPartyActive = initialParty.isActive;
@@ -1472,7 +1644,6 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       final activityChanged = active != _watchPartyActive;
       if (locked) {
         _hiddenHudDpadSeek.cancel();
-        _trickplayGeneration++;
       }
       setState(() {
         _watchPartyStatus = status;
@@ -1481,11 +1652,10 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         _guestControlsLocked = locked;
         if (locked) {
           _queuedSeekTarget = null;
-          _queuedSeekCapturePreview = false;
-          _queuedSeekGeneration = 0;
         }
       });
       if (activityChanged) {
+        if (active) _startupPlay.cancel();
         if (active && _playbackRate != 1) {
           unawaited(_resetPlaybackRateForWatchParty());
         }
@@ -1506,6 +1676,10 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     // Final checkpoints and preferences are written during State.dispose,
     // after Riverpod has invalidated ConsumerState.ref.
     _database = ref.read(tetoTvDatabaseProvider);
+    _checkpointTitlePreference = ref.read(titleLanguagePreferenceProvider);
+    ref.listenManual(titleLanguagePreferenceProvider, (_, next) {
+      _checkpointTitlePreference = next;
+    });
     _aniSkipClient = AniSkipClient(
       cacheStore: TetoTvAniSkipCacheStore(_database),
     );
@@ -1515,7 +1689,18 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     _prewarmSettingsKey = NextEpisodePrewarmSettingsKey.fromSettings(
       ref.read(settingsPreferencesProvider),
     );
-    ref.listenManual(settingsPreferencesProvider, (_, next) {
+    ref.listenManual(settingsPreferencesProvider, (previous, next) {
+      if (previous != null &&
+          (previous.captionTextSize != next.captionTextSize ||
+              previous.captionTextColor != next.captionTextColor ||
+              previous.captionBackgroundColor != next.captionBackgroundColor ||
+              previous.captionOutlineColor != next.captionOutlineColor ||
+              previous.captionOutlineWidth != next.captionOutlineWidth ||
+              previous.captionPosition != next.captionPosition)) {
+        _syncCaptionAppearance(
+          effectiveCaptionSettings(next, _seriesPreferences),
+        );
+      }
       final key = NextEpisodePrewarmSettingsKey.fromSettings(next);
       if (key == _prewarmSettingsKey) return;
       _prewarmSettingsKey = key;
@@ -1564,6 +1749,12 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
               ));
     // Inject the Android backend into the same state/stream contract. MPV is
     // never initialized when the viewer explicitly selects built-in Media3.
+    unawaited(
+      AndroidTvBridge.instance.recordPlayerCrashPhase(
+        media3: _usesMedia3,
+        phase: PlayerCrashPhase.initializing,
+      ),
+    );
     if (_usesMedia3) _media3Player = Media3PlatformPlayer();
     _player = Player(
       platformPlayer: _media3Player,
@@ -1580,9 +1771,15 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     if (!_usesMedia3) {
       _controller = VideoController(
         _player,
-        configuration: tetoTvVideoControllerConfiguration,
+        configuration: PlatformCapabilities.android
+            ? tetoTvVideoControllerConfiguration
+            : const VideoControllerConfiguration(
+                enableHardwareAcceleration: true,
+                hwdec: 'auto-safe',
+              ),
       );
     }
+    _listenForPresenceArtwork();
     _performanceInForeground =
         WidgetsBinding.instance.lifecycleState == null ||
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
@@ -1612,12 +1809,12 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       }),
       pause: () => _trackPlayerMutation(() async {
         if (_playerReleasedForHandoff) return;
+        _startupPlay.cancel();
         await _player.pause();
       }),
       seekTo: (position) => _trackPlayerMutation(() async {
         if (_playerReleasedForHandoff) return;
         _pendingInheritedResume = null;
-        _trickplayGeneration++;
         await _seekWithPerformanceDiagnostics(position, userInitiated: false);
         _recordCommittedSeek(position);
       }),
@@ -1626,6 +1823,10 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       ..bind(
         _watchPartyRouteHandoffOwner,
         () => _prepareForEngineHandoff(_effectiveHandoffPosition()),
+        onReleasedPlayerAbandoned: () async {
+          if (!mounted || !_playerReleasedForHandoff) return;
+          await _popPlayerRouteAfterHandoff(Navigator.of(context));
+        },
       );
     _progressSubscription = _player.stream.position.listen(_onPosition);
     _durationSubscription = _player.stream.duration.listen((duration) {
@@ -1643,13 +1844,22 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         _media3DecoderSwitchError = message;
         return;
       }
+      if (_usesMedia3 &&
+          (_mediaOpenInProgress || _mediaOpenVerifications > 0)) {
+        // Preserve asynchronous codec-init failures for the current open's
+        // verification. Starting another source here would race that open;
+        // discarding the error would wait for a no-frame timeout instead.
+        _media3OpenError = message;
+        return;
+      }
       // Reopening MPV can briefly replay the error which caused the reopen.
       // The in-flight mutation owns that result; starting source failover at
       // the same time races two opens against one native player.
       if (_changingDecoder ||
           _mediaOpenInProgress ||
           _mediaOpenVerifications > 0 ||
-          _engineHandoffInProgress) {
+          _engineHandoffInProgress ||
+          _playbackError != null) {
         return;
       }
       // Plex/Jellyfin can replace an unsupported audio or video codec with a
@@ -1702,6 +1912,8 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       if (_usesMedia3 && _changingDecoder) return;
       _playbackPerformance.markVideoParametersAvailable();
       _videoFrameSeen = true;
+      unawaited(_confirmMpvStartupPlay());
+      _maybeSyncWatching();
       if (!_reportedPlaybackSuccess) {
         _reportedPlaybackSuccess = true;
         unawaited(_recordEngineSuccess());
@@ -1744,7 +1956,19 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     _playingSubscription = _player.stream.playing.listen((playing) {
       final wasPlaying = _lastPlayerPlaying;
       _lastPlayerPlaying = playing;
+      if (playing && !_playerHasStartedPlayback) {
+        unawaited(
+          AndroidTvBridge.instance.recordPlayerCrashPhase(
+            media3: _usesMedia3,
+            phase: PlayerCrashPhase.playing,
+          ),
+        );
+      }
       if (playing) _playerHasStartedPlayback = true;
+      _maybeSyncWatching();
+      if (playing && _watchPartyActive && !_videoFrameSeen) {
+        _startVideoWatchdog();
+      }
       if (mounted && wasPlaying && !playing && !_engineHandoffInProgress) {
         // A paused player keeps its HUD available so the episode synopsis can
         // be read. It can still be dismissed immediately with Back or a tap.
@@ -1760,10 +1984,56 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     });
     _bufferingSubscription = _player.stream.buffering.listen((_) {
       _playbackPerformance.stateChanged();
+      _maybeSyncWatching();
     });
     _mediaActionSubscription = AndroidTvBridge.instance.mediaActions.listen(
       _handleMediaAction,
     );
+    if (PlatformCapabilities.windows) {
+      _desktopMiniController = ref.read(desktopMiniPlayerProvider.notifier);
+      _desktopSubtitleSubscription = desktopSubtitleDrops.stream.listen((
+        uri,
+      ) async {
+        if (!mounted ||
+            _engineHandoffInProgress ||
+            _playbackErrorVisible ||
+            ModalRoute.of(context)?.isCurrent != true) {
+          return;
+        }
+        try {
+          await _player.setSubtitleTrack(
+            SubtitleTrack.uri(uri.toString(), title: 'Local subtitles'),
+          );
+          if (mounted) _showTrackMessage(_tr('Local subtitles loaded'));
+        } catch (_) {
+          if (mounted) {
+            _showTrackMessage(_tr('This subtitle file could not be loaded.'));
+          }
+        }
+      });
+      _desktopWorkflowSubscription = WindowsDesktopBridge.events.listen((
+        event,
+      ) {
+        if (event.method == 'windowHiddenToTray' && !_engineHandoffInProgress) {
+          unawaited(_player.pause().catchError((Object _) {}));
+          unawaited(
+            _persistPlayback(
+              _effectiveHandoffPosition(),
+              force: true,
+            ).catchError((Object _) {}),
+          );
+        }
+      });
+      _removeWindowsLifecycle = WindowsLifecycle.instance.register(
+        onClose: () => _prepareForEngineHandoff(_effectiveHandoffPosition()),
+        onSuspend: () async {
+          if (_engineHandoffInProgress || _playerReleasedForHandoff) return;
+          _startupPlay.cancel();
+          await _player.pause();
+          await _persistPlayback(_effectiveHandoffPosition(), force: true);
+        },
+      );
+    }
     unawaited(_bootstrapPlayback());
     if (_skipSegmentFeaturesEnabled) {
       _scheduleSkipSegmentLoad(_player.state.duration);
@@ -1785,8 +2055,39 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     });
   }
 
+  Future<void> _applyMedia3DeviceSurfaceCompatibility() async {
+    try {
+      final profile = await AndroidTvBridge.instance.getDeviceProfile().timeout(
+        const Duration(seconds: 2),
+      );
+      if (!mounted || !_media3SurfaceViewEnabled) return;
+      final enabled = media3SurfaceViewForDevice(
+        requested: _media3SurfaceViewEnabled,
+        manufacturer: profile.manufacturer,
+        model: profile.model,
+      );
+      if (!enabled) setState(() => _media3SurfaceViewEnabled = false);
+    } catch (_) {
+      // Keep the selected rendering mode if the device bridge is unavailable.
+    }
+  }
+
   bool get _canApplyTrackSelection =>
       mounted && !_engineHandoffInProgress && !_playerReleasedForHandoff;
+
+  @override
+  void didUpdateWidget(covariant MpvTvPlayerScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.launch.episode != widget.launch.episode ||
+        oldWidget.libraryPlayback?.request != widget.libraryPlayback?.request) {
+      // A reused route must not keep another episode's resolved part/cover or
+      // accept its late lookup after a new file has been selected.
+      _listenForPresenceArtwork();
+      if (_canApplyTrackSelection) {
+        unawaited(_updateMediaSession(force: true));
+      }
+    }
+  }
 
   @override
   void didChangeDependencies() {
@@ -1810,6 +2111,15 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _performanceInForeground = state == AppLifecycleState.resumed;
+    // Android can briefly become inactive during startup focus/display changes.
+    // Suspend confirmation there; only a real background transition cancels it.
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _startupPlay.cancel();
+    } else if (_performanceInForeground) {
+      unawaited(_confirmMpvStartupPlay());
+    }
     _playbackPerformance.stateChanged();
     if (!_performanceInForeground) unawaited(_playbackPerformance.flush());
   }
@@ -1831,6 +2141,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     Duration position, {
     bool userInitiated = true,
   }) async {
+    _smoothnessPolicy.reset();
     _performanceSeekDepth++;
     _playbackPerformance.noteSeek(userInitiated: userInitiated);
     try {
@@ -1933,10 +2244,6 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     );
     // A failed engine command must remain retryable on the next track snapshot.
     _preferredAudioSelected = matchesPreference;
-    _showTrackMessage(
-      'Preferred audio: '
-      '${preferred.title ?? preferred.language ?? _effectiveAudioPreference.displayName}',
-    );
   }
 
   Future<void> _applyPreferredSubtitle(
@@ -1962,37 +2269,16 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       return;
     }
     final language = _seriesPreferences.subtitleLanguage.toLowerCase();
-    final matches =
-        tracks.subtitle
-            .where((track) => track.id != 'auto' && track.id != 'no')
-            .where(
-              (track) =>
-                  playerTrackLanguageScore(
-                    language: track.language,
-                    title: track.title,
-                    preferredLanguage: language,
-                    subtitle: true,
-                  ) >
-                  0,
-            )
-            .toList(growable: false)
-          ..sort(
-            (a, b) =>
-                playerTrackLanguageScore(
-                  language: b.language,
-                  title: b.title,
-                  preferredLanguage: language,
-                  subtitle: true,
-                ).compareTo(
-                  playerTrackLanguageScore(
-                    language: a.language,
-                    title: a.title,
-                    preferredLanguage: language,
-                    subtitle: true,
-                  ),
-                ),
-          );
-    final preferred = matches.firstOrNull;
+    final trackPreference =
+        _seriesPreferences.captionScope == CaptionPreferenceScope.series &&
+            _seriesPreferences.subtitlePreferenceSet
+        ? _seriesPreferences.subtitleTrackPreference
+        : CaptionTrackPreference.automatic;
+    final preferred = preferredPlayerCaptionTrack(
+      tracks.subtitle,
+      language: language,
+      preference: trackPreference,
+    );
     if (preferred == null) {
       // A container default in another language is not the viewer's saved
       // caption choice. Disable it for this episode, but deliberately leave
@@ -2006,15 +2292,25 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     }
     if (!_canApplyTrackSelection) return;
     if (mediaRevision != _mediaOpenRevision || _mediaOpenInProgress) return;
-    await _player.setSubtitleTrack(preferred);
+    if (_player.state.track.subtitle.id != preferred.id) {
+      await _player.setSubtitleTrack(preferred);
+      if (_canApplyTrackSelection && mediaRevision == _mediaOpenRevision) {
+        _recordCaptionPreferenceDiagnostic(
+          'restored',
+          selected: captionTrackPreferenceForTitle(preferred.title),
+        );
+      }
+    }
     if (mediaRevision != _mediaOpenRevision ||
         _mediaOpenInProgress ||
         !_canApplyTrackSelection) {
       return;
     }
-    // Keep this retryable if libmpv rejected the command while its demuxer was
-    // still publishing tracks.
-    _preferredSubtitleSelected = true;
+    // Keep a same-language fallback retryable when the requested signs/SDH
+    // track has not arrived yet. Never replace the saved role with a fallback.
+    _preferredSubtitleSelected =
+        trackPreference == CaptionTrackPreference.automatic ||
+        captionTrackPreferenceForTitle(preferred.title) == trackPreference;
   }
 
   Future<void> _selectPreferredTracks(
@@ -2043,8 +2339,23 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
   }
 
   void _applyCaptionDefaultForRelease(ReleaseCandidate release) {
+    if (_catalogAnilistMediaId == null ||
+        _seriesPreferences.captionScope == CaptionPreferenceScope.global) {
+      _seriesPreferences = _seriesPreferences.copyWith(
+        subtitlePreferenceSet: false,
+      );
+    } else if (_seriesPreferences.captionSettings case final saved?) {
+      _seriesPreferences = _seriesPreferences.copyWith(
+        subtitlePreferenceSet: saved.mode != 'automatic',
+        subtitleLanguage: saved.language,
+        subtitleEnabled: saved.mode != 'disabled',
+      );
+    }
     if (_seriesPreferences.subtitlePreferenceSet) return;
-    final preferences = ref.read(settingsPreferencesProvider);
+    final preferences = effectiveCaptionSettings(
+      ref.read(settingsPreferencesProvider),
+      _seriesPreferences,
+    );
     switch (preferences.preferredCaptionMode) {
       case PreferredCaptionMode.automatic:
         _applyAutomaticSubtitleDefaultForRelease(
@@ -2082,6 +2393,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     // A scene-preview seek is provisional until the thumb is released. Do not
     // checkpoint it, update trackers, or fan it out to Watch Party guests.
     if (_progressScrubActive) return;
+    _maybeSyncWatching();
     _reportLibraryPlayback(position: effectivePosition);
     _publishWatchPartyPlayback(position: position);
     if (_skipSegmentFeaturesEnabled) _checkSkips(position);
@@ -2090,12 +2402,12 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       unawaited(_updateMediaSession());
     }
     if (_skipSegmentFeaturesEnabled) _scheduleSkipSegmentLoad(duration);
-    if (duration.inSeconds <= 0) return;
     final completionThreshold = ref
         .read(settingsPreferencesProvider)
         .trackerUpdateThreshold;
     final libraryPlayback = widget.libraryPlayback;
-    if (!_libraryCompletionThresholdHandled &&
+    if (_playbackCanUpdateTracking() &&
+        !_libraryCompletionThresholdHandled &&
         libraryPlayback != null &&
         trackerUpdateThresholdReached(
           position: effectivePosition,
@@ -2109,18 +2421,45 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         playing: _player.state.playing,
       );
     }
-    _maybePrewarmNextEpisode(position: position, duration: duration);
-    if (_progressHandled || widget.episode == null) return;
-    if (widget.anilistMediaId == null && widget.malMediaId == null) return;
-    if (!trackerUpdateThresholdReached(
-      position: position,
-      duration: duration,
-      threshold: completionThreshold,
-    )) {
+    if (duration.inSeconds > 0) {
+      _maybePrewarmNextEpisode(position: position, duration: duration);
+    }
+    if (_mediaOpenInProgress ||
+        _mediaOpenVerifications > 0 ||
+        !_playerHasStartedPlayback ||
+        !_videoFrameSeen) {
+      return;
+    }
+    if (_progressHandled) return;
+    final retryAfter = _progressRetryAfter;
+    if (retryAfter != null && DateTime.now().isBefore(retryAfter)) return;
+    if (!_playbackCanUpdateTracking()) {
+      return;
+    }
+    if (widget.episode == null ||
+        (widget.anilistMediaId == null && widget.malMediaId == null)) {
+      _recordMissingTrackingTarget();
       return;
     }
     _progressHandled = true;
     unawaited(_syncProgress());
+  }
+
+  void _recordMissingTrackingTarget() {
+    if (_trackingTargetMissingReported || !_animeFeaturesEnabled) return;
+    _trackingTargetMissingReported = true;
+    unawaited(
+      _database.recordDiagnosticEvent(
+        category: 'tracking-playback',
+        severity: 'warning',
+        message: 'Automatic episode progress has no catalog target',
+        details: {
+          'episode_known': widget.episode != null,
+          'tracker_media_known':
+              widget.anilistMediaId != null || widget.malMediaId != null,
+        },
+      ),
+    );
   }
 
   void _reportLibraryPlayback({Duration? position, bool force = false}) {
@@ -2149,7 +2488,15 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       position: position ?? _player.state.position,
       duration: duration,
       playing: _player.state.playing,
-      ready: _playbackPersistenceReady && duration > Duration.zero,
+      // Watch Party members verify the media open while paused. Duration and
+      // position can still reflect the previous source during a handoff.
+      ready: watchPartyPlaybackIsReady(
+        persistenceReady: _playbackPersistenceReady,
+        streamOpened:
+            _watchPartyStreamOpened &&
+            _mediaOpenVerifications == 0 &&
+            !_mediaOpenInProgress,
+      ),
     );
   }
 
@@ -2935,7 +3282,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       }
       _preserveNextEpisodePreparation = false;
       await prepared.close();
-      if (mounted) _popPlayerRouteAfterHandoff(Navigator.of(context));
+      if (mounted) await _popPlayerRouteAfterHandoff(Navigator.of(context));
       return true;
     }
     try {
@@ -2952,14 +3299,16 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
           onError: (Object error, StackTrace stackTrace) async {
             _preserveNextEpisodePreparation = false;
             await prepared.close();
-            if (mounted) _popPlayerRouteAfterHandoff(Navigator.of(context));
+            if (mounted) {
+              await _popPlayerRouteAfterHandoff(Navigator.of(context));
+            }
           },
         ),
       );
     } catch (_) {
       _preserveNextEpisodePreparation = false;
       await prepared.close();
-      if (mounted) _popPlayerRouteAfterHandoff(Navigator.of(context));
+      if (mounted) await _popPlayerRouteAfterHandoff(Navigator.of(context));
     }
     return true;
   }
@@ -3026,15 +3375,17 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       unawaited(
         navigation.then<void>(
           (_) {},
-          onError: (Object error, StackTrace stackTrace) {
-            if (mounted) _popPlayerRouteAfterHandoff(Navigator.of(context));
+          onError: (Object error, StackTrace stackTrace) async {
+            if (mounted) {
+              await _popPlayerRouteAfterHandoff(Navigator.of(context));
+            }
           },
         ),
       );
     } catch (_) {
       // Playback is already released. Fall back to the normal player-route
       // pop instead of leaving a hidden, non-interactive screen behind.
-      if (mounted) _popPlayerRouteAfterHandoff(Navigator.of(context));
+      if (mounted) await _popPlayerRouteAfterHandoff(Navigator.of(context));
     }
     return true;
   }
@@ -3140,27 +3491,169 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     }
   }
 
-  Future<void> _syncProgress() async {
-    if (!_animeFeaturesEnabled || widget.episode == null) return;
-    try {
-      final synced = await ref
-          .read(trackingSyncServiceProvider)
-          .syncEpisode(
-            completedEpisodes: widget.episode!,
-            anilistMediaId: widget.anilistMediaId,
-            malMediaId: widget.malMediaId,
-          );
-      if (!mounted) return;
-      ref.invalidate(
-        linkedTrackingProgressProvider((
-          anilistMediaId: widget.anilistMediaId,
-          malMediaId: widget.malMediaId,
-        )),
+  bool _playbackCanUpdateTracking({bool playbackEnded = false}) =>
+      playbackCanStartTracking(
+        playing: _player.state.playing,
+        buffering: _player.state.buffering,
+        decodedVideo: _videoFrameSeen,
+        opening:
+            _mediaOpenInProgress ||
+            _mediaOpenVerifications > 0 ||
+            _changingDecoder,
+        closing: _engineHandoffInProgress || _playerReleasedForHandoff,
+        provisionalSeek: _progressScrubActive,
+        position: _player.state.position,
+        duration: _player.state.duration,
+        threshold: ref.read(settingsPreferencesProvider).trackerUpdateThreshold,
+        playbackEnded: playbackEnded,
       );
-      if (synced) {
-        ref.invalidate(trackingHomeProvider);
+
+  void _maybeSyncWatching({bool playbackEnded = false}) {
+    if (!mounted ||
+        !_animeFeaturesEnabled ||
+        _watchingHandled ||
+        _watchingSyncInFlight ||
+        widget.episode == null ||
+        (widget.anilistMediaId == null && widget.malMediaId == null)) {
+      return;
+    }
+    final retryAfter = _watchingRetryAfter;
+    if (retryAfter != null && DateTime.now().isBefore(retryAfter)) return;
+    if (!_playbackCanUpdateTracking(playbackEnded: playbackEnded)) {
+      return;
+    }
+    // Claim before the first await: position/playing/buffering may all notify
+    // in one frame. Pause/resume and same-episode failover must not resend it.
+    _watchingSyncInFlight = true;
+    _watchingSyncFuture = _syncWatching();
+    unawaited(_watchingSyncFuture);
+  }
+
+  Future<void> _syncWatching() async {
+    try {
+      final service = ref.read(trackingSyncServiceProvider);
+      final delivered = await service.syncWatching(
+        anilistMediaId: widget.anilistMediaId,
+        malMediaId: widget.malMediaId,
+      );
+      // False means safely queued, not lost. The service owns network retries.
+      _watchingHandled = true;
+      unawaited(
+        _database
+            .recordDiagnosticEvent(
+              category: 'tracking-playback',
+              message: delivered
+                  ? 'Automatic Watching status delivered'
+                  : 'Automatic Watching status queued',
+            )
+            .catchError((_) {}),
+      );
+      if (mounted && delivered) ref.invalidate(trackingHomeProvider);
+    } catch (error) {
+      // A failed local queue write is retryable on later playback events.
+      // Network failures are retained and retried by TrackingSyncService.
+      _watchingRetryAfter = DateTime.now().add(const Duration(seconds: 30));
+      unawaited(
+        _database
+            .recordDiagnosticEvent(
+              category: 'tracking-playback',
+              severity: 'warning',
+              message: 'Automatic Watching status could not be queued',
+              details: {'error_type': error.runtimeType.toString()},
+            )
+            .catchError((_) {}),
+      );
+    } finally {
+      _watchingSyncInFlight = false;
+    }
+  }
+
+  Future<void> _syncProgress() async {
+    final episode = widget.episode;
+    if (!_animeFeaturesEnabled || episode == null) return;
+    final anilistMediaId = widget.anilistMediaId;
+    final malMediaId = widget.malMediaId;
+    final mediaRevision = _mediaOpenRevision;
+    unawaited(
+      _database.recordDiagnosticEvent(
+        category: 'tracking-playback',
+        message: 'Automatic episode progress triggered',
+        details: {
+          'anilist_target': anilistMediaId != null,
+          'mal_target': malMediaId != null,
+          'threshold': ref
+              .read(settingsPreferencesProvider)
+              .trackerUpdateThreshold
+              .name,
+        },
+      ),
+    );
+    TrackingSyncService? service;
+    for (var attempt = 1; attempt <= 2; attempt++) {
+      try {
+        if (!mounted && service == null) {
+          throw StateError('player_closed_before_tracking_queue');
+        }
+        final TrackingSyncService trackingService =
+            service ?? ref.read(trackingSyncServiceProvider);
+        service = trackingService;
+        // Both actions use the selected threshold. Preserve Watching-before-
+        // progress ordering without making network work block the player HUD.
+        final watching = _watchingSyncFuture;
+        if (watching != null) await watching;
+        final synced = await trackingService.syncEpisode(
+          completedEpisodes: episode,
+          anilistMediaId: anilistMediaId,
+          malMediaId: malMediaId,
+        );
+        unawaited(
+          _database.recordDiagnosticEvent(
+            category: 'tracking-playback',
+            message: synced
+                ? 'Automatic episode progress delivered'
+                : 'Automatic episode progress queued',
+            details: {'attempt': attempt},
+          ),
+        );
+        if (mounted) {
+          ref.invalidate(
+            linkedTrackingProgressProvider((
+              anilistMediaId: anilistMediaId,
+              malMediaId: malMediaId,
+            )),
+          );
+          if (synced) {
+            ref.invalidate(trackingHomeProvider);
+          } else if (mediaRevision == _mediaOpenRevision) {
+            unawaited(
+              _showPendingProgressMessage(
+                trackingService,
+                episode: episode,
+                anilistMediaId: anilistMediaId,
+                malMediaId: malMediaId,
+                mediaRevision: mediaRevision,
+              ),
+            );
+          }
+        }
+        return;
+      } catch (error) {
+        if (attempt == 1) {
+          await Future<void>.delayed(const Duration(seconds: 3));
+          continue;
+        }
+        _progressRetryAfter = DateTime.now().add(const Duration(seconds: 30));
+        if (mounted) _progressHandled = false;
+        unawaited(
+          _database.recordDiagnosticEvent(
+            category: 'tracking-playback',
+            severity: 'warning',
+            message: 'Automatic episode progress could not be queued',
+            details: {'error_type': error.runtimeType.toString()},
+          ),
+        );
       }
-    } catch (_) {}
+    }
   }
 
   Future<int?> _openCurrentMedia({
@@ -3171,7 +3664,9 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     required Map<String, String> expectedHeaders,
   }) async {
     final revision = ++_mediaOpenRevision;
+    _startupPlay.begin(revision, play: play && !_usesMedia3);
     _mediaOpenInProgress = true;
+    _media3OpenError = null;
     _preferredAudioSelected = false;
     _preferredSubtitleSelected = false;
     await _tracksSubscription?.cancel();
@@ -3248,6 +3743,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         ),
         play: play,
       );
+      _throwIfMedia3OpenFailed(revision);
       if (!_usesMedia3 && externalAudioTracks.isNotEmpty) {
         final platform = _player.platform;
         if (platform is NativePlayer) {
@@ -3324,13 +3820,67 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         debugPrint('MPV startup track selection failed: $error\n$stackTrace');
       }
     }
+    // Do not hold the source-open queue while startup buffering settles.
+    unawaited(_confirmMpvStartupPlay());
+    _throwIfMedia3OpenFailed(revision);
     return revision;
+  }
+
+  void _throwIfMedia3OpenFailed(int revision) {
+    if (_usesMedia3 && revision == _mediaOpenRevision) {
+      final error = _media3OpenError;
+      if (error != null) throw StateError(error);
+    }
+  }
+
+  Future<void> _confirmMpvStartupPlay() async {
+    if (!_canApplyTrackSelection ||
+        _usesMedia3 ||
+        _watchPartyActive ||
+        _confirmingExit ||
+        _mediaOpenInProgress) {
+      return;
+    }
+    final revision = _mediaOpenRevision;
+    await _startupPlay.confirm(
+      revision,
+      isActive: () =>
+          _canApplyTrackSelection &&
+          revision == _mediaOpenRevision &&
+          !_watchPartyActive &&
+          !_confirmingExit &&
+          _playbackError == null,
+      canPlay: () => _performanceInForeground && !_mediaOpenInProgress,
+      snapshot: () {
+        final state = _player.state;
+        final params = state.videoParams;
+        return PlayerStartupSnapshot(
+          mediaReady: (params.w ?? 0) > 0 && (params.h ?? 0) > 0,
+          playing: state.playing,
+          position: state.position,
+          buffering: state.buffering,
+          seeking: _performanceSeekDepth > 0 || _progressScrubActive,
+          completed: state.completed,
+        );
+      },
+      play: () => _trackPlayerMutation(() async {
+        if (!_canApplyTrackSelection ||
+            revision != _mediaOpenRevision ||
+            _watchPartyActive ||
+            !_performanceInForeground ||
+            _confirmingExit) {
+          return;
+        }
+        await _player.play();
+      }),
+    );
   }
 
   Future<bool> _openMedia({
     Duration? resume,
     bool propagateFailure = false,
     bool requireDecodedVideo = false,
+    bool? play,
   }) async {
     var opened = false;
     final expectedStream = _currentStream;
@@ -3358,9 +3908,15 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         if (!attemptIsActive()) return;
 
         _mediaOpenVerifications++;
+        _watchPartyStreamOpened = false;
+        if (_watchPartyActive) _publishWatchPartyPlayback();
         _completionHandled = false;
         _libraryCompletionThresholdHandled = false;
         _resetCompletionObservation(resume ?? Duration.zero);
+        _lastResumeSeekSucceeded = resume == null || resume <= Duration.zero;
+        if (resume != null && resume > Duration.zero) {
+          _pendingInheritedResume = resume;
+        }
         final diagnosticOpenAttempt = ++_diagnosticStreamOpenAttempt;
         _playbackPerformance.endAttempt();
         _performanceOpenAttempt = null;
@@ -3380,7 +3936,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
           if (!attemptIsActive()) return;
           mediaRevision = await _openCurrentMedia(
             diagnosticAttempt: diagnosticOpenAttempt,
-            play: true,
+            play: (play ?? true) && !_watchPartyActive,
             expectedStream: expectedStream,
             expectedSource: expectedSource,
             expectedHeaders: expectedHeaders,
@@ -3391,21 +3947,23 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
             expectedStream: expectedStream,
           );
           if (!attemptIsActive()) return;
-          if (resume != null) {
+          if (resume != null && resume > Duration.zero) {
             _lastResumeSeekSucceeded = await _restoreResumePosition(resume);
             if (!attemptIsActive()) return;
           }
-          if (requireDecodedVideo) {
+          if (requireDecodedVideo && !_watchPartyActive) {
             final readinessRevision = mediaRevision;
             final mediaReady = await waitForPlayerMediaReadiness(
-              hasDecodedVideo: () =>
-                  _videoFrameSeen &&
-                  playerMediaOpenCanCommit(
-                    expectedRevision: readinessRevision,
-                    activeRevision: _mediaOpenRevision,
-                    expectedStream: expectedStream,
-                    activeStream: _currentStream,
-                  ),
+              hasDecodedVideo: () {
+                _throwIfMedia3OpenFailed(readinessRevision);
+                return _videoFrameSeen &&
+                    playerMediaOpenCanCommit(
+                      expectedRevision: readinessRevision,
+                      activeRevision: _mediaOpenRevision,
+                      expectedStream: expectedStream,
+                      activeStream: _currentStream,
+                    );
+              },
               isActive: attemptIsActive,
               maxPolls: playerMediaReadinessMaxPolls(
                 isWebStream: expectedStream.isWebStream,
@@ -3420,12 +3978,14 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
             }
           }
           if (!attemptIsActive()) return;
+          _throwIfMedia3OpenFailed(mediaRevision);
           _recordDiagnosticStreamOpenResult(
             attempt: diagnosticOpenAttempt,
             succeeded: true,
           );
           _startVideoWatchdog();
           _startPerformanceWatchdog();
+          _watchPartyStreamOpened = true;
           opened = true;
         } catch (error, stackTrace) {
           // A newer source owns player and lease state. The superseded attempt
@@ -3451,11 +4011,15 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
                 stack: stackTrace,
               ),
             );
-            setState(() => _playbackError = error.toString());
+            _showPlaybackError(error.toString());
           }
         } finally {
           if (persistenceWasReady) _playbackPersistenceReady = true;
           _mediaOpenVerifications--;
+          if (opened && attemptIsActive()) _maybeSyncWatching();
+          if (_watchPartyActive && attemptIsActive()) {
+            _publishWatchPartyPlayback();
+          }
         }
       }),
     );
@@ -3491,7 +4055,11 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
   }
 
   void _handlePlaybackCompleted() {
-    if (_completionHandled || _engineHandoffInProgress) return;
+    if (_completionHandled ||
+        _engineHandoffInProgress ||
+        _playbackError != null) {
+      return;
+    }
     final duration = _player.state.duration;
     final position = _player.state.position;
     final lastPlayablePosition = _lastPlayablePosition;
@@ -3515,6 +4083,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     }
     _completionHandled = true;
     _recordDiagnosticOutcome(PlaybackDiagnosticOutcome.completed);
+    _maybeSyncWatching(playbackEnded: true);
     final libraryPlayback = widget.libraryPlayback;
     if (libraryPlayback != null) {
       libraryPlayback.markCompleted(
@@ -3537,6 +4106,8 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         (widget.anilistMediaId != null || widget.malMediaId != null)) {
       _progressHandled = true;
       unawaited(_syncProgress());
+    } else if (!_progressHandled) {
+      _recordMissingTrackingTarget();
     }
     unawaited(_offerNextEpisode());
   }
@@ -3570,7 +4141,6 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     operation =
         (() async {
           if (supersedeInheritedResume) _pendingInheritedResume = null;
-          _trickplayGeneration++;
           final result = await performVerifiedSkipSeek(
             target: target,
             seek: (position) => _seekWithPerformanceDiagnostics(
@@ -3604,6 +4174,13 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
   }
 
   Future<bool> _restoreResumePosition(Duration resume) async {
+    final revision = _mediaOpenRevision;
+    bool isCurrent() =>
+        mounted &&
+        !_engineHandoffInProgress &&
+        !_playerReleasedForHandoff &&
+        revision == _mediaOpenRevision;
+    if (!isCurrent()) return false;
     if (_player.state.duration <= Duration.zero) {
       try {
         await _player.stream.duration
@@ -3613,19 +4190,17 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         // Some streams do not expose duration until after their first seek.
       }
     }
-    for (var attempt = 0; attempt < 3; attempt++) {
-      if (_engineHandoffInProgress) return false;
-      try {
-        await _seekWithPerformanceDiagnostics(resume, userInitiated: false);
-      } catch (_) {
-        // Network demuxers can reject seeks until their index is available.
-      }
-      await Future<void>.delayed(const Duration(milliseconds: 700));
-      if (!resumeSeekNeedsRetry(resume, _player.state.position)) {
-        _recordCommittedSeek(resume);
-        _pendingInheritedResume = null;
-        return true;
-      }
+    final restored = await restorePlayerResumePosition(
+      target: resume,
+      isCurrent: isCurrent,
+      position: () => _player.state.position,
+      seek: (resume) =>
+          _seekWithPerformanceDiagnostics(resume, userInitiated: false),
+    );
+    if (restored && isCurrent()) {
+      _recordCommittedSeek(resume);
+      _pendingInheritedResume = null;
+      return true;
     }
     return false;
   }
@@ -3710,15 +4285,10 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       'cscale': 'bilinear',
       'dscale': 'bilinear',
       'sub-pos': '$_subtitlePosition',
+      // Apply the complete Caption Studio appearance on the first open too.
+      ..._captionStyle.mpvProperties,
       'sub-delay': '${_subtitleDelayMs / 1000}',
       'audio-delay': '${_audioDelayMs / 1000}',
-      'sub-border-size': _highContrastSubtitles ? '4' : '2.5',
-      'sub-color': _mpvColor(_captionTextColor),
-      'sub-back-color': _mpvColor(
-        _highContrastSubtitles
-            ? const Color(0xDD000000)
-            : _captionBackgroundColor,
-      ),
     };
     for (final property in properties.entries) {
       try {
@@ -3744,6 +4314,36 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     }
   }
 
+  void _syncCaptionAppearance(SettingsPreferences appearance) {
+    if (!_canApplyTrackSelection) return;
+    setState(() {
+      // A newly applied Studio appearance takes precedence over the legacy
+      // per-show high-contrast background, which is not part of its preview.
+      _highContrastSubtitles = false;
+      _subtitleSize = appearance.captionTextSize;
+      _captionTextColor = Color(appearance.captionTextColor);
+      _captionBackgroundColor = Color(appearance.captionBackgroundColor);
+      _captionOutlineColor = Color(appearance.captionOutlineColor);
+      _captionOutlineWidth = appearance.captionOutlineWidth;
+      _captionPosition = appearance.captionPosition;
+    });
+    unawaited(_refreshCaptionAppearance());
+  }
+
+  Future<void> _refreshCaptionAppearance() async {
+    try {
+      await _trackPlayerMutation(
+        () => _serializeMediaOpen(() async {
+          if (_canApplyTrackSelection) await _applyPlayerTuning();
+        }),
+      );
+    } catch (_) {
+      if (_canApplyTrackSelection) {
+        _showTrackMessage(_tr('Caption settings could not be applied.'));
+      }
+    }
+  }
+
   Future<void> _applyPlayerTuning() async {
     if (_usesMedia3) {
       await _applyMedia3Options();
@@ -3752,17 +4352,9 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     final platform = _player.platform;
     if (platform is! NativePlayer) return;
     final properties = <String, String>{
-      'sub-scale': '${_subtitleSize / 34}',
-      'sub-pos': '$_subtitlePosition',
+      ..._captionStyle.mpvProperties,
       'sub-delay': '${_subtitleDelayMs / 1000}',
       'audio-delay': '${_audioDelayMs / 1000}',
-      'sub-border-size': _highContrastSubtitles ? '4' : '2.5',
-      'sub-color': _mpvColor(_captionTextColor),
-      'sub-back-color': _mpvColor(
-        _highContrastSubtitles
-            ? const Color(0xDD000000)
-            : _captionBackgroundColor,
-      ),
     };
     for (final property in properties.entries) {
       try {
@@ -3777,25 +4369,15 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     final media3 = _media3Player;
     if (media3 == null || !_canApplyTrackSelection) return;
     await media3.setOptions({
-      'subtitleSize': _subtitleSize,
-      'subtitlePosition': _subtitlePosition,
-      'subtitleColor': _captionTextColor.toARGB32(),
-      'subtitleBackground':
-          (_highContrastSubtitles
-                  ? const Color(0xDD000000)
-                  : _captionBackgroundColor)
-              .toARGB32(),
-      'subtitleBold': true,
+      ..._captionStyle.media3Options,
       'fit': switch (_videoFit) {
         BoxFit.cover => 'cover',
         BoxFit.fill => 'fill',
         _ => 'contain',
       },
       'audioLanguage': _effectiveAudioLanguage,
-      // These preferences belong to MPV. Media3 must never silently accept a
-      // nonzero offset without a renderer that actually implements it.
-      'subtitleDelayMs': 0,
-      'audioDelayMs': 0,
+      'subtitleDelayMs': _subtitleDelayMs.clamp(-5000, 5000),
+      'audioDelayMs': _audioDelayMs.clamp(-5000, 5000),
     });
   }
 
@@ -3919,6 +4501,10 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     );
     final keepRegisteredExternalCaption =
         externalSubtitleSelected &&
+        (_seriesPreferences.captionScope == CaptionPreferenceScope.global ||
+            !_seriesPreferences.subtitlePreferenceSet ||
+            _seriesPreferences.subtitleTrackPreference ==
+                CaptionTrackPreference.automatic) &&
         shouldKeepRegisteredExternalCaption(
           subtitlesEnabled: _seriesPreferences.subtitleEnabled,
           hasPerSeriesPreference: _seriesPreferences.subtitlePreferenceSet,
@@ -3950,7 +4536,11 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     }
   }
 
-  Future<void> _persistPlayback(Duration position, {bool force = false}) async {
+  Future<void> _persistPlayback(
+    Duration position, {
+    bool force = false,
+    bool refreshProviders = true,
+  }) async {
     if (!_playbackPersistenceReady) return;
     final effectivePosition = effectivePlayerResumePosition(
       position: position,
@@ -3981,22 +4571,23 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     final completed =
         effectivePosition.inMilliseconds / duration.inMilliseconds >= .93;
     final displayTitle = widget.launch.episode.displayTitle(
-      ref.read(titleLanguagePreferenceProvider),
+      _checkpointTitlePreference,
     );
+    final posterUrl = widget.coverImageUrl;
     await _database.saveCheckpoint(
       PlaybackCheckpoint(
         anilistMediaId: mediaId,
         malMediaId: widget.malMediaId,
         episode: episode,
         title: displayTitle,
-        coverImageUrl: widget.coverImageUrl,
+        coverImageUrl: posterUrl,
         position: completed ? duration : effectivePosition,
         duration: duration,
         updatedAt: now,
         completed: completed,
       ),
     );
-    if ((force || completed) && mounted) {
+    if (refreshProviders && (force || completed) && mounted) {
       ref.invalidate(recentPlaybackProvider);
       ref.invalidate(latestPlaybackProvider(mediaId));
     }
@@ -4005,7 +4596,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         mediaId: mediaId,
         episode: episode,
         title: displayTitle,
-        posterUrl: widget.coverImageUrl,
+        posterUrl: posterUrl,
         position: effectivePosition,
         duration: duration,
       );
@@ -4021,16 +4612,20 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       return;
     }
     _lastMediaSessionUpdate = now;
-    final displayTitle = widget.launch.episode.displayTitle(
-      ref.read(titleLanguagePreferenceProvider),
+    final metadata = playbackPresenceMetadata(
+      catalogEpisode: widget.launch.episode,
+      titlePreference: ref.read(titleLanguagePreferenceProvider),
+      libraryRequest: widget.libraryPlayback?.request,
+      presentation: _resolvedPresencePresentation,
     );
     await AndroidTvBridge.instance.updateMediaSession(
-      title: displayTitle,
-      episode: _catalogEpisodeNumber ?? 1,
+      title: metadata.title,
+      episode: metadata.episode,
+      shareDiscordPresence: metadata.shareDiscordPresence,
       position: _player.state.position,
       duration: _player.state.duration,
       playing: _player.state.playing,
-      artworkUrl: widget.coverImageUrl,
+      artworkUrl: _mediaSessionArtworkUrl,
       seekBackSeconds: _seekBackSeconds,
       seekForwardSeconds: _seekForwardSeconds,
       playbackRate: _playbackRate,
@@ -4041,9 +4636,14 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     if (_engineHandoffInProgress) return;
     if (_blockGuestLocalControl()) return;
     switch (action.action) {
+      case 'toggle':
+        _startupPlay.cancel();
+        unawaited(_player.state.playing ? _player.pause() : _player.play());
       case 'play':
+        _startupPlay.cancel();
         unawaited(_player.play());
       case 'pause':
+        _startupPlay.cancel();
         unawaited(_player.pause());
       case 'seekTo':
         unawaited(_seekTo(Duration(milliseconds: action.value ?? 0)));
@@ -4148,6 +4748,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         deviceKey: deviceKey,
         infoHash: infoHash,
         reason: reason.toString(),
+        reportIncident: false,
       );
     } catch (_) {
       // Failure history is diagnostic state. A database write must never stop
@@ -4160,9 +4761,11 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     bool notify = true,
     Duration? resumePosition,
     String? diagnosticReasonCode,
+    bool preferCompatibleStream = false,
   }) async {
     if (!mounted ||
         _engineHandoffInProgress ||
+        _playbackError != null ||
         _failingOver ||
         _manualSourceSelectionInProgress) {
       return;
@@ -4184,6 +4787,10 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
 
     final failoverReasonCode =
         diagnosticReasonCode ?? playbackDiagnosticFailureReasonCode(reason);
+    preferCompatibleStream =
+        preferCompatibleStream ||
+        failoverReasonCode == 'codec_compatibility' ||
+        failoverReasonCode == 'performance_degraded';
     unawaited(
       _playbackDiagnostics.fallbackAttempted(
         fallbackKind: PlaybackDiagnosticFallbackKind.source,
@@ -4210,6 +4817,17 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         reason: reason,
       );
       if (!failoverIsActive()) return;
+      if (preferCompatibleStream) {
+        await ref
+            .read(playbackCompatibilityFeedbackProvider)
+            .recordFailure(
+              deviceKey: profile.key,
+              engine: _engineKey,
+              release: _currentRelease,
+            )
+            .timeout(const Duration(seconds: 2), onTimeout: () {});
+        if (!failoverIsActive()) return;
+      }
       Future<bool> tryReleaseCandidates(
         Iterable<ReleaseCandidate> candidates,
       ) async {
@@ -4343,8 +4961,14 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       final currentQualityHeight = releaseQualityHeight(_currentRelease);
       await _waitForInFlightDirectDiscovery();
       if (!failoverIsActive()) return;
-      final allDirectCandidates = _remainingDirectFailoverCandidates();
-      final allReleaseCandidates = _remainingReleaseFailoverCandidates();
+      final allDirectCandidates = _remainingDirectFailoverCandidates(
+        preferCompatibleStream: preferCompatibleStream,
+        device: profile,
+      );
+      final allReleaseCandidates = _remainingReleaseFailoverCandidates(
+        preferCompatibleStream: preferCompatibleStream,
+        device: profile,
+      );
       final audioRankTiers = playerFailoverAudioRankTiers([
         for (final option in allDirectCandidates)
           releaseAudioPreferenceRank(option.release, _effectiveAudioPreference),
@@ -4354,6 +4978,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       for (final audioRank in audioRankTiers) {
         for (final sameQuality in playerFailoverSameQualityTiers(
           currentQualityHeight: currentQualityHeight,
+          preferCompatibleStream: preferCompatibleStream,
         )) {
           final directCandidates = allDirectCandidates.where(
             (option) =>
@@ -4408,8 +5033,14 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         final message =
             terminalFailure?.toString() ??
             'Every compatible stream failed. $reason';
+        // Keep the provider and player history local. The failed session
+        // outcome below reports the terminal incident once, with its reason.
         if (_currentStream.providerId case final providerId?) {
-          await _database.recordProviderFailure(providerId, message);
+          await _database.recordProviderFailure(
+            providerId,
+            message,
+            reportIncident: false,
+          );
         } else {
           final device = await AndroidTvBridge.instance.getDeviceProfile();
           await _database.recordPlayerFailure(device.key, _engineKey);
@@ -4417,6 +5048,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         await _database.recordDiagnosticEvent(
           category: 'player-$_engineKey',
           message: message,
+          reportIncident: false,
         );
         _recordDiagnosticOutcome(
           PlaybackDiagnosticOutcome.failed,
@@ -4424,7 +5056,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
               ? 'all_fallbacks_failed'
               : playbackDiagnosticFailureReasonCode(terminalFailure),
         );
-        if (mounted) setState(() => _playbackError = message);
+        _showPlaybackError(message);
       }
     } finally {
       _failingOver = false;
@@ -4597,7 +5229,10 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     );
   }
 
-  List<ReleaseCandidate> _remainingReleaseFailoverCandidates() {
+  List<ReleaseCandidate> _remainingReleaseFailoverCandidates({
+    bool preferCompatibleStream = false,
+    TvDeviceProfile? device,
+  }) {
     final candidates = widget.launch.alternatives
         .where(
           (candidate) =>
@@ -4615,13 +5250,20 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
           releaseAudioPreferenceRank(candidate, _effectiveAudioPreference),
       qualityRank: (candidate) => automaticQualityAffinityRank(
         releaseQualityHeight(candidate),
-        releaseQualityHeight(_currentRelease),
+        preferCompatibleStream ? 1080 : releaseQualityHeight(_currentRelease),
       ),
       affinityRank: _releaseFailoverAffinity,
+      compatibilityRank: preferCompatibleStream
+          ? (candidate) =>
+                tvPlaybackCompatibilityScore(candidate, device: device)
+          : null,
     );
   }
 
-  List<PlaybackStreamOption> _remainingDirectFailoverCandidates() {
+  List<PlaybackStreamOption> _remainingDirectFailoverCandidates({
+    bool preferCompatibleStream = false,
+    TvDeviceProfile? device,
+  }) {
     final candidates = _directStreamOptions
         .where(
           (option) =>
@@ -4647,9 +5289,13 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
           releaseAudioPreferenceRank(option.release, _effectiveAudioPreference),
       qualityRank: (option) => automaticQualityAffinityRank(
         releaseQualityHeight(option.release),
-        releaseQualityHeight(_currentRelease),
+        preferCompatibleStream ? 1080 : releaseQualityHeight(_currentRelease),
       ),
       affinityRank: affinityRank,
+      compatibilityRank: preferCompatibleStream
+          ? (option) =>
+                tvPlaybackCompatibilityScore(option.release, device: device)
+          : null,
     );
   }
 
@@ -4673,7 +5319,14 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     return 3;
   }
 
-  Future<void> _retryCurrentStream() async {
+  Future<void> _retryCurrentStream({bool? play}) async {
+    if (!mounted ||
+        _retryInProgress ||
+        !_canApplyTrackSelection ||
+        _blockGuestLocalControl()) {
+      return;
+    }
+    _retryInProgress = true;
     final position = _effectiveHandoffPosition();
     if (mounted) setState(() => _playbackError = null);
     unawaited(
@@ -4691,10 +5344,20 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         resume: position,
         propagateFailure: true,
         requireDecodedVideo: _animeFeaturesEnabled,
+        play: play,
       );
-      if (opened) _showTrackMessage(_tr("Stream restarted"));
+      if (opened) {
+        _showTrackMessage(
+          _lastResumeSeekSucceeded
+              ? _tr("Stream restarted")
+              : _tr("Could not restore the saved position"),
+        );
+        _showControls(focusControls: true);
+      }
     } catch (error) {
-      if (mounted) setState(() => _playbackError = error.toString());
+      _showPlaybackError(error.toString());
+    } finally {
+      _retryInProgress = false;
     }
   }
 
@@ -4703,7 +5366,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     final position = _effectiveHandoffPosition();
     _pendingHandoffPosition = position;
     if (!await _prepareForEngineHandoff(position)) return;
-    _popPlayerRouteAfterHandoff(navigator);
+    await _popPlayerRouteAfterHandoff(navigator);
   }
 
   bool _handleLibraryStartupFailure(
@@ -4770,19 +5433,46 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         details: const {'failureKind': 'runtime'},
       ),
     );
-    setState(() {
-      _playbackError =
-          'Your private media stream stopped unexpectedly. '
-          'Retry it or choose another source.';
-    });
+    _showPlaybackError(
+      'Your private media stream stopped unexpectedly. '
+      'Retry it or choose another source.',
+    );
   }
 
-  void _popPlayerRouteAfterHandoff(NavigatorState navigator) {
-    if (!mounted || _routePopScheduled) return;
+  Future<void> _popPlayerRouteAfterHandoff(NavigatorState navigator) async {
+    if (!mounted || _routePopScheduled || !_playerReleasedForHandoff) return;
+    ref
+        .read(watchPartyControllerProvider.notifier)
+        .hostStartedBrowsing(_watchPartyPlayback);
+    final route = ModalRoute.of(context);
+    if (route == null) return;
+    final router = GoRouter.maybeOf(context);
+    final mediaId = _catalogAnilistMediaId;
+    final fallbackLocation = widget.libraryPlayback != null
+        ? '/settings/local-media'
+        : mediaId != null && mediaId > 0
+        ? '/anime/$mediaId'
+        : '/';
     _routePopScheduled = true;
     setState(() => _allowExit = true);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (navigator.mounted) unawaited(navigator.maybePop());
+    _recordPlayerTeardownStage('route_exit_started');
+    final result = await exitReleasedPlayerRoute(
+      releaseCompleted: _playerReleasedForHandoff,
+      route: route,
+      navigator: navigator,
+      router: router,
+      fallbackLocation: fallbackLocation,
+    );
+    final exited =
+        result != ReleasedPlayerRouteExit.unsafe &&
+        result != ReleasedPlayerRouteExit.blocked;
+    _recordPlayerTeardownStage('route_exit_completed', completed: exited);
+    if (exited || !mounted) return;
+    // A no-op/failed navigation must not permanently latch Closing player.
+    // The engine remains released; Retry exits the route without reopening it.
+    setState(() {
+      _routePopScheduled = false;
+      _handoffReleaseFailed = true;
     });
   }
 
@@ -4822,22 +5512,34 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
   }
 
   Future<bool> _prepareForEngineHandoff(Duration position) async {
+    if (_playerReleasedForHandoff && _nativePlaybackStateClearedForHandoff) {
+      return mounted;
+    }
     if (_handoffAttemptActive) return false;
+    _startupPlay.cancel();
     _playbackPerformance.endAttempt();
     _performanceOpenAttempt = null;
     _handoffAttemptActive = true;
     _handoffReleaseFailed = false;
     _pendingHandoffPosition ??= position;
     _engineHandoffInProgress = true;
+    _queuedSeekTarget = null;
+    _recordPlayerTeardownStage('cleanup_started');
+    // Stop party commands/samples before draining and releasing the decoder.
+    // The room stays active; only this exiting engine is detached.
+    _watchPartyPlayback.unbindEngine(_watchPartyHandle);
     _hiddenHudDpadSeek.cancel();
     _controlsTimer?.cancel();
     _videoWatchdog?.cancel();
     _performanceWatchdog?.cancel();
-    _seekPreviewTimer?.cancel();
-    _trickplayGeneration++;
-    if (mounted) setState(() => _controlsVisible = false);
+    if (mounted) {
+      setState(() {
+        _controlsVisible = false;
+        _trackMessage = null;
+      });
+    }
 
-    try {
+    final commandsDrained = await runBestEffortPlayerCleanup(() async {
       // Remove the texture from the widget tree before stopping libmpv.
       // Starting another native engine while mpv still owns its Surface/audio
       // session can terminate the process on resource-constrained TV firmware.
@@ -4846,29 +5548,17 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       _videoWatchdog?.cancel();
       _performanceWatchdog?.cancel();
       _queuedSeekTarget = null;
-      _queuedSeekCapturePreview = false;
-      _queuedSeekGeneration = 0;
       await _waitForSeekDrain();
       final skipSeek = _skipSeekOperation;
       if (skipSeek != null) await skipSeek;
-      final trickplayOperations = List<Future<void>>.of(_trickplayOperations);
-      if (trickplayOperations.isNotEmpty) {
-        await Future.wait(trickplayOperations);
-      }
-    } catch (_) {
-      // A failed in-flight command has already completed. Continue to the
-      // authoritative native release instead of leaving a broken decoder up.
-    }
-    try {
+    }, timeout: _playerMutationReleaseTimeout);
+    _recordPlayerTeardownStage('commands_drained', completed: commandsDrained);
+    await runBestEffortPlayerCleanup(() async {
       await _persistPlayback(position, force: true);
-    } catch (_) {
-      // A failed checkpoint must not strand the user in the old engine.
-    }
-    try {
+    }, timeout: _playerPersistenceCleanupTimeout);
+    await runBestEffortPlayerCleanup(() async {
       await _saveSeriesPreferences();
-    } catch (_) {
-      // Preferences are best effort; decoder ownership still has to end.
-    }
+    }, timeout: _playerPersistenceCleanupTimeout);
     Future<void> cancelBestEffort(Future<void> Function() action) async {
       try {
         await action();
@@ -4920,14 +5610,17 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       // teardown continues.
     }
     Future<void> releasePlayer() async {
-      try {
+      final stopped = await runBestEffortPlayerCleanup(() async {
         await _player.stop();
-      } catch (_) {
-        // dispose() is authoritative and may still release a backend whose
-        // explicit stop command failed during a decoder error.
-      }
+      }, timeout: _playerStopReleaseTimeout);
+      _recordPlayerTeardownStage('stop_finished', completed: stopped);
+      // Media3 stop is queued behind prior commands. A stuck guest seek must
+      // not prevent reaching dispose, which bypasses that queue and remains
+      // the only authority on whether the decoder really relinquished itself.
       await _detachAndroidVideoOutputBeforeRelease();
+      _recordPlayerTeardownStage('native_release_started');
       await _player.dispose();
+      _recordPlayerTeardownStage('native_release_completed', completed: true);
       _playerReleasedForHandoff = true;
     }
 
@@ -4939,7 +5632,9 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       _recordPlayerReleaseDiagnostic(status: 'failed');
       if (mounted) {
         setState(() {
-          _trackMessage = reasonCode == 'media3_release_pending'
+          _trackMessage =
+              reasonCode == 'media3_release_pending' ||
+                  (_usesMedia3 && reasonCode == 'timeout')
               ? _tr(
                   'Media3 cleanup is taking longer than expected. Wait a moment and press Exit to retry; restart TetoTV if it continues.',
                 )
@@ -4956,16 +5651,65 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     if (media3Release['status'] == 'completed_after_wait') {
       _recordPlayerReleaseDiagnostic(status: 'completed_after_wait');
     }
-    try {
+    final mediaSessionCleared = await runBestEffortPlayerCleanup(() async {
       await AndroidTvBridge.instance.clearMediaSession();
+    }, timeout: _playerPlatformCleanupTimeout);
+    final frameRateCleared = await runBestEffortPlayerCleanup(() async {
       await AndroidTvBridge.instance.clearPreferredFrameRate();
-    } catch (_) {
-      // The decoder is already released; platform-session cleanup is best
-      // effort and must not reopen the old engine.
-    }
+    }, timeout: _playerPlatformCleanupTimeout);
+    _recordPlayerTeardownStage(
+      'platform_cleanup_completed',
+      completed: mediaSessionCleared && frameRateCleared,
+    );
     _nativePlaybackStateClearedForHandoff = true;
     _handoffAttemptActive = false;
     return mounted;
+  }
+
+  void _recordPlayerTeardownStage(String stage, {bool? completed}) {
+    const stages = {
+      'cleanup_started',
+      'commands_drained',
+      'stop_finished',
+      'native_release_started',
+      'native_release_completed',
+      'platform_cleanup_completed',
+      'route_exit_started',
+      'route_exit_completed',
+    };
+    if (!stages.contains(stage)) return;
+    final crashPhase = switch (stage) {
+      'cleanup_started' => PlayerCrashPhase.closing,
+      'native_release_started' => PlayerCrashPhase.nativeReleaseStarted,
+      'native_release_completed' => PlayerCrashPhase.nativeReleaseCompleted,
+      _ => null,
+    };
+    if (crashPhase != null) {
+      unawaited(
+        AndroidTvBridge.instance.recordPlayerCrashPhase(
+          media3: _usesMedia3,
+          phase: crashPhase,
+        ),
+      );
+    }
+    unawaited(
+      _database
+          .recordDiagnosticEvent(
+            category: 'player-release',
+            severity: completed == false ? 'warning' : 'info',
+            message: 'Player teardown lifecycle stage',
+            details: {
+              'stage': stage,
+              'engine': _engineKey,
+              'status': completed == null
+                  ? 'started'
+                  : completed
+                  ? 'completed'
+                  : 'incomplete',
+            },
+          )
+          .catchError((_) {}),
+    );
   }
 
   void _recordPlayerReleaseDiagnostic({
@@ -5009,6 +5753,12 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       ),
     );
     if (status == 'failed') {
+      unawaited(
+        AndroidTvBridge.instance.recordPlayerCrashPhase(
+          media3: _usesMedia3,
+          phase: PlayerCrashPhase.releaseFailed,
+        ),
+      );
       // This is caught application damage rather than a process crash. Submit
       // it through the loaded, user-disableable handled-error channel so a
       // future customer report includes the otherwise invisible failure.
@@ -5164,7 +5914,9 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     );
     _seriesPreferences = _seriesPreferences.copyWith(
       audioLanguage: audioLanguage,
-      subtitleSize: _subtitleSize,
+      // Retain the legacy field for old databases without creating new
+      // per-series appearance overrides that conflict with Caption Studio.
+      subtitleSize: _seriesPreferences.subtitleSize,
       subtitlePosition: _subtitlePosition,
       subtitleDelayMs: _subtitleDelayMs,
       audioDelayMs: _audioDelayMs,
@@ -5229,13 +5981,20 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
 
   void _startVideoWatchdog() {
     _videoWatchdog?.cancel();
+    if (_playbackError != null) return;
     _watchdogAttempts = 0;
+    // Party participants intentionally hold a verified stream paused until
+    // every device is ready. A paused stream cannot produce a decoded frame.
+    if (_watchPartyActive && !_player.state.playing) return;
     _scheduleVideoWatchdogCheck();
   }
 
   void _scheduleVideoWatchdogCheck() {
     _videoWatchdog = Timer(const Duration(seconds: 8), () {
-      if (!mounted || _videoFrameSeen || _changingDecoder) {
+      if (!mounted ||
+          _playbackError != null ||
+          _videoFrameSeen ||
+          _changingDecoder) {
         return;
       }
       _watchdogAttempts++;
@@ -5269,14 +6028,14 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
 
   void _startPerformanceWatchdog() {
     _performanceWatchdog?.cancel();
+    if (_playbackError != null) return;
     // This recovery heuristic was calibrated against MPV's cumulative VO
     // counter. Media3 still reports diagnostics, but must not inherit a
     // different engine's automatic software-decoder switching threshold.
     if (_usesMedia3) return;
-    _lastDroppedFrames = 0;
-    _highDropSamples = 0;
+    _smoothnessPolicy.reset();
     _performanceWatchdog = Timer.periodic(
-      const Duration(seconds: 15),
+      const Duration(seconds: 5),
       (_) => unawaited(_checkPlaybackPerformance()),
     );
   }
@@ -5294,7 +6053,8 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
   }
 
   Future<void> _inspectDecodedVideo(VideoParams params) async {
-    if (_checkingDecodedVideo ||
+    if (_playbackError != null ||
+        _checkingDecodedVideo ||
         _changingDecoder ||
         _decoderMode == PlaybackDecoderMode.software) {
       return;
@@ -5310,6 +6070,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         _optionalNativeProperty(platform, 'video-dec-params/pixelformat'),
         _optionalNativeProperty(platform, 'hwdec-current'),
       ]);
+      if (!mounted || _playbackError != null) return;
       final hardwareDecoder = values[4];
       if (hardwareDecoder == null || hardwareDecoder == 'no') return;
       if (isH264TenBitVideoProfile(
@@ -5331,45 +6092,77 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
   }
 
   Future<void> _checkPlaybackPerformance() async {
-    if (_checkingPerformance ||
+    if (_playbackError != null ||
+        _checkingPerformance ||
         _changingDecoder ||
-        !_player.state.playing ||
-        _player.state.buffering) {
+        _failingOver ||
+        _manualSourceSelectionInProgress ||
+        _engineHandoffInProgress ||
+        _playerReleasedForHandoff) {
+      _smoothnessPolicy.reset();
+      return;
+    }
+    if (!_player.state.playing ||
+        _player.state.buffering ||
+        !_performanceInForeground ||
+        _performanceSeekDepth > 0 ||
+        _seekDrainCompleter != null ||
+        _queuedSeekTarget != null) {
+      _smoothnessPolicy.reset();
       return;
     }
     final platform = _player.platform;
     if (platform is! NativePlayer) return;
+    final revision = _mediaOpenRevision;
     _checkingPerformance = true;
     try {
-      final value = await platform.getProperty('frame-drop-count');
-      final dropped = int.tryParse(value) ?? _lastDroppedFrames;
-      final delta = dropped >= _lastDroppedFrames
-          ? dropped - _lastDroppedFrames
-          : dropped;
-      _lastDroppedFrames = dropped;
-      _highDropSamples = delta >= 10 ? _highDropSamples + 1 : 0;
-      if (_highDropSamples < 2) return;
-      _highDropSamples = 0;
-      if (_hasUntriedDirectStream) {
-        await _tryNextStream(
-          'This stream is dropping too many frames on this device.',
-        );
-      } else if (_decoderMode != PlaybackDecoderMode.software) {
-        await _switchDecoder(
-          PlaybackDecoderMode.software,
-          automatic: true,
-          reason: 'Playback was dropping frames; compatibility mode enabled',
-        );
-      } else {
-        const reason =
-            'This stream is dropping too many frames on this device.';
-        if (_handleLibraryStartupFailure(reason, allowAfterStartup: true)) {
-          return;
-        }
-        await _tryNextStream(reason);
+      final value = await platform
+          .getProperty('frame-drop-count', waitForInitialization: false)
+          .timeout(const Duration(milliseconds: 500));
+      final fps = double.tryParse(
+        await _optionalNativeProperty(
+              platform,
+              'container-fps',
+            ).timeout(const Duration(milliseconds: 500)) ??
+            '',
+      );
+      if (!mounted ||
+          !_canApplyTrackSelection ||
+          revision != _mediaOpenRevision ||
+          _changingDecoder ||
+          _failingOver ||
+          _manualSourceSelectionInProgress) {
+        return;
       }
+      final degraded = _smoothnessPolicy.observe(
+        tick: _smoothnessClock.elapsed,
+        droppedFrames: int.tryParse(value),
+        sourceFps: fps,
+        playbackRate: _playbackRate,
+        eligible:
+            _player.state.playing &&
+            !_player.state.buffering &&
+            _performanceInForeground &&
+            _performanceSeekDepth == 0 &&
+            _seekDrainCompleter == null &&
+            _queuedSeekTarget == null,
+      );
+      if (!degraded) return;
+      const reason = 'This stream is dropping too many frames on this device.';
+      // Rendering loss is not evidence that software decoding is faster.
+      // Prefer another verified source, retaining position and audio intent.
+      if (widget.libraryPlayback != null) {
+        _handleLibraryStartupFailure(reason, allowAfterStartup: true);
+        return;
+      }
+      await _tryNextStream(
+        reason,
+        diagnosticReasonCode: 'performance_degraded',
+        preferCompatibleStream: true,
+      );
     } catch (_) {
       // Frame statistics are optional across libmpv builds.
+      _smoothnessPolicy.reset();
     } finally {
       _checkingPerformance = false;
     }
@@ -5500,7 +6293,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
           PlaybackDiagnosticOutcome.failed,
           reasonCode: failureReasonCode,
         );
-        if (mounted) setState(() => _playbackError = error.toString());
+        _showPlaybackError(error.toString());
       } finally {
         if (persistenceWasReady) _playbackPersistenceReady = true;
         _changingDecoder = false;
@@ -5592,83 +6385,17 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         PlaybackDiagnosticOutcome.failed,
         reasonCode: reasonCode,
       );
-      setState(() => _playbackError = error.toString());
+      _showPlaybackError(error.toString());
     } finally {
       _changingDecoder = false;
       _media3DecoderSwitchError = null;
     }
   }
 
-  Future<void> _retryPlayback() => _trackPlayerMutation(
-    () => _serializeMediaOpen(() async {
-      final position = _effectiveHandoffPosition();
-      final wasPlaying = _player.state.playing;
-      unawaited(
-        _playbackDiagnostics.fallbackAttempted(
-          fallbackKind: PlaybackDiagnosticFallbackKind.retry,
-          sourceKind: _diagnosticSourceKind,
-          decoder: _diagnosticDecoder,
-          codec: _player.state.track.video.codec,
-          reasonCode: 'user_retry',
-          attempt: ++_diagnosticFallbackAttempt,
-        ),
-      );
-      final diagnosticOpenAttempt = ++_diagnosticStreamOpenAttempt;
-      _playbackPerformance.endAttempt();
-      _performanceOpenAttempt = null;
-      final persistenceWasReady = _playbackPersistenceReady;
-      _playbackPersistenceReady = false;
-      setState(() => _playbackError = null);
-      try {
-        _videoFrameSeen = false;
-        _resetCompletionObservation(position);
-        await _configureNativePlayback();
-        final expectedStream = _currentStream;
-        final mediaRevision = await _openCurrentMedia(
-          diagnosticAttempt: diagnosticOpenAttempt,
-          play: wasPlaying,
-          expectedStream: expectedStream,
-          expectedSource: _source,
-          expectedHeaders: Map<String, String>.of(_httpHeaders),
-        );
-        if (mediaRevision == null) return;
-        _recordDiagnosticStreamOpenResult(
-          attempt: diagnosticOpenAttempt,
-          succeeded: true,
-        );
-        if (position > Duration.zero) await _restoreResumePosition(position);
-        if (!playerMediaOpenCanCommit(
-          expectedRevision: mediaRevision,
-          activeRevision: _mediaOpenRevision,
-          expectedStream: expectedStream,
-          activeStream: _currentStream,
-        )) {
-          return;
-        }
-        await _applySubtitle(
-          expectedMediaRevision: mediaRevision,
-          expectedStream: expectedStream,
-        );
-        await _applyPlayerTuning();
-        _startVideoWatchdog();
-        _startPerformanceWatchdog();
-        _showTrackMessage(_tr("Stream restarted"));
-      } catch (error) {
-        final reasonCode = playbackDiagnosticFailureReasonCode(error);
-        _recordDiagnosticStreamOpenResult(
-          attempt: diagnosticOpenAttempt,
-          succeeded: false,
-          reasonCode: reasonCode,
-        );
-        _recordDiagnosticOutcome(
-          PlaybackDiagnosticOutcome.failed,
-          reasonCode: reasonCode,
-        );
-        if (mounted) setState(() => _playbackError = error.toString());
-      } finally {
-        if (persistenceWasReady) _playbackPersistenceReady = true;
-      }
-    }),
+  // Options and the failure panel share the same verified reopen transaction.
+  // A healthy paused video stays paused; retrying a failed video requests play.
+  Future<void> _retryPlayback() => _retryCurrentStream(
+    play: _playbackError != null || _player.state.playing,
   );
 
   Stream<WebStreamSearchProgress> _webSourceSearch({bool refresh = false}) =>
@@ -5766,6 +6493,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
           providerId: option.stream.providerId,
           providerName: option.stream.providerName,
           providerEpisodeIdentity: option.stream.providerEpisodeIdentity,
+          episodeFileNameHint: option.stream.episodeFileNameHint,
         ),
         release: option.release,
       );
@@ -5997,10 +6725,12 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     _controlsTimer?.cancel();
     if (mounted) setState(() => _controlsVisible = true);
     final result = await _withHudAutoHideSuspended(
-      () => showDialog<_PlaybackMenuResult>(
+      () => showTetoDialog<_PlaybackMenuResult>(
         context: context,
-        barrierColor: const Color(0xD9000000),
-        builder: (context) => _PlaybackOptionsDialog(
+        barrierColor: PlatformCapabilities.windows
+            ? const Color(0x33000000)
+            : const Color(0xD9000000),
+        builder: (context) => PlayerPlaybackOptionsDialog(
           usesMedia3: _usesMedia3,
           decoderMode: _decoderMode,
           videoFit: _videoFit,
@@ -6041,20 +6771,32 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         await _openExternalPlayer();
       case 'subtitleSize':
         setState(() => _subtitleSize = result.value as double);
+        await ref
+            .read(settingsPreferencesProvider.notifier)
+            .setCaptionTextSize(_subtitleSize);
         _showTrackMessage(
           _tr("Subtitle size {value1}", {'value1': _subtitleSize.round()}),
         );
       case 'subtitlePosition':
-        setState(() => _subtitlePosition = result.value as int);
+        setState(() {
+          _subtitlePosition = result.value as int;
+          _captionPosition = const CaptionPosition();
+        });
         _showTrackMessage(
           _tr("Subtitle position {value1}%", {'value1': _subtitlePosition}),
         );
       case 'subtitleDelay':
+        if (!await _applyMedia3Timing(subtitleDelayMs: result.value as int)) {
+          return;
+        }
         setState(() => _subtitleDelayMs = result.value as int);
         _showTrackMessage(
           _tr("Subtitle delay {value1}ms", {'value1': _subtitleDelayMs}),
         );
       case 'audioDelay':
+        if (!await _applyMedia3Timing(audioDelayMs: result.value as int)) {
+          return;
+        }
         setState(() => _audioDelayMs = result.value as int);
         _showTrackMessage(
           _tr("Audio delay {value1}ms", {'value1': _audioDelayMs}),
@@ -6066,7 +6808,14 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
               ? _tr("High contrast subtitles on")
               : _tr("High contrast subtitles off"),
         );
+      case 'captionStudio':
+        await _openCaptionStudio();
+      case 'audio':
+        await _openAudioTrackPicker();
+      case 'captions':
+        await _openSubtitleTrackPicker();
       case 'nextStream':
+        setState(() => _playbackError = null);
         await _tryNextStream('Stream changed manually.', notify: false);
       case 'sources':
         await _openStreamSourcePicker();
@@ -6074,7 +6823,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         await _retryPlayback();
     }
     if (!mounted) return;
-    await _applyPlayerTuning();
+    await _refreshCaptionAppearance();
     if (!mounted) return;
     await _saveSeriesPreferences();
     if (!mounted) return;
@@ -6107,7 +6856,35 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       );
       return;
     }
+    String? packageName =
+        ref.read(settingsPreferencesProvider).preferredPlayer ==
+            PreferredPlayer.external
+        ? ref.read(settingsPreferencesProvider).selectedExternalPlayerPackage
+        : null;
+    if (PlatformCapabilities.windows && packageName == null) {
+      final installed = await AndroidTvBridge.instance
+          .installedExternalVideoPlayers();
+      if (!mounted) return;
+      if (installed.isEmpty) {
+        _showTrackMessage(_tr('No compatible external player is installed'));
+        return;
+      }
+      packageName = await _withHudAutoHideSuspended(
+        () => showPlayerTrackPicker<String>(
+          context: context,
+          title: _tr('External player'),
+          icon: Icons.open_in_new_rounded,
+          selectedValue: installed.first.packageName,
+          options: [
+            for (final player in installed)
+              PlayerTrackOption(value: player.packageName, label: player.label),
+          ],
+        ),
+      );
+      if (!mounted || packageName == null) return;
+    }
     final wasPlaying = _player.state.playing;
+    _startupPlay.cancel();
     var pausedForHandoff = false;
     try {
       if (wasPlaying) {
@@ -6118,13 +6895,8 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         uri: target.uri,
         localPath: target.localPath,
         mediaContentType: _currentStream.mediaContentType,
-        packageName:
-            ref.read(settingsPreferencesProvider).preferredPlayer ==
-                PreferredPlayer.external
-            ? ref
-                  .read(settingsPreferencesProvider)
-                  .selectedExternalPlayerPackage
-            : null,
+        packageName: packageName,
+        position: _effectiveHandoffPosition(),
       );
       if (!opened) {
         throw PlatformException(
@@ -6189,6 +6961,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         localPath: target.localPath,
         mediaContentType: _currentStream.mediaContentType,
         packageName: preferences.selectedExternalPlayerPackage,
+        position: resume,
       );
       if (!opened) {
         if (retainedProxyLease) {
@@ -6198,7 +6971,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       }
       if (!mounted) return true;
       final released = await _prepareForEngineHandoff(resume ?? Duration.zero);
-      if (released) _popPlayerRouteAfterHandoff(navigator);
+      if (released) await _popPlayerRouteAfterHandoff(navigator);
       return true;
     } on PlatformException catch (error) {
       if (retainedProxyLease) {
@@ -6241,6 +7014,42 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     );
   }
 
+  Future<bool> _applyMedia3Timing({
+    int? subtitleDelayMs,
+    int? audioDelayMs,
+  }) async {
+    final media3 = _media3Player;
+    if (media3 == null) return mounted;
+    final revision = _mediaOpenRevision;
+    try {
+      await _trackPlayerMutation(
+        () => _serializeMediaOpen(() async {
+          if (!_canApplyTrackSelection || revision != _mediaOpenRevision) {
+            return;
+          }
+          await media3.setOptions({
+            'subtitleDelayMs': (subtitleDelayMs ?? _subtitleDelayMs).clamp(
+              -5000,
+              5000,
+            ),
+            'audioDelayMs': (audioDelayMs ?? _audioDelayMs).clamp(-5000, 5000),
+          });
+        }),
+      );
+      return _canApplyTrackSelection && revision == _mediaOpenRevision;
+    } catch (_) {
+      if (mounted) {
+        _showTrackMessage(
+          _tr(
+            'Playback timing could not be applied. Try again or restart the stream.',
+          ),
+        );
+        _scheduleControlsHide();
+      }
+      return false;
+    }
+  }
+
   Future<void> _resetPlaybackRateForWatchParty() async {
     await _player.setRate(1);
     if (!mounted || _playbackRate == 1) return;
@@ -6279,25 +7088,46 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
   };
 
   KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
+    final desktopKeyboard =
+        PlatformCapabilities.windows &&
+        PlatformCapabilities.windows &&
+        event.deviceType != KeyEventDeviceType.gamepad;
     if (_engineHandoffInProgress) {
       _hiddenHudDpadSeek.cancel();
+      if (_handoffReleaseFailed) {
+        return handlePlayerReleaseRecoveryKey(
+          event,
+          onRetry: () => unawaited(_confirmExit()),
+        );
+      }
       return KeyEventResult.handled;
     }
 
-    if (_hiddenHudDpadSeek.handleKeyEvent(
-      event: event,
-      controlsVisible: _controlsVisible,
-      enabled: !_guestControlsLocked,
-      onSeek: (key, {required bool repeated}) {
-        final seconds = key == LogicalKeyboardKey.arrowLeft
-            ? -_seekBackSeconds
-            : _seekForwardSeconds;
-        unawaited(
-          _seekBy(Duration(seconds: seconds), capturePreview: !repeated),
-        );
-      },
-      onBlocked: _showGuestControlLockMessage,
-    )) {
+    if (_playbackErrorVisible) {
+      // The recovery focus scope owns navigation and activation. In
+      // particular, Down must not hide the HUD or steal the panel's focus.
+      if (event.logicalKey == LogicalKeyboardKey.goBack ||
+          event.logicalKey == LogicalKeyboardKey.browserBack ||
+          event.logicalKey == LogicalKeyboardKey.escape) {
+        if (event is KeyUpEvent) _dismissPlaybackError();
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+
+    if (!desktopKeyboard &&
+        _hiddenHudDpadSeek.handleKeyEvent(
+          event: event,
+          controlsVisible: _controlsVisible,
+          enabled: !_guestControlsLocked,
+          onSeek: (key, {required bool repeated}) {
+            final seconds = key == LogicalKeyboardKey.arrowLeft
+                ? -_seekBackSeconds
+                : _seekForwardSeconds;
+            unawaited(_seekBy(Duration(seconds: seconds)));
+          },
+          onBlocked: _showGuestControlLockMessage,
+        )) {
       return KeyEventResult.handled;
     }
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
@@ -6305,7 +7135,20 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     }
 
     final key = event.logicalKey;
+    if (desktopKeyboard &&
+        (HardwareKeyboard.instance.isControlPressed ||
+            HardwareKeyboard.instance.isAltPressed ||
+            HardwareKeyboard.instance.isMetaPressed ||
+            (key.keyLabel.length == 1 &&
+                RegExp('[a-zA-Z]').hasMatch(key.keyLabel)))) {
+      return KeyEventResult.ignored;
+    }
     if (event is KeyDownEvent && _controlsVisible) {
+      // D-pad movement within an already visible HUD is an interaction too.
+      // The skip affordance may have hidden after its translucent timeout.
+      if (_canSkipNow && _activeSkip != null) {
+        setState(() => _skipHudInteractionVersion++);
+      }
       if (key == LogicalKeyboardKey.arrowUp &&
           _canSkipNow &&
           _activeSkip != null &&
@@ -6313,7 +7156,9 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         // The skip action floats above the transport row. Give every control
         // the same one-press route to it instead of requiring the viewer to
         // traverse horizontally to the far edge of the HUD first.
-        _skipControlFocus.requestFocus();
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _skipFocusAvailable) _skipControlFocus.requestFocus();
+        });
         _showControls();
         return KeyEventResult.handled;
       }
@@ -6358,37 +7203,39 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       _showControls(focusControls: true);
       return KeyEventResult.handled;
     }
-    if (playerSeekOffsetForKey(
-          key,
-          backSeconds: _seekBackSeconds,
-          forwardSeconds: _seekForwardSeconds,
-        )
-        case final offset?) {
-      _seekBy(offset);
-      return KeyEventResult.handled;
+    if (!desktopKeyboard) {
+      if (playerSeekOffsetForKey(
+            key,
+            backSeconds: _seekBackSeconds,
+            forwardSeconds: _seekForwardSeconds,
+          )
+          case final offset?) {
+        _seekBy(offset);
+        return KeyEventResult.handled;
+      }
     }
     if (key == LogicalKeyboardKey.select ||
         key == LogicalKeyboardKey.enter ||
         key == LogicalKeyboardKey.numpadEnter ||
-        key == LogicalKeyboardKey.keyK) {
+        (!desktopKeyboard && key == LogicalKeyboardKey.keyK)) {
       _playOrPauseLocal();
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.keyS) {
+    if (!desktopKeyboard && key == LogicalKeyboardKey.keyS) {
       unawaited(_openSubtitleTrackPicker());
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.keyI && _canSkipNow) {
+    if (!desktopKeyboard && key == LogicalKeyboardKey.keyI && _canSkipNow) {
       _skipCurrentSegment();
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.keyM ||
+    if ((!desktopKeyboard && key == LogicalKeyboardKey.keyM) ||
         key == LogicalKeyboardKey.contextMenu ||
         key == LogicalKeyboardKey.gameButtonY) {
       unawaited(_openPlaybackMenu());
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.keyC) {
+    if (!desktopKeyboard && key == LogicalKeyboardKey.keyC) {
       if (_blockGuestLocalControl()) return KeyEventResult.handled;
       if (_softwareFallbackUsed) {
         _showTrackMessage(_tr("Compatibility decoder is already enabled"));
@@ -6402,7 +7249,7 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       }
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.keyA ||
+    if ((!desktopKeyboard && key == LogicalKeyboardKey.keyA) ||
         key == LogicalKeyboardKey.gameButtonX) {
       _cycleFit();
       return KeyEventResult.handled;
@@ -6410,31 +7257,22 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     return KeyEventResult.ignored;
   }
 
-  Future<void> _seekBy(Duration offset, {bool capturePreview = true}) async {
+  Future<void> _seekBy(Duration offset) async {
     if (_engineHandoffInProgress || _blockGuestLocalControl()) return;
-    // Invalidate a delayed screenshot as soon as a newer seek is requested,
-    // not only after the newer seek finishes. Otherwise the old capture can
-    // race the decoder and be shown with a stale timestamp.
-    final generation = ++_trickplayGeneration;
     _queuedSeekTarget = playerSeekTarget(
       position: _queuedSeekTarget ?? _player.state.position,
       offset: offset,
       duration: _player.state.duration,
     );
-    _queuedSeekCapturePreview = capturePreview;
-    _queuedSeekGeneration = generation;
     await _drainSeekQueue();
   }
 
-  Future<void> _seekTo(Duration target, {bool capturePreview = true}) async {
+  Future<void> _seekTo(Duration target) async {
     if (_engineHandoffInProgress || _blockGuestLocalControl()) return;
-    final generation = ++_trickplayGeneration;
     _queuedSeekTarget = playerScrubTarget(
       target: target,
       duration: _player.state.duration,
     );
-    _queuedSeekCapturePreview = capturePreview;
-    _queuedSeekGeneration = generation;
     await _drainSeekQueue();
   }
 
@@ -6454,33 +7292,16 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       while (_queuedSeekTarget != null) {
         if (_guestControlsLocked) {
           _queuedSeekTarget = null;
-          _queuedSeekCapturePreview = false;
-          _queuedSeekGeneration = 0;
           break;
         }
         final target = _queuedSeekTarget!;
-        final capturePreview = _queuedSeekCapturePreview;
-        final seekGeneration = _queuedSeekGeneration;
         _queuedSeekTarget = null;
-        _queuedSeekCapturePreview = false;
-        _queuedSeekGeneration = 0;
         _pendingInheritedResume = null;
         await _seekWithPerformanceDiagnostics(target);
         _recordCommittedSeek(target);
-        if (!_engineHandoffInProgress && capturePreview) {
-          final operation = _captureTrickplay(target, seekGeneration);
-          _trickplayOperations.add(operation);
-          unawaited(
-            operation.whenComplete(() {
-              _trickplayOperations.remove(operation);
-            }),
-          );
-        }
       }
     } catch (_) {
       _queuedSeekTarget = null;
-      _queuedSeekCapturePreview = false;
-      _queuedSeekGeneration = 0;
       if (mounted && !_engineHandoffInProgress) {
         _showTrackMessage(_tr("Could not seek to that position"));
       }
@@ -6497,67 +7318,60 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     if (drain != null) await drain.future;
   }
 
-  Future<void> _captureTrickplay(Duration target, int generation) async {
-    // Media3 scrubbing uses only the shared timestamp bubble, not a scene
-    // thumbnail. Skip the capture too, including committed and button seeks.
-    if (_usesMedia3) return;
+  Future<void> _openAudioTrackPicker() async {
+    if (_audioPickerOpen || !_canApplyTrackSelection) return;
+    if (_blockGuestLocalControl()) return;
+    _audioPickerOpen = true;
+    final revision = _mediaOpenRevision;
     try {
-      // media_kit can complete seek before the newly decoded frame reaches
-      // MPV's screenshot surface. Give it one short frame window, then keep
-      // only the newest request so rapid scrubbing cannot display an older
-      // scene with the latest timestamp.
-      await Future<void>.delayed(const Duration(milliseconds: 70));
-      if (!mounted || generation != _trickplayGeneration) return;
-      final bytes = await _player.screenshot(format: 'image/jpeg');
-      if (!mounted ||
-          generation != _trickplayGeneration ||
-          _engineHandoffInProgress ||
-          bytes == null ||
-          bytes.isEmpty) {
-        return;
-      }
-      _seekPreviewTimer?.cancel();
-      setState(() {
-        _seekPreview = bytes;
-        _seekPreviewPosition = target;
-      });
-      _seekPreviewTimer = Timer(const Duration(seconds: 2), () {
-        if (mounted) setState(() => _seekPreview = null);
-      });
+      await _showAudioTrackPicker();
     } catch (_) {
-      // Some protected video surfaces do not permit screenshots.
+      if (_canApplyTrackSelection && revision == _mediaOpenRevision) {
+        _showTrackMessage(_tr('Could not change audio. Please try again.'));
+        _showControls();
+      }
+    } finally {
+      _audioPickerOpen = false;
     }
   }
 
-  Future<void> _openAudioTrackPicker() async {
-    if (_blockGuestLocalControl()) return;
+  Future<void> _showAudioTrackPicker() async {
     final mediaRevision = _mediaOpenRevision;
     _controlsTimer?.cancel();
+    final libraryRequest = widget.libraryPlayback?.request;
     final expectsMultipleAudio = releaseAdvertisesMultipleAudio(
       _currentRelease.releaseName,
     );
-    if (expectsMultipleAudio) {
-      _showTrackMessage(_tr("Checking every embedded audio track…"));
-    }
-    final tracks = await _withHudAutoHideSuspended(
-      () => waitForStableTrackSnapshot<List<AudioTrack>>(
-        read: () async {
-          if (!mounted || _engineHandoffInProgress) return const <AudioTrack>[];
-          return _player.state.tracks.audio
-              .where((track) => track.id != 'auto' && track.id != 'no')
-              .toList(growable: false);
-        },
-        signature: mediaKitAudioTrackSignature,
-        hasTracks: (tracks) => tracks.isNotEmpty,
-        // A stable first track is not proof that demuxing is finished. Always
-        // use the short bounded window for a possible second track; release
-        // names advertising dual audio receive the longer window below.
-        isComplete: (tracks) => tracks.length >= 2,
-        maximumWait: expectsMultipleAudio
-            ? const Duration(seconds: 5)
-            : const Duration(seconds: 2),
-      ),
-    );
+    // Only server-managed audio needs a bounded classification window before
+    // choosing between embedded tracks and a typed library handoff. Ordinary
+    // files and web streams go straight to the live picker below.
+    final tracks =
+        libraryRequest != null && libraryRequest.serverAudioTracks.isNotEmpty
+        ? await _withHudAutoHideSuspended(
+            () => waitForStableTrackSnapshot<List<AudioTrack>>(
+              read: () async {
+                if (!mounted || _engineHandoffInProgress) {
+                  return const <AudioTrack>[];
+                }
+                return _player.state.tracks.audio
+                    .where((track) => track.id != 'auto' && track.id != 'no')
+                    .toList(growable: false);
+              },
+              signature: mediaKitAudioTrackSignature,
+              hasTracks: (tracks) => tracks.isNotEmpty,
+              // A stable first track is not proof that demuxing is finished. Always
+              // use the short bounded window for a possible second track; release
+              // names advertising dual audio receive the longer window below.
+              isComplete: (tracks) => tracks.length >= 2,
+              maximumWait: expectsMultipleAudio
+                  ? const Duration(seconds: 5)
+                  : const Duration(seconds: 2),
+            ),
+          )
+        : availablePlayerAudioTracks(
+            _player.state.tracks.audio,
+            _player.state.track.audio,
+          );
     if (!mounted ||
         _engineHandoffInProgress ||
         mediaRevision != _mediaOpenRevision) {
@@ -6567,7 +7381,6 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       _showControls(focusControls: true);
       return;
     }
-    final libraryRequest = widget.libraryPlayback?.request;
     final List<LibraryServerAudioTrack> serverTracks =
         libraryRequest?.serverAudioTracks ?? const <LibraryServerAudioTrack>[];
     if (libraryRequest != null &&
@@ -6601,7 +7414,13 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
               .toList(growable: false),
         ),
       );
-      if (!mounted || selectedId == null) {
+      if (!mounted ||
+          _engineHandoffInProgress ||
+          mediaRevision != _mediaOpenRevision) {
+        return;
+      }
+      if (_blockGuestLocalControl()) return;
+      if (selectedId == null) {
         if (mounted) _showControls();
         return;
       }
@@ -6654,37 +7473,15 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       }
       return;
     }
-    if (tracks.isEmpty) {
-      _showTrackMessage(
-        _tr("This file has no selectable embedded audio tracks"),
-      );
-      return;
-    }
     _controlsTimer?.cancel();
-    final currentId = _player.state.track.audio.id;
     final selectedId = await _withHudAutoHideSuspended(
-      () => showPlayerTrackPicker<String>(
+      () => showPlayerAudioPicker(
         context: context,
-        title: tracks.length == 1
-            ? expectsMultipleAudio
-                  ? _tr("Audio track (only 1 detected)")
-                  : _tr("Audio track (1 found)")
-            : _tr("Audio tracks ({value1} found)", {'value1': tracks.length}),
-        icon: Icons.audiotrack_rounded,
-        selectedValue: currentId,
-        options: tracks
-            .map(
-              (track) => PlayerTrackOption<String>(
-                value: track.id,
-                label:
-                    track.title ??
-                    track.language ??
-                    _tr('Track {value1}', {'value1': track.id}),
-                detail: mediaKitAudioTrackDetail(track),
-                icon: Icons.surround_sound_rounded,
-              ),
-            )
-            .toList(growable: false),
+        initialTracks: _player.state.tracks.audio,
+        tracks: _liveTrackPickerUpdates().map((tracks) => tracks.audio),
+        currentTrack: () => _player.state.track.audio,
+        expectsMultipleAudio: expectsMultipleAudio,
+        canChooseStream: _animeFeaturesEnabled && _currentStream.isWebStream,
       ),
     );
     if (!mounted) return;
@@ -6692,11 +7489,24 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       _showControls(focusControls: true);
       return;
     }
-    if (selectedId == null) {
+    if (selectedId == null || selectedId == PlayerAudioMenuAction.close) {
       _showControls();
       return;
     }
-    final selected = tracks.firstWhere((track) => track.id == selectedId);
+    if (mediaRevision != _mediaOpenRevision || _engineHandoffInProgress) return;
+    if (selectedId == PlayerAudioMenuAction.chooseStream) {
+      await _openStreamSourcePicker();
+      return;
+    }
+    final selected = availablePlayerAudioTracks(
+      _player.state.tracks.audio,
+      _player.state.track.audio,
+    ).where((track) => track.id == selectedId).firstOrNull;
+    if (selected == null) {
+      _showTrackMessage(_tr('Could not change audio. Please try again.'));
+      _showControls();
+      return;
+    }
     var applied = false;
     await _trackPlayerMutation(
       () => _serializeMediaOpen(() async {
@@ -6849,80 +7659,188 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
   }
 
   Future<void> _openSubtitleTrackPicker() async {
+    if (_captionPickerOpen || !_canApplyTrackSelection) return;
     if (_blockGuestLocalControl()) return;
-    final mediaRevision = _mediaOpenRevision;
-    _controlsTimer?.cancel();
-    _showTrackMessage(_tr("Checking embedded and external captions…"));
-    final discovered = await _withHudAutoHideSuspended(
-      () => waitForStableTrackSnapshot<List<SubtitleTrack>>(
-        read: () async {
-          if (!mounted || _engineHandoffInProgress) {
-            return const <SubtitleTrack>[];
-          }
-          return _player.state.tracks.subtitle
-              .where((track) => track.id != 'auto' && track.id != 'no')
-              .toList(growable: false);
+    _captionPickerOpen = true;
+    try {
+      await _showSubtitleTrackPicker();
+    } finally {
+      _captionPickerOpen = false;
+    }
+  }
+
+  Stream<Tracks> _liveTrackPickerUpdates() => playerTrackPickerUpdates(
+    choices: _player.stream.tracks,
+    selection: _player.stream.track,
+    readChoices: () => _player.state.tracks,
+  );
+
+  bool _captionDefaultsSaving = false;
+
+  void _recordCaptionPreferenceDiagnostic(
+    String stage, {
+    CaptionTrackPreference? selected,
+  }) {
+    // Role/scope only: no title, episode-local ID, sidecar URL or account data.
+    unawaited(
+      _database.recordDiagnosticEvent(
+        category: 'player-captions',
+        message: 'Caption preference selection',
+        details: {
+          'stage': stage,
+          'engine': _usesMedia3 ? 'media3' : 'mpv',
+          'status': _seriesPreferences.captionScope.name,
+          'mode': _seriesPreferences.subtitleTrackPreference.name,
+          if (selected != null) 'kind': selected.name,
         },
-        signature: mediaKitSubtitleTrackSignature,
-        hasTracks: (tracks) => tracks.isNotEmpty,
-        maximumWait: _currentStream.externalSubtitle != null
-            ? const Duration(seconds: 4)
-            : const Duration(seconds: 3),
       ),
     );
-    if (!mounted ||
-        _engineHandoffInProgress ||
-        mediaRevision != _mediaOpenRevision) {
+  }
+
+  Future<void> _saveCurrentCaptionsForSeries() async {
+    if (_captionDefaultsSaving || !_canApplyTrackSelection) return;
+    if (_blockGuestLocalControl()) return;
+    final mediaId = _catalogAnilistMediaId;
+    if (mediaId == null || !_seriesPreferencesReady) {
+      _showTrackMessage(
+        _tr('Series caption defaults are not available for this video.'),
+      );
       return;
     }
-    if (_blockGuestLocalControl()) {
-      _showControls(focusControls: true);
-      return;
-    }
-    // media_kit can select a URI subtitle before it adds that external track
-    // to the demuxer's published list. Keep the selected track visible in the
-    // picker instead of incorrectly presenting only "Off".
-    final current = _player.state.track.subtitle;
-    final embedded = <SubtitleTrack>[
-      ...discovered,
-      if (current.id != 'auto' &&
-          current.id != 'no' &&
-          !discovered.any((track) => track.id == current.id))
-        current,
-    ];
-    final tracks = <SubtitleTrack>[SubtitleTrack.no(), ...embedded];
-    _controlsTimer?.cancel();
-    final currentId = _player.state.track.subtitle.id;
-    final selectedId = await _withHudAutoHideSuspended(
-      () => showPlayerTrackPicker<String>(
-        context: context,
-        title: _tr("Closed captions"),
-        icon: Icons.closed_caption_rounded,
-        selectedValue: currentId,
-        options: tracks
-            .map((track) {
-              final trackLanguage = canonicalPlayerTrackLanguage(
+    final revision = _mediaOpenRevision;
+    _captionDefaultsSaving = true;
+    try {
+      await _serializeMediaOpen(() async {
+        if (!_canApplyTrackSelection || revision != _mediaOpenRevision) return;
+        final track = _player.state.track.subtitle;
+        if (track.id == 'auto') {
+          _showTrackMessage(_tr('Choose a caption track or Off first.'));
+          return;
+        }
+        final appearance =
+            effectiveCaptionSettings(
+              ref.read(settingsPreferencesProvider),
+              _seriesPreferences,
+            ).copyWith(
+              captionTextColor: _captionTextColor.toARGB32(),
+              captionBackgroundColor: _captionBackgroundColor.toARGB32(),
+              captionOutlineColor: _captionOutlineColor.toARGB32(),
+              captionOutlineWidth: _captionOutlineWidth,
+              captionTextSize: _subtitleSize,
+              captionPosition: _captionPosition,
+            );
+        final saved =
+            rememberSeriesCaptionSelection(
+              series: _seriesPreferences,
+              appearance: appearance,
+              enabled: track.id != 'no',
+              language: canonicalPlayerTrackLanguage(
                 language: track.language,
                 title: track.title,
-              );
-              return PlayerTrackOption<String>(
-                value: track.id,
-                label: track.id == 'no'
-                    ? _tr("Off")
-                    : track.title ??
-                          track.language ??
-                          _tr('Track {value1}', {'value1': track.id}),
-                detail: track.id == 'no'
-                    ? _tr('Disable captions')
-                    : trackLanguage.isEmpty
-                    ? track.language
-                    : _tr(captionLanguageDisplayName(trackLanguage)),
-                icon: track.id == 'no'
-                    ? Icons.closed_caption_disabled_rounded
-                    : Icons.closed_caption_rounded,
-              );
-            })
-            .toList(growable: false),
+              ),
+              trackPreference: track.id == 'no'
+                  ? null
+                  : captionTrackPreferenceForTitle(track.title),
+            ).copyWith(
+              highContrastSubtitles: _highContrastSubtitles,
+              subtitleDelayMs: _subtitleDelayMs,
+              subtitlePosition: _subtitlePosition,
+            );
+        await _database.saveSeriesPreferences(mediaId, saved);
+        if (!_canApplyTrackSelection || revision != _mediaOpenRevision) return;
+        _seriesPreferences = saved;
+        _recordCaptionPreferenceDiagnostic('saved');
+        _invalidateNextEpisodePreparation();
+        _showTrackMessage(_tr('Captions saved for this series'));
+      });
+    } catch (_) {
+      if (mounted && revision == _mediaOpenRevision) {
+        _showTrackMessage(_tr('Could not save captions. Please try again.'));
+      }
+    } finally {
+      _captionDefaultsSaving = false;
+      if (mounted && revision == _mediaOpenRevision) _showControls();
+    }
+  }
+
+  bool get _canUseGlobalCaptionDefaults =>
+      _catalogAnilistMediaId != null &&
+      _seriesPreferencesReady &&
+      _seriesPreferences.captionScope == CaptionPreferenceScope.series &&
+      (_seriesPreferences.subtitlePreferenceSet ||
+          _seriesPreferences.captionSettings != null);
+
+  Future<void> _useGlobalCaptionsForSeries() async {
+    final mediaId = _catalogAnilistMediaId;
+    if (mediaId == null ||
+        !_canUseGlobalCaptionDefaults ||
+        _captionDefaultsSaving ||
+        !_canApplyTrackSelection ||
+        _blockGuestLocalControl()) {
+      return;
+    }
+    final revision = _mediaOpenRevision;
+    _captionDefaultsSaving = true;
+    bool isCurrent() =>
+        _canApplyTrackSelection && revision == _mediaOpenRevision;
+    try {
+      await _trackPlayerMutation(
+        () => _serializeMediaOpen(() async {
+          if (!isCurrent()) return;
+          final latest = await _database.seriesPreferences(mediaId);
+          if (!isCurrent()) return;
+          await _database.saveSeriesPreferences(
+            mediaId,
+            useGlobalCaptionDefaults(latest),
+          );
+          if (!isCurrent()) return;
+          _seriesPreferences = useGlobalCaptionDefaults(_seriesPreferences);
+          _preferredSubtitleSelected = false;
+          _applyCaptionDefaultForRelease(_currentRelease);
+          _invalidateNextEpisodePreparation();
+          await _applyPreferredSubtitle(
+            _player.state.tracks,
+            expectedMediaRevision: revision,
+          );
+        }),
+      );
+      if (!isCurrent()) return;
+      _syncCaptionAppearance(ref.read(settingsPreferencesProvider));
+      _showTrackMessage(_tr('Using global captions for this series.'));
+    } catch (_) {
+      if (isCurrent()) {
+        _showTrackMessage(_tr('Caption settings could not be applied.'));
+      }
+    } finally {
+      _captionDefaultsSaving = false;
+      if (isCurrent()) _showControls(focusControls: true);
+    }
+  }
+
+  Future<void> _showSubtitleTrackPicker() async {
+    final mediaRevision = _mediaOpenRevision;
+    _controlsTimer?.cancel();
+    final selectedId = await _withHudAutoHideSuspended(
+      () => showPlayerCaptionPicker(
+        context: context,
+        initialTracks: _player.state.tracks.subtitle,
+        tracks: _liveTrackPickerUpdates().map((tracks) => tracks.subtitle),
+        currentTrack: () => _player.state.track.subtitle,
+        preferenceScope: _catalogAnilistMediaId == null
+            ? CaptionPreferenceScope.global
+            : _seriesPreferences.captionScope,
+        canSaveForSeries:
+            _catalogAnilistMediaId != null && _seriesPreferencesReady,
+        canUseGlobalDefaults: _canUseGlobalCaptionDefaults,
+        savedSeriesTrack:
+            _canUseGlobalCaptionDefaults &&
+                _seriesPreferences.subtitlePreferenceSet &&
+                _seriesPreferences.subtitleEnabled
+            ? (
+                language: _seriesPreferences.subtitleLanguage,
+                role: _seriesPreferences.subtitleTrackPreference,
+              )
+            : null,
       ),
     );
     if (!mounted || mediaRevision != _mediaOpenRevision) return;
@@ -6934,7 +7852,27 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       _showControls();
       return;
     }
-    final selected = tracks.firstWhere((track) => track.id == selectedId);
+    if (selectedId == PlayerCaptionMenuAction.studio) {
+      await _openCaptionStudio();
+      return;
+    }
+    if (selectedId == PlayerCaptionMenuAction.saveForSeries) {
+      await _saveCurrentCaptionsForSeries();
+      return;
+    }
+    if (selectedId == PlayerCaptionMenuAction.useGlobalDefaults) {
+      await _useGlobalCaptionsForSeries();
+      return;
+    }
+    final selected = availablePlayerCaptionTracks(
+      _player.state.tracks.subtitle,
+      _player.state.track.subtitle,
+    ).where((track) => track.id == selectedId).firstOrNull;
+    if (selected == null) {
+      _showTrackMessage(_tr('Could not change captions. Please try again.'));
+      _showControls();
+      return;
+    }
     if (_engineHandoffInProgress || !_canApplyTrackSelection) return;
     var applied = false;
     try {
@@ -6962,8 +7900,14 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
                 : selectedLanguage,
             subtitleEnabled: selected.id != 'no',
             subtitlePreferenceSet: true,
+            subtitleTrackPreference: selected.id == 'no'
+                ? _seriesPreferences.subtitleTrackPreference
+                : captionTrackPreferenceForTitle(selected.title),
           );
-          if (_catalogAnilistMediaId == null || !_seriesPreferencesReady) {
+          if (_catalogAnilistMediaId == null ||
+              !_seriesPreferencesReady ||
+              _seriesPreferences.captionScope ==
+                  CaptionPreferenceScope.global) {
             await ref
                 .read(settingsPreferencesProvider.notifier)
                 .setPreferredCaptionSelection(
@@ -6975,7 +7919,21 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
                       : selectedLanguage,
                 );
           } else {
+            final appearance =
+                effectiveCaptionSettings(
+                  ref.read(settingsPreferencesProvider),
+                  _seriesPreferences,
+                ).copyWith(
+                  preferredCaptionMode: selected.id == 'no'
+                      ? PreferredCaptionMode.disabled
+                      : PreferredCaptionMode.enabled,
+                  preferredCaptionLanguage: _seriesPreferences.subtitleLanguage,
+                );
+            _seriesPreferences = _seriesPreferences.copyWith(
+              captionSettings: captureCaptionSettings(appearance),
+            );
             await _saveSeriesPreferences();
+            _recordCaptionPreferenceDiagnostic('saved');
           }
           _invalidateNextEpisodePreparation();
           applied = true;
@@ -7001,6 +7959,123 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
             }),
     );
     _showControls();
+  }
+
+  bool _captionStudioOpening = false;
+
+  Future<void> _openCaptionStudio() async {
+    if (_captionStudioOpening ||
+        !_canApplyTrackSelection ||
+        _blockGuestLocalControl()) {
+      return;
+    }
+    _captionStudioOpening = true;
+    final revision = _mediaOpenRevision;
+    final viewport = MediaQuery.sizeOf(context);
+    final videoFit = _videoFit;
+    final engine = _usesMedia3 ? PreferredPlayer.media3 : PreferredPlayer.mpv;
+    try {
+      await _withHudAutoHideSuspended(() async {
+        // Both engines expose their video surface without HUD or caption text.
+        // Capture before the route covers/detaches the Android video view.
+        final frame = await captureCaptionPreviewFrame(
+          capture: () => _player.screenshot(format: 'image/jpeg'),
+          isCurrent: () =>
+              _canApplyTrackSelection && revision == _mediaOpenRevision,
+        );
+        if (!mounted ||
+            !_canApplyTrackSelection ||
+            revision != _mediaOpenRevision) {
+          return;
+        }
+        await Navigator.of(context).push<void>(
+          MaterialPageRoute(
+            fullscreenDialog: true,
+            builder: (_) => CaptionStudioScreen(
+              playerOverride: engine,
+              playbackFrame: frame,
+              playbackViewport: viewport,
+              videoFit: videoFit,
+              seriesMediaId: _seriesPreferencesReady
+                  ? _catalogAnilistMediaId
+                  : null,
+              seriesTitle: widget.launch.episode.title,
+            ),
+          ),
+        );
+      });
+    } finally {
+      _captionStudioOpening = false;
+    }
+    if (!_canApplyTrackSelection || revision != _mediaOpenRevision) return;
+    {
+      try {
+        if (_catalogAnilistMediaId case final mediaId?
+            when _seriesPreferencesReady) {
+          final latest = await _database.seriesPreferences(mediaId);
+          _seriesPreferences = _seriesPreferences.copyWith(
+            captionScope: latest.captionScope,
+            captionSettings: latest.captionSettings,
+            subtitlePreferenceSet: latest.subtitlePreferenceSet,
+            subtitleTrackPreference: latest.subtitleTrackPreference,
+            subtitleLanguage: latest.subtitleLanguage,
+            subtitleEnabled: latest.subtitleEnabled,
+          );
+        }
+        if (!_canApplyTrackSelection || revision != _mediaOpenRevision) return;
+        _syncCaptionAppearance(
+          effectiveCaptionSettings(
+            ref.read(settingsPreferencesProvider),
+            _seriesPreferences,
+          ),
+        );
+        await _trackPlayerMutation(
+          () => _serializeMediaOpen(() async {
+            if (!_canApplyTrackSelection || revision != _mediaOpenRevision) {
+              return;
+            }
+            _preferredSubtitleSelected = false;
+            _applyCaptionDefaultForRelease(_currentRelease);
+            await _applyPreferredSubtitle(
+              _player.state.tracks,
+              expectedMediaRevision: revision,
+            );
+            if (_canApplyTrackSelection && revision == _mediaOpenRevision) {
+              await _saveSeriesPreferences();
+            }
+          }),
+        );
+      } catch (_) {
+        if (_canApplyTrackSelection) {
+          _showTrackMessage(_tr('Caption settings could not be applied.'));
+        }
+      }
+    }
+    if (_canApplyTrackSelection) _showControls(focusControls: true);
+  }
+
+  Future<void> _showPendingProgressMessage(
+    TrackingSyncService service, {
+    required int episode,
+    required int? anilistMediaId,
+    required int? malMediaId,
+    required int mediaRevision,
+  }) async {
+    try {
+      final pending = await service.isEpisodeSyncPending(
+        completedEpisodes: episode,
+        anilistMediaId: anilistMediaId,
+        malMediaId: malMediaId,
+      );
+      if (pending &&
+          mounted &&
+          _mediaOpenRevision == mediaRevision &&
+          _trackMessage == null) {
+        _showTrackMessage('Saved locally · Sync pending');
+      }
+    } catch (_) {
+      // Status feedback must not cause playback or sync to retry.
+    }
   }
 
   void _showTrackMessage(String message) {
@@ -7033,13 +8108,22 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
 
   void _playOrPauseLocal() {
     if (_blockGuestLocalControl()) return;
+    _startupPlay.cancel();
+    if (_playbackError != null) {
+      unawaited(_retryCurrentStream());
+      return;
+    }
     unawaited(_player.playOrPause());
   }
 
   bool get _skipFocusAvailable =>
-      !_guestControlsLocked && _canSkipNow && _activeSkip != null;
+      !_playbackErrorVisible &&
+      !_guestControlsLocked &&
+      _canSkipNow &&
+      _activeSkip != null;
 
   void _requestPrimaryPlayerFocus() {
+    if (_playbackErrorVisible) return;
     if (_skipFocusAvailable) {
       _skipControlFocus.requestFocus();
     } else if (_guestControlsLocked) {
@@ -7049,11 +8133,16 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     }
   }
 
-  void _showControls({bool focusControls = false}) {
+  void _showControls({
+    bool focusControls = false,
+    bool pointerInteraction = false,
+  }) {
+    if (_playbackErrorVisible) return;
     _hiddenHudDpadSeek.cancel();
     final wasHidden = !_controlsVisible;
     if (mounted && wasHidden) setState(() => _controlsVisible = true);
-    if (focusControls || (wasHidden && _skipFocusAvailable)) {
+    if (focusControls ||
+        (wasHidden && _skipFocusAvailable && !pointerInteraction)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         _requestPrimaryPlayerFocus();
@@ -7064,11 +8153,46 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
 
   void _handlePlayerHudInteraction() {
     if (_engineHandoffInProgress) return;
+    if (mounted) setState(() => _skipHudInteractionVersion++);
     _showControls();
   }
 
   bool get _hudAutoHideSuspended =>
-      _progressScrubActive || _hudAutoHideHoldCount > 0;
+      _playbackErrorVisible ||
+      _desktopVolumeDragging ||
+      _progressScrubActive ||
+      _hudAutoHideHoldCount > 0;
+
+  void _showPlaybackError(String message) {
+    if (!mounted || _engineHandoffInProgress) return;
+    _controlsTimer?.cancel();
+    _videoWatchdog?.cancel();
+    _performanceWatchdog?.cancel();
+    _hiddenHudDpadSeek.cancel();
+    _startupPlay.cancel();
+    setState(() {
+      _playbackError = _tr(
+        playerFailureMessage(message, canChooseStream: _animeFeaturesEnabled),
+      );
+      _playbackErrorDismissed = false;
+      _controlsVisible = false;
+      _trackMessage = null;
+    });
+  }
+
+  void _dismissPlaybackError() {
+    if (!mounted || !_playbackErrorVisible) return;
+    // Keep the terminal failure latched until an explicit retry/source
+    // change. Repeated native DNS errors must not restart automatic recovery.
+    setState(() => _playbackErrorDismissed = true);
+    _showControls(focusControls: true);
+  }
+
+  void _retryNextStreamAfterError() {
+    if (!mounted || _guestControlsLocked || _failingOver) return;
+    setState(() => _playbackError = null);
+    unawaited(_tryNextStream('Selected after failure', notify: false));
+  }
 
   Future<T> _withHudAutoHideSuspended<T>(Future<T> Function() operation) async {
     _hudAutoHideHoldCount += 1;
@@ -7142,8 +8266,27 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     }
   }
 
-  void _handleSurfaceTap() {
+  Future<void> _setDesktopVolume(double volume) async {
     if (_engineHandoffInProgress) return;
+    final next = volume.clamp(0, 100).toDouble();
+    if (next > 0) _lastDesktopVolume = next;
+    try {
+      await _player.setVolume(next);
+    } catch (_) {
+      if (mounted) {
+        _showTrackMessage(_tr('Could not change volume. Try again.'));
+      }
+    }
+  }
+
+  void _muteDesktopVolume() {
+    final current = _player.state.volume;
+    if (current > 0) _lastDesktopVolume = current.clamp(0, 100);
+    unawaited(_setDesktopVolume(current > 0 ? 0 : _lastDesktopVolume));
+  }
+
+  void _handleSurfaceTap() {
+    if (_engineHandoffInProgress || _playbackErrorVisible) return;
     if (_controlsVisible) {
       _hideControls();
     } else {
@@ -7151,8 +8294,31 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     }
   }
 
+  void _handleDesktopSurfaceTap() {
+    if (_engineHandoffInProgress ||
+        _playbackErrorVisible ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    _playOrPauseLocal();
+    _showControls(pointerInteraction: true);
+  }
+
+  void _handleDesktopVolumeInteraction(bool active) {
+    if (!mounted || _desktopVolumeDragging == active) return;
+    _desktopVolumeDragging = active;
+    _controlsTimer?.cancel();
+    if (!active && _controlsVisible && !_hudAutoHideSuspended) {
+      _scheduleControlsHide();
+    }
+  }
+
   void _handleSurfaceDoubleTap() {
-    if (_engineHandoffInProgress) return;
+    if (_engineHandoffInProgress || _playbackErrorVisible) return;
+    if (PlatformCapabilities.windows) {
+      unawaited(ref.read(desktopFullscreenProvider.notifier).toggle());
+      return;
+    }
     final details = _touchDoubleTapDetails;
     if (details == null || !mounted) return;
     final width = MediaQuery.sizeOf(context).width;
@@ -7174,11 +8340,12 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       final navigator = Navigator.of(context);
       final position = _pendingHandoffPosition ?? Duration.zero;
       if (await _prepareForEngineHandoff(position)) {
-        _popPlayerRouteAfterHandoff(navigator);
+        await _popPlayerRouteAfterHandoff(navigator);
       }
       return;
     }
     _confirmingExit = true;
+    _startupPlay.cancel();
     // The HUD idle timer belongs to the player route, not the modal. If it
     // fires while the confirmation is open it hides the controls and requests
     // the video surface focus through the dialog on some Android TV devices.
@@ -7191,9 +8358,12 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
         // A decoder that is already failing may reject pause. Exiting must
         // remain reachable even in that state, so the dialog is independent
         // of a successful pause acknowledgement.
-        try {
-          await _player.pause();
-        } catch (_) {}
+        await runBestEffortPlayerCleanup(
+          () => _trackPlayerMutation(() async {
+            await _player.pause();
+          }),
+          timeout: _playerExitPauseTimeout,
+        );
       }
       if (!mounted) return;
       exit = await _withHudAutoHideSuspended(
@@ -7207,43 +8377,52 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     }
     if (!mounted) return;
     if (exit == true) {
+      ref
+          .read(watchPartyControllerProvider.notifier)
+          .hostStartedBrowsing(_watchPartyPlayback);
       final navigator = Navigator.of(context);
       final position = _effectiveHandoffPosition();
       _pendingHandoffPosition = position;
       if (await _prepareForEngineHandoff(position)) {
-        _popPlayerRouteAfterHandoff(navigator);
+        await _popPlayerRouteAfterHandoff(navigator);
       }
     } else {
-      if (shouldTemporarilyPause) {
-        try {
-          await _player.play();
-        } catch (_) {
-          // Keep the player screen responsive if a broken decoder cannot resume.
-        }
+      // A role/media change can begin a route handoff while this dialog is
+      // open. Dismissing it must not resume an engine already being released,
+      // or override the new host after this participant became a guest.
+      if (_engineHandoffInProgress || _playerReleasedForHandoff) return;
+      if (shouldTemporarilyPause && !_guestControlsLocked) {
+        await runBestEffortPlayerCleanup(
+          () => _trackPlayerMutation(() async {
+            await _player.play();
+          }),
+          timeout: _playerExitPauseTimeout,
+        );
       }
-      if (mounted) _showControls(focusControls: true);
+      if (mounted && !_engineHandoffInProgress) {
+        _showControls(focusControls: true);
+      }
     }
   }
 
   Future<void> _releaseAfterUnexpectedRouteDispose() async {
+    _recordPlayerTeardownStage('cleanup_started');
     final released = await _handoffRelease.release(() async {
-      try {
+      final commandsDrained = await runBestEffortPlayerCleanup(() async {
         await _waitForPlayerMutations().timeout(_playerMutationReleaseTimeout);
-        final trickplayOperations = List<Future<void>>.of(_trickplayOperations);
-        if (trickplayOperations.isNotEmpty) {
-          await Future.wait(trickplayOperations);
-        }
-      } catch (_) {
-        // A failed command or screenshot is already terminal. Decoder disposal
-        // remains authoritative during unexpected route teardown.
-      }
-      try {
+      }, timeout: _playerMutationReleaseTimeout);
+      _recordPlayerTeardownStage(
+        'commands_drained',
+        completed: commandsDrained,
+      );
+      final stopped = await runBestEffortPlayerCleanup(() async {
         await _player.stop();
-      } catch (_) {
-        // dispose() is still authoritative for a failed decoder.
-      }
+      }, timeout: _playerStopReleaseTimeout);
+      _recordPlayerTeardownStage('stop_finished', completed: stopped);
       await _detachAndroidVideoOutputBeforeRelease();
+      _recordPlayerTeardownStage('native_release_started');
       await _player.dispose();
+      _recordPlayerTeardownStage('native_release_completed', completed: true);
     });
     if (!released) {
       // All dependencies used here were cached during initState. Never read a
@@ -7263,6 +8442,13 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
 
   @override
   void dispose() {
+    _startupPlay.cancel();
+    _removeWindowsLifecycle?.call();
+    _desktopSubtitleSubscription?.cancel();
+    _desktopWorkflowSubscription?.cancel();
+    unawaited(_desktopMiniController?.set(false));
+    _presencePresentationGeneration++;
+    _presencePresentationSubscription?.close();
     if (_diagnosticLastOutcome != PlaybackDiagnosticOutcome.failed &&
         _diagnosticLastOutcome != PlaybackDiagnosticOutcome.completed) {
       _recordDiagnosticOutcome(
@@ -7271,6 +8457,12 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
             : PlaybackDiagnosticOutcome.exitedBeforeStart,
       );
     }
+    unawaited(
+      AndroidTvBridge.instance.recordPlayerCrashPhase(
+        media3: _usesMedia3,
+        phase: PlayerCrashPhase.routeDisposed,
+      ),
+    );
     WidgetsBinding.instance.removeObserver(this);
     _playbackPerformance.dispose();
     _bufferingSubscription?.cancel();
@@ -7290,7 +8482,13 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       );
     }
     if (!_engineHandoffInProgress && !_playerReleasedForHandoff) {
-      unawaited(_persistPlayback(_effectiveHandoffPosition(), force: true));
+      unawaited(
+        _persistPlayback(
+          _effectiveHandoffPosition(),
+          force: true,
+          refreshProviders: false,
+        ),
+      );
       unawaited(_saveSeriesPreferences());
     }
     if (!_nativePlaybackStateClearedForHandoff) {
@@ -7301,8 +8499,6 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
     _hiddenHudDpadSeek.dispose();
     _videoWatchdog?.cancel();
     _performanceWatchdog?.cancel();
-    _seekPreviewTimer?.cancel();
-    _trickplayGeneration++;
     if (!_engineHandoffInProgress) {
       _progressSubscription?.cancel();
       _tracksSubscription?.cancel();
@@ -7342,289 +8538,367 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
       canPop: _allowExit,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) {
-          unawaited(_confirmExit());
+          if (_playbackErrorVisible) {
+            _dismissPlaybackError();
+          } else {
+            unawaited(_confirmExit());
+          }
         }
       },
       child: Scaffold(
         backgroundColor: Colors.black,
-        body: Focus(
-          focusNode: _playerRootFocus,
-          autofocus: true,
-          onKeyEvent: _handleKey,
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: _handleSurfaceTap,
-            onDoubleTapDown: (details) => _touchDoubleTapDetails = details,
-            onDoubleTap: _handleSurfaceDoubleTap,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                if (!_engineHandoffInProgress && _media3Player != null)
-                  Media3VideoSurface(
-                    player: _media3Player!,
-                    fit: _videoFit,
-                    useSurfaceView: _media3SurfaceViewEnabled,
-                  )
-                else if (!_engineHandoffInProgress)
-                  Video(
-                    controller: _controller!,
-                    controls: NoVideoControls,
-                    fit: _videoFit,
-                    subtitleViewConfiguration: SubtitleViewConfiguration(
-                      style: TextStyle(
-                        color: _captionTextColor,
-                        fontSize: _subtitleSize,
-                        height: 1.25,
-                        fontWeight: FontWeight.w600,
-                        shadows: [
-                          Shadow(
-                            color: Colors.black,
-                            blurRadius: 5,
-                            offset: Offset(2, 2),
-                          ),
-                        ],
-                        backgroundColor: _highContrastSubtitles
-                            ? const Color(0xDD000000)
-                            : _captionBackgroundColor,
-                      ),
-                    ),
-                  )
-                else
-                  const ColoredBox(
-                    key: ValueKey('mpv-engine-handoff-shield'),
-                    color: Colors.black,
-                  ),
-                if (!_engineHandoffInProgress)
-                  StreamBuilder<bool>(
-                    stream: _player.stream.buffering,
-                    initialData: _player.state.buffering,
-                    builder: (context, snapshot) {
-                      if (snapshot.data != true) return const SizedBox.shrink();
-                      return Center(
-                        child: CircularProgressIndicator(
-                          color: palette.secondaryAccent,
+        body: DesktopPlaybackShortcuts(
+          enabled: !_engineHandoffInProgress && !_playbackErrorVisible,
+          onToggle: _playOrPauseLocal,
+          onFullscreen: () =>
+              unawaited(ref.read(desktopFullscreenProvider.notifier).toggle()),
+          onSeek: (direction) => unawaited(
+            _seekBy(
+              Duration(
+                seconds: direction < 0
+                    ? -_seekBackSeconds
+                    : _seekForwardSeconds,
+              ),
+            ),
+          ),
+          onVolume: (delta) =>
+              unawaited(_setDesktopVolume(_player.state.volume + delta)),
+          onMute: _muteDesktopVolume,
+          onPreviousEpisode: _previousEpisodeControlEnabled
+              ? () => unawaited(_playPreviousEpisode())
+              : null,
+          onNextEpisode: _nextEpisodeControlEnabled
+              ? () => unawaited(_playNextEpisode())
+              : null,
+          onAudio: _openAudioTrackPicker,
+          onSubtitles: _openSubtitleTrackPicker,
+          onOptions: _openPlaybackMenu,
+          onPicture: _cycleFit,
+          onCompatibilityDecoder: () {
+            if (_blockGuestLocalControl()) return;
+            if (_softwareFallbackUsed) {
+              _showTrackMessage(
+                _tr('Compatibility decoder is already enabled'),
+              );
+            } else {
+              unawaited(
+                _switchDecoder(
+                  PlaybackDecoderMode.software,
+                  reason: 'User selected the compatibility decoder.',
+                ),
+              );
+            }
+          },
+          onSkipSegment: _canSkipNow
+              ? () => unawaited(_skipCurrentSegment())
+              : null,
+          child: Focus(
+            focusNode: _playerRootFocus,
+            autofocus: true,
+            onKeyEvent: _handleKey,
+            child: PlayerSurfaceInteractions(
+              desktop: PlatformCapabilities.windows,
+              onTogglePlayback: _handleDesktopSurfaceTap,
+              onToggleHud: _handleSurfaceTap,
+              onPointerActivity: () {
+                if (!_engineHandoffInProgress &&
+                    !_playbackErrorVisible &&
+                    ModalRoute.of(context)?.isCurrent == true) {
+                  _showControls(pointerInteraction: true);
+                }
+              },
+              onDoubleTapDown: (details) => _touchDoubleTapDetails = details,
+              onDoubleTap: _handleSurfaceDoubleTap,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (!_engineHandoffInProgress && _media3Player != null)
+                    Media3VideoSurface(
+                      player: _media3Player!,
+                      fit: _videoFit,
+                      useSurfaceView: _media3SurfaceViewEnabled,
+                    )
+                  else if (!_engineHandoffInProgress)
+                    Video(
+                      controller: _controller!,
+                      controls: NoVideoControls,
+                      fit: _videoFit,
+                      subtitleViewConfiguration: SubtitleViewConfiguration(
+                        style: TextStyle(
+                          color: _captionTextColor,
+                          fontSize: _subtitleSize,
+                          height: 1.25,
+                          fontWeight: FontWeight.w600,
+                          shadows: [
+                            Shadow(
+                              color: Colors.black,
+                              blurRadius: 5,
+                              offset: Offset(2, 2),
+                            ),
+                          ],
+                          backgroundColor: _highContrastSubtitles
+                              ? const Color(0xDD000000)
+                              : _captionBackgroundColor,
                         ),
-                      );
-                    },
-                  ),
-                if (!_engineHandoffInProgress)
-                  Positioned(
-                    left: 34 + MediaQuery.paddingOf(context).left,
-                    right: MediaQuery.sizeOf(context).width / 2,
-                    top: 28 + MediaQuery.paddingOf(context).top,
-                    child: StreamBuilder<bool>(
-                      stream: _player.stream.playing,
-                      initialData: _player.state.playing,
+                      ),
+                    )
+                  else
+                    ColoredBox(
+                      key: ValueKey('mpv-engine-handoff-shield'),
+                      color: Colors.black,
+                      child: _handoffReleaseFailed
+                          ? PlayerReleaseRecoveryPanel(
+                              onRetry: () => unawaited(_confirmExit()),
+                            )
+                          : Center(
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  CircularProgressIndicator(
+                                    color: palette.secondaryAccent,
+                                  ),
+                                  const SizedBox(height: 18),
+                                  Text(
+                                    _tr('Closing player…'),
+                                    style: Theme.of(
+                                      context,
+                                    ).textTheme.titleMedium,
+                                  ),
+                                ],
+                              ),
+                            ),
+                    ),
+                  if (!_engineHandoffInProgress && _playbackError == null)
+                    StreamBuilder<bool>(
+                      stream: _player.stream.buffering,
+                      initialData: _player.state.buffering,
                       builder: (context, snapshot) {
-                        final paused = snapshot.data == false;
-                        return PlayerPausedMetadataOverlay(
-                          visible:
-                              _controlsVisible &&
-                              _playerHasStartedPlayback &&
-                              paused &&
-                              !_completionHandled &&
-                              _playbackError == null,
-                          episodeTitle: _pausedHudEpisodeTitle,
-                          description: _pausedHudDescription,
+                        if (snapshot.data != true) {
+                          return const SizedBox.shrink();
+                        }
+                        return Center(
+                          child: CircularProgressIndicator(
+                            color: palette.secondaryAccent,
+                          ),
                         );
                       },
                     ),
-                  ),
-                if (!_engineHandoffInProgress)
-                  ExcludeFocus(
-                    excluding: !_controlsVisible,
-                    child: IgnorePointer(
-                      ignoring: !_controlsVisible,
-                      child: AnimatedOpacity(
-                        opacity: _controlsVisible ? 1 : 0,
-                        duration: const Duration(milliseconds: 180),
-                        child: FocusScope(
-                          node: _transportFocusScope,
-                          child: _UnifiedMpvPlayerChrome(
-                            player: _player,
-                            engineKey: _engineKey,
-                            engineLabel: _engineLabel,
-                            title: widget.title,
-                            streamLabel:
-                                _currentStream.providerName ??
-                                '${widget.debridService.displayName} stream',
-                            decoderMode: _decoderMode,
-                            partyStatus: watchPartyPlayerStatus(
-                              ref.read(watchPartyControllerProvider),
-                              localizations: _uiLocalizations,
-                            ),
-                            watchingCount: _watchPartyWatchingCount,
-                            playbackControlsLocked: _guestControlsLocked,
-                            playFocusNode: _playControlFocus,
-                            progressFocusNode: _progressControlFocus,
-                            seekBackSeconds: _seekBackSeconds,
-                            seekForwardSeconds: _seekForwardSeconds,
-                            onSeek: _seekTo,
-                            onSeekPreview:
-                                !_usesMedia3 &&
-                                    supportsProvisionalSeekPreview(
-                                      _currentStream,
+                  if (!_engineHandoffInProgress)
+                    Positioned(
+                      left: 34 + MediaQuery.paddingOf(context).left,
+                      right: 34 + MediaQuery.paddingOf(context).right,
+                      top: 28 + MediaQuery.paddingOf(context).top,
+                      child: StreamBuilder<bool>(
+                        stream: _player.stream.playing,
+                        initialData: _player.state.playing,
+                        builder: (context, snapshot) {
+                          final paused = snapshot.data == false;
+                          return PlayerPausedMetadataOverlay(
+                            visible:
+                                !ref.watch(desktopMiniPlayerProvider) &&
+                                _controlsVisible &&
+                                _playerHasStartedPlayback &&
+                                paused &&
+                                !_completionHandled &&
+                                _playbackError == null,
+                            episodeTitle: _pausedHudEpisodeTitle,
+                            episodeNumber: _catalogEpisodeNumber,
+                            descriptionMaxWidth:
+                                MediaQuery.sizeOf(context).width * .5,
+                            description: _pausedHudDescription,
+                          );
+                        },
+                      ),
+                    ),
+                  if (!_engineHandoffInProgress)
+                    ExcludeFocus(
+                      excluding: !_controlsVisible || _playbackErrorVisible,
+                      child: IgnorePointer(
+                        ignoring: !_controlsVisible || _playbackErrorVisible,
+                        child: AnimatedOpacity(
+                          opacity: _controlsVisible && !_playbackErrorVisible
+                              ? 1
+                              : 0,
+                          duration: _controlsVisible
+                              ? Duration.zero
+                              : TetoUiMotion.duration(
+                                  context,
+                                  TetoUiMotion.hud,
+                                ),
+                          curve: TetoUiMotion.curve,
+                          child: FocusScope(
+                            node: _transportFocusScope,
+                            child: _UnifiedMpvPlayerChrome(
+                              onMute: _muteDesktopVolume,
+                              desktopControls: PlatformCapabilities.windows
+                                  ? DesktopPlayerTools(
+                                      volume: _player.stream.volume,
+                                      initialVolume: _player.state.volume,
+                                      onInteraction:
+                                          _handlePlayerHudInteraction,
+                                      onVolume: (value) =>
+                                          unawaited(_setDesktopVolume(value)),
+                                      onMute: _muteDesktopVolume,
+                                      onVolumeInteractionChanged:
+                                          _handleDesktopVolumeInteraction,
                                     )
-                                ? (target) {
-                                    unawaited(_seekTo(target));
-                                  }
-                                : null,
-                            onRewind: () =>
-                                _seekBy(Duration(seconds: -_seekBackSeconds)),
-                            onPlayPause: _playOrPauseLocal,
-                            onForward: () =>
-                                _seekBy(Duration(seconds: _seekForwardSeconds)),
-                            onPreviousEpisode: _hasPreviousEpisodeControl
-                                ? () => unawaited(_playPreviousEpisode())
-                                : null,
-                            previousEpisodeEnabled:
-                                _previousEpisodeControlEnabled,
-                            onNextEpisode: _hasNextEpisodeControl
-                                ? () => unawaited(_playNextEpisode())
-                                : null,
-                            nextEpisodeEnabled: _nextEpisodeControlEnabled,
-                            onAudio: _openAudioTrackPicker,
-                            onSubtitles: _openSubtitleTrackPicker,
-                            onFit: _cycleFit,
-                            playbackRate: _playbackRate,
-                            onPlaybackSpeed: _openPlaybackSpeedPicker,
-                            playbackSpeedFocusNode: _playbackSpeedFocus,
-                            playbackSpeedEnabled: !_watchPartyActive,
-                            onSources:
-                                _animeFeaturesEnabled &&
-                                    (_currentStream.isWebStream ||
-                                        _currentStream.isDirectTorrent)
-                                ? _openStreamSourcePicker
-                                : null,
-                            onWatchTogether: watchPartyEnabled
-                                ? _openWatchParty
-                                : null,
-                            watchTogetherFocusNode: _watchTogetherFocus,
-                            onInteraction: _handlePlayerHudInteraction,
-                            onScrubInteractionChanged:
-                                _handleProgressScrubInteraction,
-                            onOptions: _openPlaybackMenu,
-                            onDismiss: _hideControls,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                if (!_guestControlsLocked && _canSkipNow && _activeSkip != null)
-                  AnimatedPositioned(
-                    duration: const Duration(milliseconds: 180),
-                    curve: Curves.easeOutCubic,
-                    right: MediaQuery.sizeOf(context).width < 720 ? 18 : 38,
-                    bottom: playerSkipOverlayBottomInset(
-                      viewport: MediaQuery.sizeOf(context),
-                      controlsVisible: _controlsVisible,
-                      safeAreaBottom: MediaQuery.paddingOf(context).bottom,
-                      textScaleFactor: MediaQuery.textScalerOf(
-                        context,
-                      ).scale(1),
-                      expandedHeader:
-                          _watchPartyStatus != null ||
-                          _watchPartyWatchingCount != null,
-                      scrubbing: _progressScrubActive,
-                    ),
-                    child: TetoSkipSegmentOverlay(
-                      key: ValueKey(
-                        'player-skip-${skipSegmentKey(_activeSkip!)}',
-                      ),
-                      focusNode: _skipControlFocus,
-                      label: _tr(_activeSkip!.actionLabel),
-                      onPressed: () {
-                        _handlePlayerHudInteraction();
-                        unawaited(_skipCurrentSegment());
-                      },
-                    ),
-                  ),
-                if (_playbackError case final error?)
-                  Positioned(
-                    left: 34,
-                    right: 34,
-                    bottom: 110,
-                    child: _PlaybackError(
-                      message: error,
-                      controlsLocked: _guestControlsLocked,
-                      onRetry: () => unawaited(_retryCurrentStream()),
-                      onNextStream: _animeFeaturesEnabled
-                          ? () => unawaited(
-                              _tryNextStream(
-                                'Selected after failure',
-                                notify: false,
+                                  : null,
+                              onBack: PlatformCapabilities.windows
+                                  ? () => unawaited(_confirmExit())
+                                  : null,
+                              player: _player,
+                              backdropBlurEnabled:
+                                  _controlsVisible && !_playbackErrorVisible,
+                              engineKey: _engineKey,
+                              title: widget.title,
+                              streamLabel:
+                                  _currentStream.providerName ??
+                                  '${widget.debridService.displayName} stream',
+                              partyStatus: watchPartyPlayerStatus(
+                                ref.read(watchPartyControllerProvider),
+                                compact: true,
+                                localizations: _uiLocalizations,
                               ),
-                            )
-                          : null,
-                      onChooseStream: () => unawaited(_returnToStreamPicker()),
-                    ),
-                  ),
-                if (_trackMessage case final message?)
-                  Center(
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 20,
-                        vertical: 12,
-                      ),
-                      decoration: BoxDecoration(
-                        color: palette.playerSurface(
-                          defaultColor: const Color(0xEE0A0A0A),
-                        ),
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: Text(
-                        message,
-                        style: Theme.of(context).textTheme.titleMedium,
-                      ),
-                    ),
-                  ),
-                if (_seekPreview case final preview? when !_usesMedia3)
-                  Positioned(
-                    left: playerSeekPreviewLeft(
-                      viewportWidth: MediaQuery.sizeOf(context).width,
-                      position: _seekPreviewPosition ?? Duration.zero,
-                      duration: _player.state.duration,
-                    ),
-                    bottom: playerSeekPreviewBottom(
-                      viewportWidth: MediaQuery.sizeOf(context).width,
-                      viewportHeight: MediaQuery.sizeOf(context).height,
-                    ),
-                    child: Container(
-                      width: 210,
-                      padding: const EdgeInsets.all(4),
-                      decoration: BoxDecoration(
-                        color: palette.playerSurface(
-                          defaultColor: Colors.black,
-                        ),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: palette.accentBright),
-                      ),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          AspectRatio(
-                            aspectRatio: 16 / 9,
-                            child: Image.memory(
-                              preview,
-                              fit: BoxFit.cover,
-                              gaplessPlayback: true,
+                              watchingCount: _watchPartyWatchingCount,
+                              playbackControlsLocked: _guestControlsLocked,
+                              playFocusNode: _playControlFocus,
+                              progressFocusNode: _progressControlFocus,
+                              seekBackSeconds: _seekBackSeconds,
+                              seekForwardSeconds: _seekForwardSeconds,
+                              onSeek: _seekTo,
+                              onSeekPreview:
+                                  supportsProvisionalSeekPreview(_currentStream)
+                                  ? (target) {
+                                      unawaited(_seekTo(target));
+                                    }
+                                  : null,
+                              onRewind: () =>
+                                  _seekBy(Duration(seconds: -_seekBackSeconds)),
+                              onPlayPause: _playOrPauseLocal,
+                              onForward: () => _seekBy(
+                                Duration(seconds: _seekForwardSeconds),
+                              ),
+                              onPreviousEpisode: _hasPreviousEpisodeControl
+                                  ? () => unawaited(_playPreviousEpisode())
+                                  : null,
+                              previousEpisodeEnabled:
+                                  _previousEpisodeControlEnabled,
+                              onNextEpisode: _hasNextEpisodeControl
+                                  ? () => unawaited(_playNextEpisode())
+                                  : null,
+                              nextEpisodeEnabled: _nextEpisodeControlEnabled,
+                              onAudio: _openAudioTrackPicker,
+                              onSubtitles: _openSubtitleTrackPicker,
+                              onSaveSeriesCaptions: () =>
+                                  unawaited(_saveCurrentCaptionsForSeries()),
+                              onFit: _cycleFit,
+                              playbackRate: _playbackRate,
+                              onPlaybackSpeed: _openPlaybackSpeedPicker,
+                              playbackSpeedFocusNode: _playbackSpeedFocus,
+                              playbackSpeedEnabled: !_watchPartyActive,
+                              onSources:
+                                  _animeFeaturesEnabled &&
+                                      (_currentStream.isWebStream ||
+                                          _currentStream.isDirectTorrent)
+                                  ? _openStreamSourcePicker
+                                  : null,
+                              onWatchTogether: watchPartyEnabled
+                                  ? _openWatchParty
+                                  : null,
+                              watchTogetherFocusNode: _watchTogetherFocus,
+                              onInteraction: _handlePlayerHudInteraction,
+                              onScrubInteractionChanged:
+                                  _handleProgressScrubInteraction,
+                              onOptions: _openPlaybackMenu,
+                              onDismiss: _hideControls,
                             ),
                           ),
-                          const SizedBox(height: 3),
-                          Text(
-                            _formatPlayerDuration(
-                              _seekPreviewPosition ?? Duration.zero,
-                            ),
-                            style: const TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w900,
-                            ),
-                          ),
-                        ],
+                        ),
                       ),
                     ),
-                  ),
-              ],
+                  if (!_playbackErrorVisible &&
+                      !_guestControlsLocked &&
+                      _canSkipNow &&
+                      _activeSkip != null)
+                    AnimatedPositioned(
+                      duration: TetoUiMotion.duration(
+                        context,
+                        TetoUiMotion.reveal,
+                      ),
+                      curve: Curves.easeOutCubic,
+                      right: MediaQuery.sizeOf(context).width < 720 ? 18 : 38,
+                      bottom: playerSkipOverlayBottomInset(
+                        viewport: MediaQuery.sizeOf(context),
+                        desktopControls: PlatformCapabilities.windows,
+                        controlsVisible: _controlsVisible,
+                        safeAreaBottom: MediaQuery.paddingOf(context).bottom,
+                        textScaleFactor: MediaQuery.textScalerOf(
+                          context,
+                        ).scale(1),
+                        expandedHeader:
+                            _watchPartyStatus != null ||
+                            _watchPartyWatchingCount != null,
+                        scrubbing: _progressScrubActive,
+                      ),
+                      child: TetoSkipSegmentOverlay(
+                        key: ValueKey(
+                          'player-skip-${skipSegmentKey(_activeSkip!)}',
+                        ),
+                        focusNode: _skipControlFocus,
+                        controlsVisible: _controlsVisible,
+                        hudInteractionVersion: _skipHudInteractionVersion,
+                        onHidden: () {
+                          if (_skipControlFocus.hasFocus) {
+                            _playControlFocus.requestFocus();
+                          }
+                        },
+                        label: _tr(_activeSkip!.actionLabel),
+                        onPressed: () {
+                          _handlePlayerHudInteraction();
+                          unawaited(_skipCurrentSegment());
+                        },
+                      ),
+                    ),
+                  if (_playbackErrorVisible)
+                    Positioned.fill(
+                      child: PlayerPlaybackErrorPanel(
+                        message: _playbackError!,
+                        resumePosition: _effectiveHandoffPosition(),
+                        controlsLocked: _guestControlsLocked,
+                        onRetry: () => unawaited(_retryCurrentStream()),
+                        onNextStream: _animeFeaturesEnabled
+                            ? _retryNextStreamAfterError
+                            : null,
+                        onChooseStream: _animeFeaturesEnabled
+                            ? () => unawaited(_returnToStreamPicker())
+                            : null,
+                        onOptions: () => unawaited(_openPlaybackMenu()),
+                        onDismiss: _dismissPlaybackError,
+                        onExit: () => unawaited(_confirmExit()),
+                      ),
+                    ),
+                  if (_trackMessage case final message?
+                      when !_playbackErrorVisible)
+                    Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 20,
+                          vertical: 12,
+                        ),
+                        decoration: BoxDecoration(
+                          color: palette.playerSurface(
+                            defaultColor: const Color(0xEE0A0A0A),
+                          ),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          message,
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
           ),
         ),
@@ -7633,14 +8907,14 @@ class _MpvTvPlayerScreenState extends ConsumerState<MpvTvPlayerScreen>
   }
 }
 
-class _UnifiedMpvPlayerChrome extends StatelessWidget {
+class _UnifiedMpvPlayerChrome extends ConsumerWidget {
   const _UnifiedMpvPlayerChrome({
     required this.player,
+    required this.onMute,
+    required this.backdropBlurEnabled,
     required this.engineKey,
-    required this.engineLabel,
     required this.title,
     required this.streamLabel,
-    required this.decoderMode,
     this.partyStatus,
     this.watchingCount,
     required this.playbackControlsLocked,
@@ -7659,6 +8933,7 @@ class _UnifiedMpvPlayerChrome extends StatelessWidget {
     this.nextEpisodeEnabled = true,
     required this.onAudio,
     required this.onSubtitles,
+    required this.onSaveSeriesCaptions,
     required this.onFit,
     required this.playbackRate,
     required this.onPlaybackSpeed,
@@ -7671,14 +8946,18 @@ class _UnifiedMpvPlayerChrome extends StatelessWidget {
     required this.onScrubInteractionChanged,
     required this.onOptions,
     required this.onDismiss,
+    this.desktopControls,
+    this.onBack,
   });
 
   final Player player;
+  final VoidCallback onMute;
+  final Widget? desktopControls;
+  final VoidCallback? onBack;
+  final bool backdropBlurEnabled;
   final String engineKey;
-  final String engineLabel;
   final String title;
   final String streamLabel;
-  final PlaybackDecoderMode decoderMode;
   final String? partyStatus;
   final int? watchingCount;
   final bool playbackControlsLocked;
@@ -7697,6 +8976,7 @@ class _UnifiedMpvPlayerChrome extends StatelessWidget {
   final bool nextEpisodeEnabled;
   final VoidCallback onAudio;
   final VoidCallback onSubtitles;
+  final VoidCallback onSaveSeriesCaptions;
   final VoidCallback onFit;
   final double playbackRate;
   final VoidCallback onPlaybackSpeed;
@@ -7711,54 +8991,90 @@ class _UnifiedMpvPlayerChrome extends StatelessWidget {
   final VoidCallback onDismiss;
 
   @override
-  Widget build(BuildContext context) {
-    return StreamBuilder<Duration>(
-      stream: player.stream.position,
-      initialData: player.state.position,
-      builder: (context, positionSnapshot) => StreamBuilder<Duration>(
-        stream: player.stream.duration,
-        initialData: player.state.duration,
-        builder: (context, durationSnapshot) => StreamBuilder<bool>(
-          stream: player.stream.playing,
-          initialData: player.state.playing,
-          builder: (context, playingSnapshot) => TetoPlayerChrome(
-            engineKey: engineKey,
-            engineLabel: '$engineLabel - ${playbackDecoderLabel(decoderMode)}',
-            partyStatus: partyStatus,
-            watchingCount: watchingCount,
-            playbackControlsLocked: playbackControlsLocked,
-            title: title,
-            streamLabel: streamLabel,
-            position: positionSnapshot.data ?? Duration.zero,
-            duration: durationSnapshot.data ?? Duration.zero,
-            isPlaying: playingSnapshot.data ?? false,
-            playFocusNode: playFocusNode,
-            progressFocusNode: progressFocusNode,
-            seekBackSeconds: seekBackSeconds,
-            seekForwardSeconds: seekForwardSeconds,
-            onSeek: onSeek,
-            onSeekPreview: onSeekPreview,
-            onRewind: onRewind,
-            onPlayPause: onPlayPause,
-            onForward: onForward,
-            onPreviousEpisode: onPreviousEpisode,
-            previousEpisodeEnabled: previousEpisodeEnabled,
-            onNextEpisode: onNextEpisode,
-            nextEpisodeEnabled: nextEpisodeEnabled,
-            onAudio: onAudio,
-            onSubtitles: onSubtitles,
-            onPicture: onFit,
-            onPlaybackSpeed: onPlaybackSpeed,
-            playbackSpeed: playbackRate,
-            playbackSpeedFocusNode: playbackSpeedFocusNode,
-            playbackSpeedEnabled: playbackSpeedEnabled,
-            onSources: onSources,
-            onWatchTogether: onWatchTogether,
-            watchTogetherFocusNode: watchTogetherFocusNode,
-            onInteraction: onInteraction,
-            onScrubInteractionChanged: onScrubInteractionChanged,
-            onOptions: onOptions,
-            onDismiss: onDismiss,
+  Widget build(BuildContext context, WidgetRef ref) {
+    return StreamBuilder<VideoParams>(
+      key: ObjectKey(player),
+      stream: player.stream.videoParams,
+      initialData: player.state.videoParams,
+      builder: (context, videoSnapshot) => StreamBuilder<Duration>(
+        stream: player.stream.position,
+        initialData: player.state.position,
+        builder: (context, positionSnapshot) => StreamBuilder<Duration>(
+          stream: player.stream.duration,
+          initialData: player.state.duration,
+          builder: (context, durationSnapshot) => StreamBuilder<bool>(
+            stream: player.stream.playing,
+            initialData: player.state.playing,
+            builder: (context, playingSnapshot) =>
+                ref.watch(desktopMiniPlayerProvider)
+                ? DesktopMiniPlayerChrome(
+                    title: title,
+                    partyStatus: partyStatus,
+                    watchingCount: watchingCount,
+                    videoResolution: PlayerVideoResolution.fromDimensions(
+                      videoSnapshot.data?.w,
+                      videoSnapshot.data?.h,
+                    ),
+                    playing: playingSnapshot.data ?? false,
+                    position: positionSnapshot.data ?? Duration.zero,
+                    duration: durationSnapshot.data ?? Duration.zero,
+                    onPlay: onPlayPause,
+                    onSeek: onSeek,
+                    onMute: onMute,
+                    onBack: onBack,
+                    locked: playbackControlsLocked,
+                  )
+                : TetoPlayerChrome(
+                    videoResolution: PlayerVideoResolution.fromDimensions(
+                      videoSnapshot.data?.w,
+                      videoSnapshot.data?.h,
+                    ),
+                    desktopControls: desktopControls,
+                    onBack: onBack,
+                    engineKey: engineKey,
+                    backdropBlurEnabled: backdropBlurEnabled,
+                    partyStatus: partyStatus,
+                    watchingCount: watchingCount,
+                    playbackControlsLocked: playbackControlsLocked,
+                    title: title,
+                    streamLabel: streamLabel,
+                    position: positionSnapshot.data ?? Duration.zero,
+                    duration: durationSnapshot.data ?? Duration.zero,
+                    isPlaying: playingSnapshot.data ?? false,
+                    playFocusNode: playFocusNode,
+                    progressFocusNode: progressFocusNode,
+                    seekBackSeconds: seekBackSeconds,
+                    seekForwardSeconds: seekForwardSeconds,
+                    onSeek: onSeek,
+                    onSeekPreview: onSeekPreview,
+                    onRewind: onRewind,
+                    onPlayPause: onPlayPause,
+                    onForward: onForward,
+                    onPreviousEpisode: onPreviousEpisode,
+                    previousEpisodeEnabled: previousEpisodeEnabled,
+                    onNextEpisode: onNextEpisode,
+                    nextEpisodeEnabled: nextEpisodeEnabled,
+                    onAudio: onAudio,
+                    onSubtitles: onSubtitles,
+                    onSaveSeriesCaptions: onSaveSeriesCaptions,
+                    onPicture: onFit,
+                    onPlaybackSpeed: onPlaybackSpeed,
+                    playbackSpeed: playbackRate,
+                    playbackSpeedFocusNode: playbackSpeedFocusNode,
+                    playbackSpeedEnabled: playbackSpeedEnabled,
+                    onSources: onSources,
+                    onWatchTogether: onWatchTogether,
+                    watchTogetherFocusNode: watchTogetherFocusNode,
+                    onInteraction: onInteraction,
+                    onScrubInteractionChanged: onScrubInteractionChanged,
+                    onOptions: onOptions,
+                    onDismiss: onDismiss,
+                    footerHint: desktopControls == null
+                        ? 'D-pad controls  |  J/L seek  |  Menu/Y options'
+                        : desktopPlaybackShortcutHint(
+                            DesktopShortcutScope.bindingsOf(context),
+                          ),
+                  ),
           ),
         ),
       ),
@@ -7766,8 +9082,9 @@ class _UnifiedMpvPlayerChrome extends StatelessWidget {
   }
 }
 
-class _PlaybackOptionsDialog extends StatelessWidget {
-  const _PlaybackOptionsDialog({
+class PlayerPlaybackOptionsDialog extends StatelessWidget {
+  const PlayerPlaybackOptionsDialog({
+    super.key,
     this.usesMedia3 = false,
     required this.decoderMode,
     required this.videoFit,
@@ -7804,194 +9121,232 @@ class _PlaybackOptionsDialog extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = context.appPalette;
-    return Dialog(
-      backgroundColor: Colors.transparent,
-      insetPadding: const EdgeInsets.all(12),
-      child: SafeArea(
-        child: SingleChildScrollView(
-          child: Container(
-            constraints: const BoxConstraints(maxWidth: 900),
-            padding: const EdgeInsets.all(22),
-            decoration: BoxDecoration(
-              color: palette.playerSurface(),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: palette.accent.withValues(alpha: .55)),
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(Icons.tune_rounded, color: palette.accentBright),
-                    const SizedBox(width: 9),
-                    Text(
-                      context.tr("Playback options"),
-                      style: Theme.of(context).textTheme.headlineSmall,
-                    ),
-                    const Spacer(),
-                    Text(
-                      context.tr("Changes apply immediately"),
-                      style: TextStyle(color: palette.mutedText, fontSize: 11),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                _OptionSection(
-                  title: context.tr("DECODER"),
-                  children: [
-                    for (final mode in PlaybackDecoderMode.values.where(
-                      (mode) =>
-                          !usesMedia3 ||
-                          mode != PlaybackDecoderMode.hardwareDirect,
-                    ))
-                      _OptionChip(
-                        label: context.tr(playbackDecoderLabel(mode)),
-                        selected: decoderMode == mode,
-                        autofocus: decoderMode == mode,
-                        onPressed: () => _close(context, 'decoder', mode),
-                      ),
-                    _OptionChip(
-                      label: context.tr("Restart stream"),
-                      icon: Icons.refresh_rounded,
-                      onPressed: () => _close(context, 'retry', true),
-                    ),
-                    if (hasAlternateStreams)
-                      _OptionChip(
-                        label: context.tr("Try next stream"),
-                        icon: Icons.swap_horiz_rounded,
-                        onPressed: () => _close(context, 'nextStream', true),
-                      ),
-                    if (hasDirectSources)
-                      _OptionChip(
-                        label: context.tr("Sources & quality"),
-                        icon: Icons.video_library_rounded,
-                        onPressed: () => _close(context, 'sources', true),
-                      ),
-                    if (canOpenExternally)
-                      _OptionChip(
-                        label: context.tr("Open externally"),
-                        icon: Icons.open_in_new_rounded,
-                        onPressed: () => _close(context, 'external', true),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                _OptionSection(
-                  title: context.tr("PICTURE"),
-                  children: [
-                    _OptionChip(
-                      label: context.tr("Fit"),
-                      selected: videoFit == BoxFit.contain,
-                      onPressed: () => _close(context, 'fit', BoxFit.contain),
-                    ),
-                    _OptionChip(
-                      label: context.tr("Fill screen"),
-                      selected: videoFit == BoxFit.cover,
-                      onPressed: () => _close(context, 'fit', BoxFit.cover),
-                    ),
-                    _OptionChip(
-                      label: context.tr("Stretch"),
-                      selected: videoFit == BoxFit.fill,
-                      onPressed: () => _close(context, 'fit', BoxFit.fill),
-                    ),
-                  ],
-                ),
-                if (playbackSpeedEnabled) ...[
-                  const SizedBox(height: 12),
-                  _OptionSection(
-                    title: context.tr("SPEED"),
+    final panel = SafeArea(
+      child: SingleChildScrollView(
+        child: Container(
+          constraints: BoxConstraints(
+            maxWidth: PlatformCapabilities.windows ? 440 : 900,
+          ),
+          padding: EdgeInsets.all(PlatformCapabilities.windows ? 14 : 22),
+          decoration: BoxDecoration(
+            color: palette.playerSurface(),
+            borderRadius: BorderRadius.circular(TetoBoxStyle.radius),
+            border: Border.all(color: TetoBoxStyle.outline(palette)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      for (final rate in playerPlaybackSpeedValues)
-                        _OptionChip(
-                          label: playerPlaybackSpeedLabel(rate),
-                          selected: playbackRate == rate,
-                          onPressed: () => _close(context, 'rate', rate),
+                      Icon(Icons.tune_rounded, color: palette.accentBright),
+                      const SizedBox(width: 9),
+                      Flexible(
+                        child: Text(
+                          context.tr("Playback options"),
+                          style: Theme.of(context).textTheme.headlineSmall,
                         ),
+                      ),
                     ],
                   ),
+                  Text(
+                    context.tr("Changes apply immediately"),
+                    style: TextStyle(color: palette.mutedText, fontSize: 11),
+                  ),
                 ],
-                const SizedBox(height: 12),
-                _OptionSection(
-                  title: context.tr("SUBTITLE SIZE"),
-                  children: [
-                    for (final size in const [28.0, 34.0, 42.0, 50.0])
-                      _OptionChip(
-                        label: switch (size) {
-                          28 => context.tr("Small"),
-                          34 => context.tr("Medium"),
-                          42 => context.tr("Large"),
-                          _ => context.tr("Extra large"),
-                        },
-                        selected: subtitleSize == size,
-                        onPressed: () => _close(context, 'subtitleSize', size),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                _OptionSection(
-                  title: context.tr("SUBTITLE STYLE"),
-                  children: [
-                    for (final position in const [78, 90, 100])
-                      _OptionChip(
-                        label: switch (position) {
-                          78 => context.tr("Higher"),
-                          90 => context.tr("Raised"),
-                          _ => context.tr("Bottom"),
-                        },
-                        selected: subtitlePosition == position,
-                        onPressed: () =>
-                            _close(context, 'subtitlePosition', position),
-                      ),
+              ),
+              const SizedBox(height: 16),
+              _OptionSection(
+                title: context.tr('Audio & captions'),
+                children: [
+                  _OptionChip(
+                    label: context.tr('Audio'),
+                    icon: Icons.audiotrack_rounded,
+                    onPressed: () => _close(context, 'audio', true),
+                  ),
+                  _OptionChip(
+                    label: context.tr('Closed captions'),
+                    icon: Icons.closed_caption_rounded,
+                    onPressed: () => _close(context, 'captions', true),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              _OptionSection(
+                title: context.tr("DECODER"),
+                children: [
+                  for (final mode in PlaybackDecoderMode.values.where(
+                    (mode) =>
+                        !usesMedia3 ||
+                        mode != PlaybackDecoderMode.hardwareDirect,
+                  ))
                     _OptionChip(
-                      label: highContrastSubtitles
-                          ? context.tr("High contrast on")
-                          : context.tr("High contrast off"),
-                      selected: highContrastSubtitles,
-                      onPressed: () =>
-                          _close(context, 'contrast', !highContrastSubtitles),
+                      label: context.tr(playbackDecoderLabel(mode)),
+                      selected: decoderMode == mode,
+                      autofocus: decoderMode == mode,
+                      onPressed: () => _close(context, 'decoder', mode),
                     ),
-                  ],
-                ),
+                  _OptionChip(
+                    label: context.tr("Restart stream"),
+                    icon: Icons.refresh_rounded,
+                    onPressed: () => _close(context, 'retry', true),
+                  ),
+                  if (hasAlternateStreams)
+                    _OptionChip(
+                      label: context.tr("Try next stream"),
+                      icon: Icons.swap_horiz_rounded,
+                      onPressed: () => _close(context, 'nextStream', true),
+                    ),
+                  if (hasDirectSources)
+                    _OptionChip(
+                      label: context.tr("Sources & quality"),
+                      icon: Icons.video_library_rounded,
+                      onPressed: () => _close(context, 'sources', true),
+                    ),
+                  if (canOpenExternally)
+                    _OptionChip(
+                      label: context.tr("Open externally"),
+                      icon: Icons.open_in_new_rounded,
+                      onPressed: () => _close(context, 'external', true),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              _OptionSection(
+                title: context.tr("PICTURE"),
+                children: [
+                  _OptionChip(
+                    label: context.tr("Fit"),
+                    selected: videoFit == BoxFit.contain,
+                    onPressed: () => _close(context, 'fit', BoxFit.contain),
+                  ),
+                  _OptionChip(
+                    label: context.tr("Fill screen"),
+                    selected: videoFit == BoxFit.cover,
+                    onPressed: () => _close(context, 'fit', BoxFit.cover),
+                  ),
+                  _OptionChip(
+                    label: context.tr("Stretch"),
+                    selected: videoFit == BoxFit.fill,
+                    onPressed: () => _close(context, 'fit', BoxFit.fill),
+                  ),
+                ],
+              ),
+              if (playbackSpeedEnabled) ...[
                 const SizedBox(height: 12),
                 _OptionSection(
-                  title: context.tr("SYNC"),
+                  title: context.tr("SPEED"),
                   children: [
-                    if (usesMedia3)
-                      Text(
-                        context.tr(
-                          "Audio and caption timing offsets are available in MPV. Switch the built-in player in Playback settings when a stream needs manual timing adjustment.",
-                        ),
-                        style: TextStyle(color: palette.mutedText),
+                    for (final rate in playerPlaybackSpeedValues)
+                      _OptionChip(
+                        label: playerPlaybackSpeedLabel(rate),
+                        selected: playbackRate == rate,
+                        onPressed: () => _close(context, 'rate', rate),
                       ),
-                    if (!usesMedia3)
-                      for (final delay in const [-500, -250, 0, 250, 500])
-                        _OptionChip(
-                          label: context.tr("Subs {value1}{value2}ms", {
-                            'value1': delay > 0 ? '+' : '',
-                            'value2': delay,
-                          }),
-                          selected: subtitleDelayMs == delay,
-                          onPressed: () =>
-                              _close(context, 'subtitleDelay', delay),
-                        ),
-                    if (!usesMedia3)
-                      for (final delay in const [-250, 0, 250])
-                        _OptionChip(
-                          label: context.tr("Audio {value1}{value2}ms", {
-                            'value1': delay > 0 ? '+' : '',
-                            'value2': delay,
-                          }),
-                          selected: audioDelayMs == delay,
-                          onPressed: () => _close(context, 'audioDelay', delay),
-                        ),
                   ],
                 ),
               ],
-            ),
+              const SizedBox(height: 12),
+              _OptionSection(
+                title: context.tr("SUBTITLE SIZE"),
+                children: [
+                  for (final size in playerCaptionSizeValues)
+                    _OptionChip(
+                      label: playerCaptionSizeLabel(size),
+                      selected: subtitleSize == size,
+                      onPressed: () => _close(context, 'subtitleSize', size),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              _OptionSection(
+                title: context.tr("SUBTITLE STYLE"),
+                children: [
+                  _OptionChip(
+                    label: context.tr('Caption Studio'),
+                    icon: Icons.tune_rounded,
+                    onPressed: () => _close(context, 'captionStudio', true),
+                  ),
+                  for (final position in const [78, 90, 100])
+                    _OptionChip(
+                      label: switch (position) {
+                        78 => context.tr("Higher"),
+                        90 => context.tr("Raised"),
+                        _ => context.tr("Bottom"),
+                      },
+                      selected: subtitlePosition == position,
+                      onPressed: () =>
+                          _close(context, 'subtitlePosition', position),
+                    ),
+                  _OptionChip(
+                    label: highContrastSubtitles
+                        ? context.tr("High contrast on")
+                        : context.tr("High contrast off"),
+                    selected: highContrastSubtitles,
+                    onPressed: () =>
+                        _close(context, 'contrast', !highContrastSubtitles),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              _OptionSection(
+                title: context.tr("SUBTITLE SYNC"),
+                children: [
+                  for (final delay in const [-500, -250, 0, 250, 500])
+                    _OptionChip(
+                      label: context.tr("Subs {value1}{value2}ms", {
+                        'value1': delay > 0 ? '+' : '',
+                        'value2': delay,
+                      }),
+                      selected: subtitleDelayMs == delay,
+                      onPressed: () => _close(context, 'subtitleDelay', delay),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              _OptionSection(
+                title: context.tr("AUDIO SYNC"),
+                children: [
+                  for (final delay in const [-250, 0, 250])
+                    _OptionChip(
+                      label: context.tr("Audio {value1}{value2}ms", {
+                        'value1': delay > 0 ? '+' : '',
+                        'value2': delay,
+                      }),
+                      selected: audioDelayMs == delay,
+                      onPressed: () => _close(context, 'audioDelay', delay),
+                    ),
+                  if (usesMedia3)
+                    Text(
+                      context.tr(
+                        'Audio timing adjustments use decoded audio instead of passthrough. Positive offsets delay; negative offsets advance.',
+                      ),
+                      style: TextStyle(color: palette.mutedText, fontSize: 12),
+                    ),
+                ],
+              ),
+            ],
           ),
         ),
       ),
+    );
+    if (PlatformCapabilities.windows) {
+      return TetoAnchoredPanel(
+        maxWidth: 440,
+        maxHeight: 560,
+        child: Material(type: MaterialType.transparency, child: panel),
+      );
+    }
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      insetPadding: const EdgeInsets.all(12),
+      child: panel,
     );
   }
 }
@@ -8057,6 +9412,46 @@ class _OptionChip extends StatelessWidget {
     final foreground = selected
         ? palette.playerPrimaryActionText()
         : palette.playerPrimaryText();
+    if (PlatformCapabilities.windows) {
+      return Tooltip(
+        message: label,
+        child: TextButton(
+          autofocus: autofocus,
+          onPressed: onPressed,
+          style: TextButton.styleFrom(
+            foregroundColor: foreground,
+            backgroundColor: selected
+                ? palette.accent
+                : palette.playerSelectableSurface(),
+            minimumSize: const Size(0, 34),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(7),
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (icon case final value?) ...[
+                Icon(value, size: 16),
+                const SizedBox(width: 6),
+              ],
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
     return TvFocusable(
       autofocus: autofocus,
       onPressed: onPressed,
@@ -8079,150 +9474,6 @@ class _OptionChip extends StatelessWidget {
                 color: foreground,
                 fontSize: 11,
                 fontWeight: FontWeight.w800,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _PlaybackError extends StatelessWidget {
-  const _PlaybackError({
-    required this.message,
-    required this.controlsLocked,
-    required this.onRetry,
-    required this.onNextStream,
-    required this.onChooseStream,
-  });
-
-  final String message;
-  final bool controlsLocked;
-  final VoidCallback onRetry;
-  final VoidCallback? onNextStream;
-  final VoidCallback onChooseStream;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = context.appPalette;
-    final errorAccent = palette.usesDefaultPlayerPalette
-        ? const Color(0xFFFF929B)
-        : palette.accentBright;
-    return Center(
-      child: Container(
-        constraints: const BoxConstraints(maxWidth: 760),
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 13),
-        decoration: BoxDecoration(
-          color: palette.playerRaisedSurface(
-            defaultColor: const Color(0xEE391D29),
-          ),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: errorAccent),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(Icons.error_outline_rounded, color: errorAccent),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    message,
-                    maxLines: 3,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            if (controlsLocked)
-              Text(
-                context.tr(
-                  "The host controls playback. Open Watch Party or Exit.",
-                ),
-                style: TextStyle(color: palette.mutedText),
-              )
-            else
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  _RecoveryAction(
-                    label: context.tr("Retry stream"),
-                    icon: Icons.refresh_rounded,
-                    primary: true,
-                    onPressed: onRetry,
-                  ),
-                  if (onNextStream case final callback?)
-                    _RecoveryAction(
-                      label: context.tr("Next stream"),
-                      icon: Icons.skip_next_rounded,
-                      onPressed: callback,
-                    ),
-                  _RecoveryAction(
-                    label: context.tr("Choose stream"),
-                    icon: Icons.list_rounded,
-                    onPressed: onChooseStream,
-                  ),
-                ],
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _RecoveryAction extends StatelessWidget {
-  const _RecoveryAction({
-    required this.label,
-    required this.icon,
-    required this.onPressed,
-    this.primary = false,
-  });
-
-  final String label;
-  final IconData icon;
-  final VoidCallback onPressed;
-  final bool primary;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = context.appPalette;
-    final foreground = primary
-        ? palette.playerPrimaryActionText()
-        : palette.playerPrimaryText();
-    return TvFocusable(
-      onPressed: onPressed,
-      borderRadius: BorderRadius.circular(7),
-      child: Container(
-        height: 36,
-        padding: const EdgeInsets.symmetric(horizontal: 10),
-        decoration: BoxDecoration(
-          color: primary
-              ? palette.accent
-              : palette.playerSelectableSurface(
-                  defaultColor: const Color(0xFF202026),
-                ),
-          borderRadius: BorderRadius.circular(7),
-          border: Border.all(
-            color: palette.playerPrimaryText().withValues(alpha: .12),
-          ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 17, color: foreground),
-            const SizedBox(width: 5),
-            Text(
-              label,
-              style: TextStyle(
-                color: foreground,
-                fontSize: 10,
-                fontWeight: FontWeight.w900,
               ),
             ),
           ],

@@ -5,22 +5,511 @@ import 'package:anime_tv/features/watch_together/data/watch_party_client.dart';
 import 'package:anime_tv/features/watch_together/domain/watch_party_models.dart';
 import 'package:anime_tv/features/watch_together/domain/watch_party_source_descriptor.dart';
 import 'package:anime_tv/features/watch_together/domain/watch_party_timeline.dart';
+import 'package:anime_tv/features/player/presentation/watch_party_player_status.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  test('room codes normalize separators but accept only digits 2-9', () {
+  testWidgets('host browsing clears the target and publishes paused once', (
+    tester,
+  ) async {
+    final client = _FakeWatchPartyClient();
+    final controller = WatchPartyController(client);
+    final port = _FakePlaybackPort();
+    try {
+      expect(await controller.create(), isTrue);
+      await controller.attachPlayback(port: port, media: _media);
+      port.emit(_readySample(media: _media));
+      await tester.pump();
+      final before = client.updateCalls;
+      controller.hostStartedBrowsing(port);
+      controller.hostStartedBrowsing(port);
+      await tester.pump();
+      expect(client.updateCalls, before + 1);
+      expect(client.lastPublishedMedia, isNull);
+      expect(client.lastPublishedPlaying, isFalse);
+      expect(client.lastPublishedPosition, Duration.zero);
+      expect(controller.state.snapshot?.media, isNull);
+      expect(controller.state.snapshot?.playing, isFalse);
+
+      // Late native callbacks cannot resurrect the episode after exit.
+      port.emit(_playingSample());
+      await tester.pump();
+      expect(client.lastPublishedMedia, isNull);
+      expect(client.lastPublishedPlaying, isFalse);
+    } finally {
+      controller.dispose();
+      port.dispose();
+    }
+  });
+
+  test(
+    'browsing follows an in-flight publish without blocking detach',
+    () async {
+      final gate = Completer<void>();
+      final client = _FakeWatchPartyClient()..updateStateGate = gate;
+      final controller = WatchPartyController(client);
+      final port = _FakePlaybackPort();
+      try {
+        await controller.create();
+        await controller.attachPlayback(port: port, media: _media);
+        port.emit(_playingSample());
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(client.updateCalls, 1);
+        controller.hostStartedBrowsing(port);
+        await controller
+            .detachPlayback(port)
+            .timeout(const Duration(seconds: 1));
+        expect(client.updateCalls, 1);
+        gate.complete();
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(client.updateCalls, 2);
+        expect(client.lastPublishedMedia, isNull);
+        expect(client.lastPublishedPlaying, isFalse);
+        expect(controller.state.snapshot?.playing, isFalse);
+      } finally {
+        if (!gate.isCompleted) gate.complete();
+        controller.dispose();
+        port.dispose();
+      }
+    },
+  );
+
+  test(
+    'host browsing retries stale state after detaching the player',
+    () async {
+      final client = _FakeWatchPartyClient();
+      final controller = WatchPartyController(client);
+      final port = _FakePlaybackPort();
+      try {
+        await controller.create();
+        await controller.attachPlayback(port: port, media: _media);
+        port.emit(_readySample(media: _media));
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        client.minimumUpdateRevision = 5;
+        client.hostSnapshot = _snapshot(
+          role: WatchPartyRole.host,
+          revision: 5,
+          playing: true,
+          media: _media,
+        );
+        final before = client.updateCalls;
+        controller.hostStartedBrowsing(port);
+        await controller.detachPlayback(port);
+        await Future<void>.delayed(const Duration(milliseconds: 1300));
+        expect(client.updateCalls, greaterThan(before + 1));
+        expect(controller.state.snapshot?.revision, 6);
+        expect(controller.state.snapshot?.media, isNull);
+        expect(client.lastPublishedPlaying, isFalse);
+      } finally {
+        controller.dispose();
+        port.dispose();
+      }
+    },
+  );
+
+  test(
+    'new attachment resumes normal host publication and start gate',
+    () async {
+      final client = _FakeWatchPartyClient();
+      final controller = WatchPartyController(client);
+      final oldPort = _FakePlaybackPort();
+      final newPort = _FakePlaybackPort();
+      const next = WatchPartyMedia(
+        kind: 'anilist',
+        title: 'Another show',
+        anilistId: 100,
+        episode: 1,
+      );
+      try {
+        await controller.create();
+        await controller.attachPlayback(port: oldPort, media: _media);
+        oldPort.emit(_readySample(media: _media));
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        controller.hostStartedBrowsing(oldPort);
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await controller.detachPlayback(oldPort);
+        await controller.attachPlayback(port: newPort, media: next);
+        controller.hostStartedBrowsing(oldPort);
+        newPort.emit(_readySample(media: next));
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(client.lastPublishedMedia, next);
+        expect(newPort.playCalls, 1);
+        expect(controller.state.snapshot?.media, next);
+      } finally {
+        controller.dispose();
+        oldPort.dispose();
+        newPort.dispose();
+      }
+    },
+  );
+
+  for (final ready in [true, false]) {
+    testWidgets('guest pauses on browsing without seeking (ready=$ready)', (
+      tester,
+    ) async {
+      final client = _FakeWatchPartyClient()
+        ..joinSnapshot = _snapshot(
+          role: WatchPartyRole.guest,
+          revision: 1,
+          media: _media,
+          playing: true,
+          position: const Duration(minutes: 10),
+        );
+      final controller = WatchPartyController(client);
+      final port = _FakePlaybackPort();
+      try {
+        await controller.join('23456789');
+        await controller.attachPlayback(port: port, media: _media);
+        port.emit(_playingSample(ready: ready));
+        await tester.pump();
+        port.seekTargets.clear();
+        final previousPauses = port.pauseCalls;
+        client.joinSnapshot = _snapshot(
+          role: WatchPartyRole.guest,
+          revision: 2,
+        );
+        await tester.pump(const Duration(milliseconds: 1200));
+        expect(port.pauseCalls, previousPauses + 1);
+        expect(port.seekTargets, isEmpty);
+        expect(
+          controller.state.notices.last.message,
+          'The host is browsing for a new show. Playback is paused.',
+        );
+        final noticeCount = controller.state.notices.length;
+        await tester.pump(const Duration(milliseconds: 1200));
+        expect(controller.state.notices.length, noticeCount);
+        controller.hostStartedBrowsing(port);
+        expect(client.updateCalls, 0, reason: 'guests cannot clear the room');
+      } finally {
+        controller.dispose();
+        port.dispose();
+      }
+    });
+  }
+
+  testWidgets('initial empty room does not announce host browsing', (
+    tester,
+  ) async {
+    final client = _FakeWatchPartyClient();
+    final controller = WatchPartyController(client);
+    try {
+      await controller.join('23456789');
+      await tester.pump(const Duration(milliseconds: 1200));
+      expect(controller.state.notices, isEmpty);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  test('solo host is ready; connected guests must all be ready', () {
+    expect(
+      watchPartyAllGuestsReady(participantCount: 0, readyCount: 0),
+      isTrue,
+    );
+    expect(
+      watchPartyAllGuestsReady(participantCount: 1, readyCount: 0),
+      isFalse,
+    );
+    expect(
+      watchPartyAllGuestsReady(participantCount: 2, readyCount: 1),
+      isFalse,
+    );
+    expect(
+      watchPartyAllGuestsReady(participantCount: 2, readyCount: 2),
+      isTrue,
+    );
+    for (final (participants, ready) in [(-1, -1), (0, 1), (1, -1), (1, 2)]) {
+      expect(
+        watchPartyAllGuestsReady(
+          participantCount: participants,
+          readyCount: ready,
+        ),
+        isFalse,
+      );
+    }
+  });
+
+  testWidgets('solo host loads, plays, and can start the next episode', (
+    tester,
+  ) async {
+    final client = _FakeWatchPartyClient()
+      ..hostSnapshot = _snapshot(
+        role: WatchPartyRole.host,
+        participantCount: 0,
+        readyCount: 0,
+      );
+    final controller = WatchPartyController(client);
+    final port = _FakePlaybackPort();
+    try {
+      expect(await controller.create(), isTrue);
+      await controller.attachPlayback(port: port, media: _media);
+      port.emit(
+        WatchPartyPlaybackSample(
+          media: _media,
+          position: Duration.zero,
+          duration: Duration.zero,
+          playing: false,
+          ready: false,
+          sampledAt: DateTime.now().toUtc(),
+        ),
+      );
+      await tester.pump();
+      expect(port.playCalls, 0);
+      expect(client.updateCalls, 0, reason: 'local decoder is not loaded yet');
+
+      port.emit(_readySample(media: _media));
+      await tester.pump();
+      expect(client.lastPublishedMedia, _media);
+      expect(port.playCalls, 1);
+      expect(watchPartyPlayerStatus(controller.state), 'PARTY 23456789 • HOST');
+
+      // An ordinary paused sample after starting must not force playback on.
+      port.emit(_readySample(media: _media));
+      await tester.pump();
+      expect(port.playCalls, 1);
+
+      const nextEpisode = WatchPartyMedia(
+        kind: 'anilist',
+        title: 'Frieren',
+        anilistId: 154587,
+        episode: 3,
+      );
+      // The same native player can advance to a new episode in place.
+      port.emit(_readySample(media: nextEpisode));
+      await tester.pump();
+      expect(client.lastPublishedMedia, nextEpisode);
+      expect(port.playCalls, 2);
+      expect(controller.state.snapshot?.participantCount, 0);
+      expect(port.pauseCalls, 0);
+    } finally {
+      controller.dispose();
+      port.dispose();
+    }
+  });
+
+  testWidgets('solo host still waits for room media publication', (
+    tester,
+  ) async {
+    final client = _FakeWatchPartyClient()
+      ..hostSnapshot = _snapshot(
+        role: WatchPartyRole.host,
+        participantCount: 0,
+        readyCount: 0,
+      )
+      ..updateStateGate = Completer<void>();
+    final controller = WatchPartyController(client);
+    final port = _FakePlaybackPort();
+    try {
+      expect(await controller.create(), isTrue);
+      await controller.attachPlayback(port: port, media: _media);
+      port.emit(_readySample(media: _media));
+      await tester.pump();
+      expect(client.updateCalls, 1);
+      expect(port.playCalls, 0, reason: 'room has not accepted this episode');
+      client.updateStateGate!.complete();
+      await tester.pump();
+      expect(port.playCalls, 1);
+    } finally {
+      controller.dispose();
+      port.dispose();
+    }
+  });
+
+  test(
+    'host player waits for a loaded guest and pauses for a new guest',
+    () async {
+      final client = _FakeWatchPartyClient()
+        ..hostSnapshot = _snapshot(
+          role: WatchPartyRole.host,
+          participantCount: 1,
+          readyCount: 0,
+        );
+      final controller = WatchPartyController(client);
+      addTearDown(controller.dispose);
+      expect(await controller.create(), isTrue);
+      final port = _FakePlaybackPort();
+      addTearDown(port.dispose);
+      await controller.attachPlayback(port: port, media: _media);
+
+      void publishAt(int seconds, {bool playing = false}) => port.emit(
+        WatchPartyPlaybackSample(
+          media: _media,
+          position: Duration(seconds: seconds),
+          duration: const Duration(minutes: 24),
+          playing: playing,
+          ready: true,
+          sampledAt: DateTime.now().toUtc(),
+        ),
+      );
+
+      publishAt(1);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(port.playCalls, 0);
+
+      client.hostSnapshot = _snapshot(
+        role: WatchPartyRole.host,
+        participantCount: 1,
+        readyCount: 0,
+        media: _media,
+      );
+      publishAt(10);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(port.playCalls, 0);
+
+      client.hostSnapshot = _snapshot(
+        role: WatchPartyRole.host,
+        participantCount: 1,
+        readyCount: 1,
+        media: _media,
+      );
+      publishAt(20);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(port.playCalls, 1);
+
+      client.hostSnapshot = _snapshot(
+        role: WatchPartyRole.host,
+        participantCount: 2,
+        readyCount: 1,
+        media: _media,
+      );
+      publishAt(30, playing: true);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(port.pauseCalls, greaterThan(0));
+    },
+  );
+
+  test(
+    'solo host pauses for a joining guest and resumes if that guest leaves',
+    () async {
+      final client = _FakeWatchPartyClient()
+        ..hostSnapshot = _snapshot(
+          role: WatchPartyRole.host,
+          participantCount: 0,
+          readyCount: 0,
+        );
+      final controller = WatchPartyController(client);
+      final port = _FakePlaybackPort();
+      addTearDown(controller.dispose);
+      addTearDown(port.dispose);
+      expect(await controller.create(), isTrue);
+      await controller.attachPlayback(port: port, media: _media);
+      void sample(int seconds, {bool playing = false}) => port.emit(
+        WatchPartyPlaybackSample(
+          media: _media,
+          position: Duration(seconds: seconds),
+          duration: const Duration(minutes: 24),
+          playing: playing,
+          ready: true,
+          sampledAt: DateTime.now().toUtc(),
+        ),
+      );
+      sample(1);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(port.playCalls, 1);
+      client.hostSnapshot = _snapshot(
+        role: WatchPartyRole.host,
+        participantCount: 1,
+        readyCount: 0,
+        media: _media,
+      );
+      sample(10, playing: true);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(port.pauseCalls, greaterThan(0));
+      expect(port.playCalls, 1);
+      expect(
+        watchPartyPlayerStatus(controller.state),
+        contains('WAITING FOR STREAMS'),
+      );
+      client.hostSnapshot = _snapshot(
+        role: WatchPartyRole.host,
+        participantCount: 0,
+        readyCount: 0,
+        media: _media,
+      );
+      sample(20);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(port.playCalls, 2);
+      expect(watchPartyPlayerStatus(controller.state), 'PARTY 23456789 • HOST');
+    },
+  );
+
+  test('room codes normalize separators and accept every digit', () {
+    expect(normalizeWatchPartyCode('001234'), '001234');
+    expect(normalizeWatchPartyCode(' 012-345 '), '012345');
+    expect(normalizeWatchPartyCode('000000'), '000000');
+    expect(normalizeWatchPartyCode('12ab34'), isNull);
     expect(normalizeWatchPartyCode('2345-6789'), '23456789');
     expect(normalizeWatchPartyCode(' 2345 6789 '), '23456789');
     expect(normalizeWatchPartyCode('ABCD2345'), isNull);
-    expect(normalizeWatchPartyCode('12345678'), isNull);
+    expect(normalizeWatchPartyCode('12345678'), '12345678');
+    expect(normalizeWatchPartyCode('0101-9876'), '01019876');
+    expect(normalizeWatchPartyCode('1234567'), isNull);
+    expect(normalizeWatchPartyCode('123456789'), isNull);
     expect(normalizeWatchPartyCode('short'), isNull);
     expect(
       watchPartyFriendlyError(
         const WatchPartyClientException('invalid_room_code'),
       ),
-      'Enter the eight-digit room code using numbers 2-9 only.',
+      'Enter the six-digit room code.',
     );
+  });
+
+  testWidgets('removing the last guest does not stop an already started host', (
+    tester,
+  ) async {
+    const guest = WatchPartyParticipant(
+      displayName: 'Guest Viewer',
+      participantId: 'abcdefghijklmnop',
+      role: WatchPartyRole.guest,
+      ready: true,
+    );
+    final client = _FakeWatchPartyClient()
+      ..hostSnapshot = _snapshot(
+        role: WatchPartyRole.host,
+        rosterRevision: 1,
+        media: _media,
+        participants: const [guest],
+      );
+    final controller = WatchPartyController(client);
+    final port = _FakePlaybackPort();
+    try {
+      expect(await controller.create(), isTrue);
+      await controller.attachPlayback(port: port, media: _media);
+      port.emit(_readySample(media: _media));
+      await tester.pump();
+      expect(port.playCalls, 1);
+      port.emit(
+        WatchPartyPlaybackSample(
+          media: _media,
+          position: const Duration(seconds: 4),
+          duration: const Duration(minutes: 24),
+          playing: true,
+          ready: true,
+          sampledAt: DateTime.now().toUtc(),
+        ),
+      );
+      await tester.pump();
+      final pauseCalls = port.pauseCalls;
+      client.hostSnapshot = _snapshot(
+        role: WatchPartyRole.host,
+        revision: 3,
+        rosterRevision: 2,
+        media: _media,
+        playing: true,
+        participantCount: 0,
+        readyCount: 0,
+      );
+      expect(await controller.kick(guest), isTrue);
+      await tester.pump();
+      expect(port.pauseCalls, pauseCalls);
+      expect(controller.state.snapshot?.participantCount, 0);
+      expect(controller.state.isHost, isTrue);
+      expect(controller.state.membershipActionInFlight, isFalse);
+    } finally {
+      controller.dispose();
+      port.dispose();
+    }
   });
 
   test('an invalid join code does not end the active room', () async {
@@ -35,7 +524,7 @@ void main() {
     expect(controller.state.session, same(activeSession));
     expect(controller.state.isActive, isTrue);
     expect(client.leaveCalls, 0);
-    expect(controller.state.message, contains('eight-digit'));
+    expect(controller.state.message, contains('six-digit'));
   });
 
   test(
@@ -617,6 +1106,168 @@ void main() {
     expect(controller.state.snapshot?.rosterRevision, 2);
   });
 
+  testWidgets(
+    'transferred host can remove the old host without pausing active playback',
+    (tester) async {
+      const originalHost = WatchPartyParticipant(
+        displayName: 'Original Host',
+        participantId: 'hosthosthosthost',
+        role: WatchPartyRole.host,
+        ready: true,
+      );
+      const originalAsGuest = WatchPartyParticipant(
+        displayName: 'Original Host',
+        participantId: 'hosthosthosthost',
+        role: WatchPartyRole.guest,
+        ready: true,
+      );
+      const newHostAsGuest = WatchPartyParticipant(
+        displayName: 'New Host',
+        participantId: 'guestguestguestg',
+        role: WatchPartyRole.guest,
+        ready: true,
+      );
+      const newHost = WatchPartyParticipant(
+        displayName: 'New Host',
+        participantId: 'guestguestguestg',
+        role: WatchPartyRole.host,
+        ready: true,
+      );
+      final originalClient = _FakeWatchPartyClient()
+        ..hostSnapshot = _snapshot(
+          role: WatchPartyRole.host,
+          revision: 4,
+          rosterRevision: 1,
+          media: _media,
+          playing: true,
+          position: const Duration(seconds: 50),
+          participants: const [originalHost, newHostAsGuest],
+        );
+      final newClient = _FakeWatchPartyClient()
+        ..joinSnapshot = _snapshot(
+          role: WatchPartyRole.guest,
+          revision: 4,
+          rosterRevision: 1,
+          media: _media,
+          playing: true,
+          position: const Duration(seconds: 50),
+          participants: const [originalHost, newHostAsGuest],
+        );
+      final original = WatchPartyController(originalClient);
+      final promoted = WatchPartyController(newClient);
+      final originalPort = _FakePlaybackPort();
+      final promotedPort = _FakePlaybackPort();
+      WatchPartyPlaybackSample sample({bool playing = true}) =>
+          WatchPartyPlaybackSample(
+            media: _media,
+            position: const Duration(seconds: 50),
+            duration: const Duration(minutes: 24),
+            playing: playing,
+            ready: true,
+            sampledAt: DateTime.now().toUtc(),
+          );
+      try {
+        expect(await original.create(), isTrue);
+        expect(await promoted.join('23456789'), isTrue);
+        await original.attachPlayback(port: originalPort, media: _media);
+        await promoted.attachPlayback(port: promotedPort, media: _media);
+        originalPort.emit(sample());
+        promotedPort.emit(sample());
+        await tester.pump();
+
+        originalClient.joinSnapshot = _snapshot(
+          role: WatchPartyRole.guest,
+          revision: 6,
+          rosterRevision: 2,
+          media: _media,
+          playing: true,
+          position: const Duration(seconds: 50),
+          participants: const [newHost, originalAsGuest],
+        );
+        newClient.joinSnapshot = _snapshot(
+          role: WatchPartyRole.host,
+          revision: 6,
+          rosterRevision: 2,
+          media: _media,
+          playing: true,
+          position: const Duration(seconds: 50),
+          participants: const [newHost, originalAsGuest],
+        );
+        newClient.hostSnapshot = newClient.joinSnapshot;
+        expect(await original.transferHost(newHostAsGuest), isTrue);
+        await tester.pump(const Duration(milliseconds: 1200));
+        await tester.pump();
+        expect(promoted.state.isHost, isTrue);
+        expect(promoted.state.guestPlaybackControlsLocked, isFalse);
+
+        final pauseCalls = promotedPort.pauseCalls;
+        newClient.hostSnapshot = _snapshot(
+          role: WatchPartyRole.host,
+          revision: 8,
+          rosterRevision: 3,
+          media: _media,
+          playing: true,
+          position: const Duration(seconds: 50),
+          participantCount: 0,
+          readyCount: 0,
+          participants: const [newHost],
+        );
+        expect(await promoted.kick(originalAsGuest), isTrue);
+        promotedPort.emit(sample());
+        await tester.pump();
+        expect(promotedPort.pauseCalls, pauseCalls);
+        expect(promoted.state.isHost, isTrue);
+        expect(promoted.state.membershipActionInFlight, isFalse);
+
+        originalClient.snapshotError = const WatchPartyClientException(
+          'removed_from_party',
+        );
+        await tester.pump(const Duration(milliseconds: 1200));
+        await tester.pump();
+        expect(original.state.isActive, isFalse);
+        expect(original.state.guestPlaybackControlsLocked, isFalse);
+
+        // Promotion must also make the existing player obey the host gate.
+        // Wait for a newly joining viewer, but recover when that viewer leaves.
+        newClient.hostSnapshot = _snapshot(
+          role: WatchPartyRole.host,
+          revision: 10,
+          rosterRevision: 4,
+          media: _media,
+          playing: true,
+          position: const Duration(seconds: 50),
+          participantCount: 1,
+          readyCount: 0,
+        );
+        await tester.pump(const Duration(milliseconds: 1200));
+        await tester.pump();
+        expect(promotedPort.pauseCalls, greaterThan(pauseCalls));
+        promotedPort.emit(sample(playing: false));
+        await tester.pump();
+        final playCalls = promotedPort.playCalls;
+        newClient.hostSnapshot = _snapshot(
+          role: WatchPartyRole.host,
+          revision: 12,
+          rosterRevision: 5,
+          media: _media,
+          playing: false,
+          position: const Duration(seconds: 50),
+          participantCount: 0,
+          readyCount: 0,
+        );
+        await tester.pump(const Duration(milliseconds: 1200));
+        await tester.pump();
+        expect(promotedPort.playCalls, greaterThan(playCalls));
+        expect(promoted.state.connection, WatchPartyConnection.connected);
+      } finally {
+        original.dispose();
+        promoted.dispose();
+        originalPort.dispose();
+        promotedPort.dispose();
+      }
+    },
+  );
+
   test(
     'host kick is roster-revision guarded and surfaces the kicked notice',
     () async {
@@ -869,6 +1520,57 @@ void main() {
         controller.state.notice?.message,
         contains('another local source'),
       );
+    },
+  );
+
+  test(
+    'native title falls back for an older broker without losing episode identity',
+    () async {
+      final requests = <RequestOptions>[];
+      final dio = Dio(BaseOptions(baseUrl: 'https://tetotv.example'))
+        ..interceptors.add(
+          InterceptorsWrapper(
+            onRequest: (options, handler) {
+              requests.add(options);
+              final media = (options.data as Map)['media'] as Map;
+              final unsupported = media.containsKey('title_native');
+              handler.resolve(
+                Response<Object?>(
+                  requestOptions: options,
+                  statusCode: unsupported ? 400 : 200,
+                  data: unsupported
+                      ? const <String, Object>{'error': 'invalid_media'}
+                      : _snapshotJson(role: 'host'),
+                ),
+              );
+            },
+          ),
+        );
+      final client = WatchPartyClient(
+        baseUrl: 'https://tetotv.example',
+        dio: dio,
+      );
+      const media = WatchPartyMedia(
+        kind: 'anilist',
+        title: 'Frieren',
+        titleNative: '葬送のフリーレン',
+        anilistId: 154587,
+        episode: 2,
+      );
+
+      await client.updateState(
+        session: _session(WatchPartyRole.host),
+        baseRevision: 0,
+        media: media,
+        playing: true,
+        position: const Duration(seconds: 10),
+      );
+
+      expect(requests, hasLength(2));
+      final fallback = (requests.last.data as Map)['media'] as Map;
+      expect(fallback['title_native'], isNull);
+      expect(fallback['anilist_id'], 154587);
+      expect(fallback['episode'], 2);
     },
   );
 
@@ -1979,55 +2681,74 @@ void main() {
     }
   });
 
-  test(
-    'promotion during an in-flight guest seek cannot issue stale play',
-    () async {
-      final client = _FakeWatchPartyClient()
-        ..joinSnapshot = _snapshot(
-          role: WatchPartyRole.guest,
-          revision: 10,
-          playing: true,
-          position: const Duration(seconds: 50),
-          media: _media,
-        );
-      final controller = WatchPartyController(client);
-      addTearDown(controller.dispose);
-      expect(await controller.join('23456789'), isTrue);
-      final seekGate = Completer<void>();
-      final port = _FakePlaybackPort()..seekGate = seekGate;
-      addTearDown(port.dispose);
-      await controller.attachPlayback(port: port, media: _media);
-
-      port.emit(
-        WatchPartyPlaybackSample(
-          media: _media,
-          position: const Duration(seconds: 4),
-          duration: const Duration(minutes: 24),
-          playing: false,
-          ready: true,
-          sampledAt: DateTime.now().toUtc(),
-        ),
-      );
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      expect(port.seekTargets, hasLength(1));
-
-      client.joinSnapshot = _snapshot(
-        role: WatchPartyRole.host,
+  test('promotion and kick cannot overlap an in-flight guest seek', () async {
+    const oldHost = WatchPartyParticipant(
+      displayName: 'Original Host',
+      participantId: 'hosthosthosthost',
+      role: WatchPartyRole.guest,
+      ready: true,
+    );
+    final client = _FakeWatchPartyClient()
+      ..joinSnapshot = _snapshot(
+        role: WatchPartyRole.guest,
         revision: 10,
         playing: true,
         position: const Duration(seconds: 50),
         media: _media,
       );
-      await Future<void>.delayed(const Duration(milliseconds: 1250));
-      expect(controller.state.isHost, isTrue);
+    final controller = WatchPartyController(client);
+    addTearDown(controller.dispose);
+    expect(await controller.join('23456789'), isTrue);
+    final seekGate = Completer<void>();
+    final port = _FakePlaybackPort()..seekGate = seekGate;
+    addTearDown(port.dispose);
+    await controller.attachPlayback(port: port, media: _media);
 
-      seekGate.complete();
-      await Future<void>.delayed(const Duration(milliseconds: 30));
+    port.emit(
+      WatchPartyPlaybackSample(
+        media: _media,
+        position: const Duration(seconds: 4),
+        duration: const Duration(minutes: 24),
+        playing: false,
+        ready: true,
+        sampledAt: DateTime.now().toUtc(),
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(port.seekTargets, hasLength(1));
 
-      expect(port.playCalls, 0);
-      expect(port.pauseCalls, 0);
-    },
-  );
+    client.joinSnapshot = _snapshot(
+      role: WatchPartyRole.host,
+      revision: 10,
+      playing: true,
+      position: const Duration(seconds: 50),
+      media: _media,
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 1250));
+    expect(controller.state.isHost, isTrue);
+
+    client.hostSnapshot = _snapshot(
+      role: WatchPartyRole.host,
+      revision: 12,
+      rosterRevision: 2,
+      playing: true,
+      position: const Duration(seconds: 50),
+      media: _media,
+      participantCount: 0,
+      readyCount: 0,
+    );
+    expect(await controller.kick(oldHost), isTrue);
+    expect(controller.state.membershipActionInFlight, isFalse);
+    expect(port.seekTargets, hasLength(1));
+    expect(port.playCalls, 0);
+    expect(port.pauseCalls, 0);
+
+    seekGate.complete();
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+
+    expect(port.playCalls, 0);
+    expect(port.pauseCalls, 0);
+  });
 
   test(
     'guest playback command failures are nonfatal and retry later',
@@ -2061,6 +2782,7 @@ void main() {
       expect(port.seekTargets, hasLength(1));
       expect(port.playCalls, 0);
       expect(controller.state.message, contains('Retrying shortly'));
+      expect(controller.state.syncFeedback, WatchPartySyncFeedback.retrying);
 
       await Future<void>.delayed(const Duration(milliseconds: 680));
       port.seekError = null;
@@ -2070,6 +2792,7 @@ void main() {
       expect(port.seekTargets, hasLength(2));
       expect(port.playCalls, 1);
       expect(client.updateCalls, 0, reason: 'a guest retry never echoes state');
+      expect(controller.state.syncFeedback, WatchPartySyncFeedback.following);
     },
   );
 
@@ -2280,6 +3003,8 @@ WatchPartySnapshot _snapshot({
   int rosterRevision = 0,
   List<WatchPartyParticipant> participants = const [],
   List<WatchPartyEvent> events = const [],
+  int participantCount = 1,
+  int readyCount = 1,
 }) => WatchPartySnapshot(
   roomCode: '23456789',
   role: role,
@@ -2291,8 +3016,8 @@ WatchPartySnapshot _snapshot({
   effectiveAt: effectiveAt ?? DateTime.now().toUtc(),
   serverTime: serverTime ?? DateTime.now().toUtc(),
   receivedAt: receivedAt,
-  participantCount: 1,
-  readyCount: 1,
+  participantCount: participantCount,
+  readyCount: readyCount,
   rosterRevision: rosterRevision,
   participants: participants,
   events: events,
@@ -2306,6 +3031,16 @@ WatchPartyPlaybackSample _readySample({required WatchPartyMedia media}) =>
       duration: const Duration(minutes: 24),
       playing: false,
       ready: true,
+      sampledAt: DateTime.now().toUtc(),
+    );
+
+WatchPartyPlaybackSample _playingSample({bool ready = true}) =>
+    WatchPartyPlaybackSample(
+      media: _media,
+      position: const Duration(minutes: 10),
+      duration: const Duration(minutes: 24),
+      playing: true,
+      ready: ready,
       sampledAt: DateTime.now().toUtc(),
     );
 
@@ -2330,6 +3065,7 @@ class _FakeWatchPartyClient extends WatchPartyClient {
   WatchPartySnapshot joinSnapshot = _snapshot(role: WatchPartyRole.guest);
   WatchPartySnapshot hostSnapshot = _snapshot(role: WatchPartyRole.host);
   WatchPartyMedia? lastPublishedMedia;
+  bool? lastPublishedPlaying;
   Duration? lastPublishedPosition;
   int updateCalls = 0;
   int snapshotCalls = 0;
@@ -2347,6 +3083,7 @@ class _FakeWatchPartyClient extends WatchPartyClient {
   WatchPartyClientException? snapshotError;
   Completer<void>? snapshotStarted;
   Completer<void>? snapshotGate;
+  Completer<void>? updateStateGate;
   Completer<void>? leaveStarted;
   Completer<void>? leaveGate;
   int leaveCalls = 0;
@@ -2429,7 +3166,9 @@ class _FakeWatchPartyClient extends WatchPartyClient {
     updateCalls += 1;
     forceResyncValues.add(forceResync);
     lastPublishedMedia = media;
+    lastPublishedPlaying = playing;
     lastPublishedPosition = position;
+    await updateStateGate?.future;
     final minimumRevision = minimumUpdateRevision;
     if (minimumRevision != null && baseRevision < minimumRevision) {
       throw const WatchPartyClientException('stale_revision');
@@ -2445,6 +3184,11 @@ class _FakeWatchPartyClient extends WatchPartyClient {
       playing: playing,
       position: position,
       media: media,
+      participantCount: hostSnapshot.participantCount,
+      readyCount: hostSnapshot.readyCount,
+      rosterRevision: hostSnapshot.rosterRevision,
+      participants: hostSnapshot.participants,
+      events: hostSnapshot.events,
     );
   }
 

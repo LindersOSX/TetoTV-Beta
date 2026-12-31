@@ -1,16 +1,29 @@
+import 'package:anime_tv/core/config/feature_availability.dart';
+import 'package:anime_tv/core/widgets/teto_dialog.dart';
+import 'package:anime_tv/features/streaming/presentation/stream_source_setup_notice.dart';
+import 'package:anime_tv/core/widgets/teto_confirmation_dialog.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
+import 'package:anime_tv/core/widgets/teto_browse_status.dart';
 import 'dart:async';
+import 'package:anime_tv/features/aniyomi/application/aniyomi_controller.dart';
+import 'package:anime_tv/features/settings/application/setup_extensions_provider.dart';
+import 'package:anime_tv/features/settings/presentation/setup_extensions_screen.dart';
 
 import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/core/preferences/playback_audio_preference.dart';
 import 'package:anime_tv/core/preferences/title_language_preference.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
+import 'package:anime_tv/core/tv/tv_navigation.dart';
+import 'package:anime_tv/core/widgets/teto_back_button.dart';
 import 'package:anime_tv/features/auth/domain/tracking_provider.dart';
 import 'package:anime_tv/features/discord/application/discord_account_link_resolver.dart';
 import 'package:anime_tv/features/discord/application/discord_presence_controller.dart';
 import 'package:anime_tv/features/discord/presentation/discord_minimum_age_confirmation_dialog.dart';
 import 'package:anime_tv/features/marketplace/application/marketplace_controller.dart';
+import 'package:anime_tv/features/marketplace/application/setup_extension_selection_controller.dart';
+import 'package:anime_tv/features/settings/presentation/setup_extensions_continue_button.dart';
 import 'package:anime_tv/features/marketplace/presentation/source_pairing_dialog.dart';
 import 'package:anime_tv/features/settings/application/all_debrid_settings_controller.dart';
 import 'package:anime_tv/features/settings/application/app_update_controller.dart';
@@ -22,11 +35,14 @@ import 'package:anime_tv/features/settings/application/settings_preferences_cont
 import 'package:anime_tv/features/settings/application/setup_progress_controller.dart';
 import 'package:anime_tv/features/settings/application/torbox_settings_controller.dart';
 import 'package:anime_tv/features/settings/application/tracking_accounts_controller.dart';
+import 'package:anime_tv/features/settings/presentation/setup_brand_header.dart';
+import 'package:anime_tv/features/settings/presentation/setup_chrome.dart';
+import 'package:anime_tv/features/settings/presentation/setup_credential_dialog.dart';
+import 'package:anime_tv/features/settings/presentation/setup_privacy_details_dialog.dart';
 import 'package:anime_tv/features/streaming/application/user_torrent_sources_controller.dart';
 import 'package:anime_tv/features/streaming/domain/debrid_service.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 
 class InitialSetupScreen extends ConsumerStatefulWidget {
@@ -39,71 +55,132 @@ class InitialSetupScreen extends ConsumerStatefulWidget {
 }
 
 class _InitialSetupScreenState extends ConsumerState<InitialSetupScreen> {
-  static const _stepCount = 5;
+  static const _stepCount = 6;
   static const _stepNames = [
-    'Playback',
-    'Home',
     'Streaming',
+    'Extensions',
     'Accounts',
+    'Playback',
+    'Customize',
     'Privacy',
   ];
-  final _pages = PageController();
+  PageController? _pages;
   late final List<FocusNode> _firstChoiceFocusNodes = List.generate(
     _stepCount,
-    (index) => FocusNode(debugLabel: 'setup.step.$index.first-choice'),
-  );
-  final _tvWatchPartyFocusNode = FocusNode(
-    debugLabel: 'setup.tv-experience.watch-party',
-  );
-  final _tvDownloadsFocusNode = FocusNode(
-    debugLabel: 'setup.tv-experience.downloads',
+    (index) => FocusNode(
+      debugLabel: index == 1
+          ? 'setup.extensions.first-choice'
+          : 'setup.step.${index > 1 ? index - 1 : index}.first-choice',
+    ),
   );
   final _continueFocusNode = FocusNode(debugLabel: 'setup.continue');
+  final _extensionSelection = SetupExtensionSelectionController();
   bool _finishing = false;
   bool _transitioning = false;
+  bool _ready = false;
   int _step = 0;
+  bool _hasExtensions = false;
+  bool _installingExtensions = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      ref.read(setupProgressProvider.notifier).start();
       if (ref.read(deviceSetupProvider).report == null) {
         unawaited(ref.read(deviceSetupProvider.notifier).scan());
       }
-      _firstChoiceFocusNodes.first.requestFocus();
+      unawaited(_restoreProgress());
     });
+  }
+
+  Future<void> _restoreProgress() async {
+    final progress = ref.read(setupProgressProvider.notifier);
+    await progress.load();
+    await progress.start();
+    if (!mounted) return;
+    final saved = ref.read(setupProgressProvider);
+    final hasExtensions = await _checkExtensions();
+    if (!mounted) return;
+    var index = saved.completed ? 0 : saved.step.index;
+    if (saved.step == OnDeviceSetupStep.extensions && !hasExtensions) {
+      index = OnDeviceSetupStep.accounts.index;
+    }
+    _pages = PageController(initialPage: index);
+    setState(() {
+      _hasExtensions = hasExtensions;
+      _step = index;
+      _ready = true;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _focusCurrentStep();
+    });
+  }
+
+  void _focusCurrentStep() {
+    final focusNode =
+        (OnDeviceSetupStep.values[_step] == OnDeviceSetupStep.customize ||
+            OnDeviceSetupStep.values[_step] == OnDeviceSetupStep.extensions)
+        ? _continueFocusNode
+        : _firstChoiceFocusNodes[_step];
+    if (focusNode.context != null) focusNode.requestFocus();
+  }
+
+  Future<bool> _checkExtensions() async {
+    try {
+      return await ref.read(setupExtensionsAvailableProvider.future);
+    } catch (_) {
+      // Only insert this optional page with evidence of a configured repo.
+      // Accounts/setup remain usable if preference storage is unavailable.
+      return false;
+    }
   }
 
   @override
   void dispose() {
-    _pages.dispose();
+    _extensionSelection.dispose();
+    _pages?.dispose();
     for (final node in _firstChoiceFocusNodes) {
       node.dispose();
     }
-    _tvWatchPartyFocusNode.dispose();
-    _tvDownloadsFocusNode.dispose();
     _continueFocusNode.dispose();
     super.dispose();
   }
 
   Future<void> _setStep(int step) async {
-    final next = step.clamp(0, _stepCount - 1);
-    if (_transitioning || next == _step) return;
+    var next = step.clamp(0, _stepCount - 1);
+    if (!_ready ||
+        _finishing ||
+        _transitioning ||
+        _installingExtensions ||
+        next == _step) {
+      return;
+    }
     _transitioning = true;
     try {
+      if (next == OnDeviceSetupStep.extensions.index) {
+        final hasExtensions = await _checkExtensions();
+        if (!mounted) return;
+        _hasExtensions = hasExtensions;
+        if (!hasExtensions) next += step > _step ? 1 : -1;
+      }
       setState(() => _step = next);
-      await _pages.animateToPage(
-        next,
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOutCubic,
-      );
+      await Future.wait([
+        ref
+            .read(setupProgressProvider.notifier)
+            .saveStep(OnDeviceSetupStep.values[next]),
+        _pages!.animateToPage(
+          next,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        ),
+      ]);
       if (mounted) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && _firstChoiceFocusNodes[next].context != null) {
-            _firstChoiceFocusNodes[next].requestFocus();
-          }
+          // The customization guide has no choices. Keep the next action
+          // ready for remote users, including when returning with Back.
+          if (mounted) _focusCurrentStep();
         });
       }
     } finally {
@@ -112,7 +189,7 @@ class _InitialSetupScreenState extends ConsumerState<InitialSetupScreen> {
   }
 
   Future<void> _finish() async {
-    if (_finishing) return;
+    if (!_ready || _finishing || _installingExtensions) return;
     _finishing = true;
     final deviceSetup = ref.read(deviceSetupProvider.notifier);
     final setupProgress = ref.read(setupProgressProvider.notifier);
@@ -131,7 +208,9 @@ class _InitialSetupScreenState extends ConsumerState<InitialSetupScreen> {
   }
 
   Future<void> _handleBack() async {
-    if (_transitioning || _finishing) return;
+    if (!_ready || _transitioning || _finishing || _installingExtensions) {
+      return;
+    }
     if (_step > 0) {
       await _setStep(_step - 1);
       return;
@@ -140,25 +219,15 @@ class _InitialSetupScreenState extends ConsumerState<InitialSetupScreen> {
       context.go('/setup/start?focus=tv');
       return;
     }
-    final leave = await showDialog<bool>(
+    final leave = await showTetoDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: context.appPalette.surface,
-        title: const LocalizedText('Leave setup?'),
-        content: const LocalizedText(
-          'You can finish these choices later from Settings.',
-        ),
-        actions: [
-          TextButton(
-            autofocus: true,
-            onPressed: () => Navigator.pop(context, false),
-            child: const LocalizedText('Keep setting up'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const LocalizedText('Set up later'),
-          ),
-        ],
+      builder: (_) => const TetoConfirmationDialog(
+        title: 'Leave setup?',
+        message: 'You can finish these choices later from Settings.',
+        cancelLabel: 'Keep setting up',
+        confirmLabel: 'Leave setup',
+        icon: Icons.settings_outlined,
+        confirmIcon: Icons.logout_rounded,
       ),
     );
     if (leave == true && mounted) await _finish();
@@ -167,6 +236,9 @@ class _InitialSetupScreenState extends ConsumerState<InitialSetupScreen> {
   @override
   Widget build(BuildContext context) {
     final preferences = ref.watch(settingsPreferencesProvider);
+    final hasExtensions =
+        ref.watch(setupExtensionsAvailableProvider).valueOrNull ??
+        _hasExtensions;
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
@@ -174,550 +246,228 @@ class _InitialSetupScreenState extends ConsumerState<InitialSetupScreen> {
       },
       child: Scaffold(
         backgroundColor: context.appPalette.background,
-        body: SafeArea(
-          minimum: context.responsiveScreenPadding,
-          child: Column(
-            children: [
-              Row(
-                children: [
-                  Container(
-                    width: 38,
-                    height: 38,
-                    clipBehavior: Clip.hardEdge,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(9),
-                    ),
-                    child: Image.asset(
-                      'assets/branding/tetotv_icon.png',
-                      fit: BoxFit.cover,
-                    ),
+        body: SetupBackdrop(
+          child: !_ready
+              ? const TetoBrowseLoading(title: 'Preparing setup')
+              : SafeArea(
+                  minimum: context.responsiveScreenPadding,
+                  child: Column(
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: SetupBrandHeader(
+                              showStatus: false,
+                              title: 'Set up TetoTV',
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      _SetupProgress(
+                        step: _step - (!hasExtensions && _step > 1 ? 1 : 0),
+                        count: _stepCount - (hasExtensions ? 0 : 1),
+                        label: _stepNames[_step],
+                      ),
+                      const SizedBox(height: 12),
+                      Expanded(
+                        child: PageView(
+                          controller: _pages,
+                          physics: const NeverScrollableScrollPhysics(),
+                          children:
+                              [
+                                    _StreamingStep(
+                                      firstFocusNode: _firstChoiceFocusNodes[0],
+                                    ),
+                                    SetupExtensionsContent(
+                                      selectionController: _extensionSelection,
+                                      continueFocusNode: _continueFocusNode,
+                                      onBusyChanged: (busy) {
+                                        if (mounted) {
+                                          setState(
+                                            () => _installingExtensions = busy,
+                                          );
+                                        }
+                                      },
+                                    ),
+                                    _AccountsStep(
+                                      firstFocusNode: _firstChoiceFocusNodes[2],
+                                      continueFocusNode: _continueFocusNode,
+                                    ),
+                                    _PlaybackStep(
+                                      preferences: preferences,
+                                      firstFocusNode: _firstChoiceFocusNodes[3],
+                                      continueFocusNode: _continueFocusNode,
+                                    ),
+                                    const _CustomizationGuideStep(),
+                                    _PrivacyStep(
+                                      preferences: preferences,
+                                      firstFocusNode: _firstChoiceFocusNodes[5],
+                                      continueFocusNode: _continueFocusNode,
+                                    ),
+                                  ]
+                                  .asMap()
+                                  .entries
+                                  .map(
+                                    (entry) => ExcludeFocus(
+                                      excluding: entry.key != _step,
+                                      child: entry.value,
+                                    ),
+                                  )
+                                  .toList(),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          if (_step > 0 || widget.returnToMethodChoice)
+                            TetoBackButton(
+                              key: const ValueKey('setup-method-back'),
+                              onPressed: _handleBack,
+                            ),
+                          const Spacer(),
+                          if (_step == OnDeviceSetupStep.extensions.index)
+                            Flexible(
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  maxWidth: 360,
+                                ),
+                                child: SetupExtensionsContinueButton(
+                                  key: const ValueKey(
+                                    'setup-extensions-continue',
+                                  ),
+                                  controller: _extensionSelection,
+                                  focusNode: _continueFocusNode,
+                                  onContinue: () => _setStep(_step + 1),
+                                ),
+                              ),
+                            )
+                          else
+                            _SetupButton(
+                              label: _step == _stepCount - 1
+                                  ? 'Finish'
+                                  : 'Continue',
+                              icon: _step == _stepCount - 1
+                                  ? Icons.check_rounded
+                                  : Icons.arrow_forward_rounded,
+                              primary: true,
+                              focusNode: _continueFocusNode,
+                              onPressed: _installingExtensions
+                                  ? null
+                                  : _step == _stepCount - 1
+                                  ? _finish
+                                  : () => _setStep(_step + 1),
+                            ),
+                        ],
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: LocalizedText(
-                      'Set up TetoTV',
-                      style: Theme.of(context).textTheme.headlineSmall,
-                    ),
-                  ),
-                  _SetupButton(
-                    label: 'Set up later',
-                    icon: Icons.schedule_rounded,
-                    onPressed: _finish,
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              _SetupProgress(
-                step: _step,
-                count: _stepCount,
-                label: _stepNames[_step],
-              ),
-              const SizedBox(height: 12),
-              Expanded(
-                child: PageView(
-                  controller: _pages,
-                  physics: const NeverScrollableScrollPhysics(),
-                  children: [
-                    _PlaybackStep(
-                      preferences: preferences,
-                      firstFocusNode: _firstChoiceFocusNodes[0],
-                    ),
-                    _TvExperienceStep(
-                      preferences: preferences,
-                      firstFocusNode: _firstChoiceFocusNodes[1],
-                      watchPartyFocusNode: _tvWatchPartyFocusNode,
-                      downloadsFocusNode: _tvDownloadsFocusNode,
-                      continueFocusNode: _continueFocusNode,
-                    ),
-                    _StreamingStep(firstFocusNode: _firstChoiceFocusNodes[2]),
-                    _AccountsStep(firstFocusNode: _firstChoiceFocusNodes[3]),
-                    _PrivacyStep(
-                      preferences: preferences,
-                      firstFocusNode: _firstChoiceFocusNodes[4],
-                    ),
-                  ],
                 ),
-              ),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  if (_step > 0 || widget.returnToMethodChoice)
-                    _SetupButton(
-                      key: const ValueKey('setup-method-back'),
-                      label: 'Back',
-                      icon: Icons.arrow_back_rounded,
-                      onPressed: _handleBack,
-                    ),
-                  const Spacer(),
-                  _SetupButton(
-                    label: _step == _stepCount - 1 ? 'Finish' : 'Continue',
-                    icon: _step == _stepCount - 1
-                        ? Icons.check_rounded
-                        : Icons.arrow_forward_rounded,
-                    primary: true,
-                    focusNode: _continueFocusNode,
-                    onPressed: _step == _stepCount - 1
-                        ? _finish
-                        : () => _setStep(_step + 1),
-                  ),
-                ],
-              ),
-            ],
-          ),
         ),
       ),
     );
   }
 }
 
-class _TvExperienceStep extends ConsumerWidget {
-  const _TvExperienceStep({
-    required this.preferences,
-    required this.firstFocusNode,
-    required this.watchPartyFocusNode,
-    required this.downloadsFocusNode,
-    required this.continueFocusNode,
+class _CustomizationGuideStep extends StatelessWidget {
+  const _CustomizationGuideStep();
+
+  @override
+  Widget build(BuildContext context) => _SetupPage(
+    icon: Icons.tune_rounded,
+    title: 'Make TetoTV yours',
+    subtitle: 'Customize anytime in Settings. No need to decide now.',
+    child: LayoutBuilder(
+      builder: (context, constraints) {
+        const guides = [
+          _CustomizationGuideCard(
+            icon: Icons.dashboard_customize_outlined,
+            title: 'Display Studio',
+            description: 'Home layout, poster sizes, and navigation.',
+            settingsSection: 'Theme & display',
+          ),
+          _CustomizationGuideCard(
+            icon: Icons.palette_outlined,
+            title: 'Theme Studio',
+            description: 'Colors, accents, and the app’s look.',
+            settingsSection: 'Theme & display',
+          ),
+          _CustomizationGuideCard(
+            icon: Icons.closed_caption_outlined,
+            title: 'Caption Studio',
+            description: 'Subtitle size, style, and background.',
+            settingsSection: 'Closed captions',
+          ),
+        ];
+        if (constraints.maxWidth >= 650) {
+          return IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(child: guides[0]),
+                const SizedBox(width: 12),
+                Expanded(child: guides[1]),
+                const SizedBox(width: 12),
+                Expanded(child: guides[2]),
+              ],
+            ),
+          );
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            guides[0],
+            const SizedBox(height: 10),
+            guides[1],
+            const SizedBox(height: 10),
+            guides[2],
+          ],
+        );
+      },
+    ),
+  );
+}
+
+/// Informational only: setup does not change appearance or launch a studio.
+class _CustomizationGuideCard extends StatelessWidget {
+  const _CustomizationGuideCard({
+    required this.icon,
+    required this.title,
+    required this.description,
+    required this.settingsSection,
   });
 
-  final SettingsPreferences preferences;
-  final FocusNode firstFocusNode;
-  final FocusNode watchPartyFocusNode;
-  final FocusNode downloadsFocusNode;
-  final FocusNode continueFocusNode;
+  final IconData icon;
+  final String title;
+  final String description;
+  final String settingsSection;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final controller = ref.read(settingsPreferencesProvider.notifier);
-    final isTelevision = ref.watch(isTelevisionProvider);
-    return _SetupPage(
-      icon: Icons.tune_rounded,
-      title: isTelevision
-          ? 'Make it feel right on your TV'
-          : 'Make it feel right on your phone',
-      subtitle: 'Choose how Home looks and keep your everyday shortcuts close.',
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final twoColumns = constraints.maxWidth >= 700;
-          final blockWidth = twoColumns
-              ? (constraints.maxWidth - 12) / 2
-              : constraints.maxWidth;
-          Widget block(Widget child) => SizedBox(
-            width: blockWidth,
-            child: Align(alignment: Alignment.topLeft, child: child),
-          );
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _TvExperiencePreview(preferences: preferences),
-              const SizedBox(height: 10),
-              Wrap(
-                spacing: 12,
-                runSpacing: 10,
-                alignment: WrapAlignment.start,
-                children: [
-                  block(
-                    _SetupChoiceRow(
-                      label: 'Navigation & logo size',
-                      children: [
-                        for (final size in NavigationChromeSize.values)
-                          _SetupChoice(
-                            label: size.displayName,
-                            focusNode: size == NavigationChromeSize.values.first
-                                ? firstFocusNode
-                                : null,
-                            selected: preferences.navigationChromeSize == size,
-                            onPressed: () =>
-                                controller.setNavigationChromeSize(size),
-                          ),
-                      ],
-                    ),
-                  ),
-                  block(
-                    _SetupChoiceRow(
-                      label: 'Home layout',
-                      children: [
-                        for (final layout in HomeLayout.values)
-                          _SetupChoice(
-                            label: layout.displayName,
-                            selected: preferences.homeLayout == layout,
-                            onPressed: () => controller.setHomeLayout(layout),
-                          ),
-                      ],
-                    ),
-                  ),
-                  block(
-                    _SetupChoiceRow(
-                      label: 'Navigation bar',
-                      children: [
-                        _SetupChoice(
-                          label: 'My List',
-                          selected: preferences.showMyList,
-                          onPressed: () =>
-                              controller.setShowMyList(!preferences.showMyList),
-                        ),
-                        _SetupChoice(
-                          label: 'Discover',
-                          selected: preferences.showDiscover,
-                          onPressed: () => controller.setShowDiscover(
-                            !preferences.showDiscover,
-                          ),
-                        ),
-                        _SetupChoice(
-                          label: 'Calendar',
-                          selected: preferences.showCalendar,
-                          onPressed: () => controller.setShowCalendar(
-                            !preferences.showCalendar,
-                          ),
-                        ),
-                        _SetupChoice(
-                          label: 'Watch Party',
-                          focusNode: watchPartyFocusNode,
-                          downFocusNode: continueFocusNode,
-                          selected: preferences.showWatchTogether,
-                          onPressed: () => controller.setShowWatchTogether(
-                            !preferences.showWatchTogether,
-                          ),
-                        ),
-                        if (preferences.offlineDownloadsEnabled)
-                          _SetupChoice(
-                            label: 'Downloads',
-                            focusNode: downloadsFocusNode,
-                            downFocusNode: continueFocusNode,
-                            selected: preferences.showDownloads,
-                            onPressed: () => controller.setShowDownloads(
-                              !preferences.showDownloads,
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                  block(
-                    _SetupChoiceRow(
-                      label: 'Home details',
-                      children: [
-                        _SetupChoice(
-                          label: 'Featured hero',
-                          selected: preferences.showHero,
-                          onPressed: () =>
-                              controller.setShowHero(!preferences.showHero),
-                        ),
-                        _SetupChoice(
-                          label: 'Poster badges',
-                          selected: preferences.showPosterMetadata,
-                          onPressed: () => controller.setShowPosterMetadata(
-                            !preferences.showPosterMetadata,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  block(
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        _SetupChoiceRow(
-                          label: 'Manga reader',
-                          children: [
-                            _SetupChoice(
-                              label: 'Enable',
-                              selected: preferences.mangaReaderEnabled,
-                              onPressed: () =>
-                                  controller.setMangaReaderEnabled(true),
-                            ),
-                            _SetupChoice(
-                              label: 'Disable',
-                              selected: !preferences.mangaReaderEnabled,
-                              onPressed: () =>
-                                  controller.setMangaReaderEnabled(false),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 6),
-                        LocalizedText(
-                          'You can change this later in Settings.',
-                          style: TextStyle(
-                            color: context.appPalette.mutedText,
-                            fontSize: 10,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          );
-        },
-      ),
-    );
-  }
-}
-
-class _TvExperiencePreview extends StatelessWidget {
-  const _TvExperiencePreview({required this.preferences});
-
-  final SettingsPreferences preferences;
-
-  IconData _iconFor(TopNavigationDestination destination) =>
-      switch (destination) {
-        TopNavigationDestination.search => Icons.search_rounded,
-        TopNavigationDestination.home => Icons.home_rounded,
-        TopNavigationDestination.myList => Icons.video_library_rounded,
-        TopNavigationDestination.discover => Icons.explore_rounded,
-        TopNavigationDestination.calendar => Icons.calendar_month_rounded,
-        TopNavigationDestination.watchTogether => Icons.person_outline_rounded,
-        TopNavigationDestination.downloads => Icons.download_rounded,
-        TopNavigationDestination.manga => Icons.menu_book_rounded,
-        TopNavigationDestination.settings => Icons.settings_rounded,
-      };
-
-  @override
-  Widget build(BuildContext context) {
-    final visibleDestinations = preferences.topNavigationOrder
-        .where(preferences.isTopNavigationDestinationVisible)
-        .take(6)
-        .toList(growable: false);
-    final dense = preferences.homeLayout == HomeLayout.compact;
-    final cardCount = dense ? 7 : 5;
-    final modern = preferences.interfaceMode != InterfaceMode.phone;
-    final (
-      railWidth,
-      logoSize,
-      navigationIconSize,
-    ) = switch (preferences.navigationChromeSize) {
-      NavigationChromeSize.small => (27.0, 16.0, 8.0),
-      NavigationChromeSize.medium => (34.0, 20.0, 10.0),
-      NavigationChromeSize.large => (42.0, 24.0, 12.0),
-    };
-    final content = Stack(
-      fit: StackFit.expand,
-      children: [
-        AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
-          decoration: BoxDecoration(
-            gradient: preferences.showHero
-                ? LinearGradient(
-                    colors: [
-                      context.appPalette.accent.withValues(alpha: .45),
-                      const Color(0xFF11151C),
-                      Colors.black,
-                    ],
-                  )
-                : const LinearGradient(
-                    colors: [Color(0xFF11151C), Colors.black],
-                  ),
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(10, 6, 8, 6),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  LocalizedText(
-                    preferences.homeLayout.displayName,
-                    style: const TextStyle(
-                      fontSize: 8,
-                      fontWeight: FontWeight.w900,
-                    ),
-                  ),
-                  const Spacer(),
-                  Container(
-                    width: 8,
-                    height: 8,
-                    decoration: BoxDecoration(
-                      color: context.appPalette.accentBright,
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                ],
-              ),
-              if (preferences.showHero) ...[
-                const Spacer(),
-                Container(
-                  width: 70,
-                  height: 7,
-                  decoration: BoxDecoration(
-                    color: Colors.white70,
-                    borderRadius: BorderRadius.circular(99),
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Container(
-                  width: 42,
-                  height: 12,
-                  decoration: BoxDecoration(
-                    color: context.appPalette.accent,
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                ),
-              ],
-              const Spacer(),
-              SizedBox(
-                height: dense ? 31 : 37,
-                child: Row(
-                  children: [
-                    for (var index = 0; index < cardCount; index++) ...[
-                      Expanded(
-                        child: Container(
-                          decoration: BoxDecoration(
-                            color: Color.lerp(
-                              context.appPalette.surfaceRaised,
-                              context.appPalette.accent,
-                              index / (cardCount * 2),
-                            ),
-                            borderRadius: BorderRadius.circular(3),
-                          ),
-                          child: preferences.showPosterMetadata
-                              ? const Align(
-                                  alignment: Alignment.bottomLeft,
-                                  child: Padding(
-                                    padding: EdgeInsets.all(2),
-                                    child: Icon(
-                                      Icons.star_rounded,
-                                      size: 7,
-                                      color: Colors.white,
-                                    ),
-                                  ),
-                                )
-                              : null,
-                        ),
-                      ),
-                      if (index != cardCount - 1)
-                        SizedBox(width: dense ? 3 : 5),
-                    ],
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
-    final rail = AnimatedContainer(
-      key: const ValueKey('setup-preview-modern-rail'),
-      duration: const Duration(milliseconds: 180),
-      width: railWidth,
-      color: const Color(0xFF080808),
-      padding: const EdgeInsets.symmetric(vertical: 5),
-      child: Column(
-        children: [
-          AnimatedContainer(
-            duration: const Duration(milliseconds: 180),
-            width: logoSize,
-            height: logoSize,
-            child: Image.asset(
-              'assets/branding/tetotv_icon.png',
-              fit: BoxFit.contain,
-            ),
-          ),
-          const SizedBox(height: 3),
-          Expanded(
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              alignment: Alignment.topCenter,
-              child: Column(
-                children: [
-                  for (final destination in visibleDestinations)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 3),
-                      child: Icon(
-                        _iconFor(destination),
-                        size: navigationIconSize,
-                        color: destination == TopNavigationDestination.home
-                            ? context.appPalette.accentBright
-                            : Colors.white70,
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-    final classicHeader = AnimatedContainer(
-      key: const ValueKey('setup-preview-classic-header'),
-      duration: const Duration(milliseconds: 180),
-      height: railWidth * .62,
-      color: const Color(0xFF080808),
-      padding: const EdgeInsets.symmetric(horizontal: 7),
-      child: Row(
-        children: [
-          Image.asset(
-            'assets/branding/tetotv_icon.png',
-            width: logoSize,
-            height: logoSize,
-            fit: BoxFit.contain,
-          ),
-          const SizedBox(width: 7),
-          for (final destination in visibleDestinations) ...[
-            Icon(
-              _iconFor(destination),
-              size: navigationIconSize,
-              color: destination == TopNavigationDestination.home
-                  ? context.appPalette.accentBright
-                  : Colors.white70,
-            ),
-            const SizedBox(width: 6),
-          ],
-          const Spacer(),
-          Container(
-            width: 10,
-            height: 10,
-            decoration: BoxDecoration(
-              color: context.appPalette.accent,
-              borderRadius: BorderRadius.circular(2),
-            ),
-          ),
-        ],
-      ),
-    );
-    return Semantics(
-      label:
-          'Live preview: ${preferences.interfaceMode.displayName}, '
-          '${preferences.navigationChromeSize.displayName} navigation and logo, '
-          '${preferences.homeLayout.displayName} Home layout, '
-          '${preferences.showHero ? 'featured hero shown' : 'featured hero hidden'}',
-      child: AnimatedContainer(
-        key: const ValueKey('setup-tv-experience-preview'),
-        duration: const Duration(milliseconds: 180),
-        height: 112,
-        clipBehavior: Clip.hardEdge,
-        decoration: BoxDecoration(
-          color: Colors.black,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(
-            color: context.appPalette.accent.withValues(alpha: .6),
-          ),
-        ),
-        child: modern
-            ? Row(
-                children: [
-                  rail,
-                  Expanded(child: content),
-                ],
-              )
-            : Column(
-                children: [
-                  classicHeader,
-                  Expanded(child: content),
-                ],
-              ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => SetupContentCard(
+    key: ValueKey('setup-guide-$title'),
+    icon: icon,
+    title: title,
+    description: description,
+    footer: LocalizedText(
+      'Settings → {section}',
+      arguments: {
+        'section': TetoLocalizations.of(context).text(settingsSection),
+      },
+      style: TextStyle(color: context.appPalette.accentBright, fontSize: 11),
+    ),
+  );
 }
 
 class _PlaybackStep extends ConsumerWidget {
   const _PlaybackStep({
     required this.preferences,
     required this.firstFocusNode,
+    required this.continueFocusNode,
   });
 
   final SettingsPreferences preferences;
   final FocusNode firstFocusNode;
+  final FocusNode continueFocusNode;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -740,10 +490,8 @@ class _PlaybackStep extends ConsumerWidget {
           final blockWidth = twoColumns
               ? (constraints.maxWidth - 12) / 2
               : constraints.maxWidth;
-          Widget block(Widget child) => SizedBox(
-            width: blockWidth,
-            child: Align(alignment: Alignment.topLeft, child: child),
-          );
+          Widget block(Widget child) =>
+              SizedBox(width: blockWidth, child: child);
 
           return Wrap(
             spacing: 12,
@@ -753,6 +501,7 @@ class _PlaybackStep extends ConsumerWidget {
               block(
                 _SetupChoiceRow(
                   label: 'Audio & subtitle default',
+                  icon: Icons.translate_rounded,
                   children: [
                     for (final audio in PlaybackAudioPreference.values)
                       _SetupChoice(
@@ -769,10 +518,23 @@ class _PlaybackStep extends ConsumerWidget {
               block(
                 _SetupChoiceRow(
                   label: 'Anime title language',
+                  icon: Icons.title_rounded,
                   children: [
                     for (final language in TitleLanguagePreference.values)
                       _SetupChoice(
                         label: language.displayName,
+                        onKeyEvent:
+                            language == TitleLanguagePreference.values.last
+                            ? (_, event) => handleTvDirectionalFocusEvent(
+                                event,
+                                TvDirectionalFocusCallbacks(
+                                  right: () => _requestSetupFocus(
+                                    continueFocusNode,
+                                    towardEnd: true,
+                                  ),
+                                ),
+                              )
+                            : null,
                         selected: titlePreference == language,
                         onPressed: () => ref
                             .read(titleLanguagePreferenceProvider.notifier)
@@ -784,6 +546,7 @@ class _PlaybackStep extends ConsumerWidget {
               block(
                 _SetupChoiceRow(
                   label: 'Text input',
+                  icon: Icons.keyboard_outlined,
                   children: [
                     _SetupChoice(
                       label: 'TetoTV keyboard',
@@ -801,6 +564,7 @@ class _PlaybackStep extends ConsumerWidget {
               block(
                 _SetupChoiceRow(
                   label: 'Automatic skipping',
+                  icon: Icons.skip_next_outlined,
                   children: [
                     _SetupChoice(
                       label: 'Skip intros',
@@ -811,6 +575,15 @@ class _PlaybackStep extends ConsumerWidget {
                     ),
                     _SetupChoice(
                       label: 'Skip outros',
+                      onKeyEvent: (_, event) => handleTvDirectionalFocusEvent(
+                        event,
+                        TvDirectionalFocusCallbacks(
+                          right: () => _requestSetupFocus(
+                            continueFocusNode,
+                            towardEnd: true,
+                          ),
+                        ),
+                      ),
                       selected: preferences.autoSkipOutros,
                       onPressed: () => controller.setAutoSkipOutros(
                         !preferences.autoSkipOutros,
@@ -837,13 +610,73 @@ class _PlaybackStep extends ConsumerWidget {
   }
 }
 
-class _AccountsStep extends ConsumerWidget {
-  const _AccountsStep({required this.firstFocusNode});
+// Reveal only the step's vertical phone scroller. Walking every ancestor would
+// also move the horizontal setup pager without changing the selected step.
+void _requestSetupFocus(FocusNode node, {bool towardEnd = false}) {
+  final targetContext = node.context;
+  if (targetContext == null || !node.canRequestFocus) return;
+  node.requestFocus();
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    final context = node.context;
+    if (context == null || !node.hasFocus) return;
+    final scrollable = Scrollable.maybeOf(context);
+    if (scrollable == null ||
+        axisDirectionToAxis(scrollable.axisDirection) != Axis.vertical) {
+      return;
+    }
+    final target = context.findRenderObject();
+    if (target == null || !target.attached) return;
+    unawaited(
+      scrollable.position.ensureVisible(
+        target,
+        duration: const Duration(milliseconds: 120),
+        curve: Curves.easeOutCubic,
+        alignmentPolicy: towardEnd
+            ? ScrollPositionAlignmentPolicy.keepVisibleAtEnd
+            : ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+      ),
+    );
+  });
+}
+
+class _AccountsStep extends ConsumerStatefulWidget {
+  const _AccountsStep({
+    required this.firstFocusNode,
+    required this.continueFocusNode,
+  });
 
   final FocusNode firstFocusNode;
+  final FocusNode continueFocusNode;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_AccountsStep> createState() => _AccountsStepState();
+}
+
+class _AccountsStepState extends ConsumerState<_AccountsStep> {
+  final _connectFocusNode = FocusNode(debugLabel: 'setup.accounts.connect');
+  final _manualFocusNode = FocusNode(debugLabel: 'setup.accounts.manual');
+  final _discordFocusNode = FocusNode(debugLabel: 'setup.accounts.discord');
+  final _trackerFocusNodes = {
+    for (final provider in TrackingProvider.values.skip(1))
+      provider: FocusNode(debugLabel: 'setup.accounts.${provider.name}'),
+  };
+  void _focusConnect() => _requestSetupFocus(_connectFocusNode);
+  void _focusContinue() =>
+      _requestSetupFocus(widget.continueFocusNode, towardEnd: true);
+
+  @override
+  void dispose() {
+    _connectFocusNode.dispose();
+    _manualFocusNode.dispose();
+    _discordFocusNode.dispose();
+    for (final node in _trackerFocusNodes.values) {
+      node.dispose();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final preferences = ref.watch(settingsPreferencesProvider);
     final accounts = ref.watch(trackingAccountsControllerProvider);
     final trackingConnected = accounts.isConnected(
@@ -854,12 +687,25 @@ class _AccountsStep extends ConsumerWidget {
     final discordController = ref.read(
       discordPresenceControllerProvider.notifier,
     );
+    final canLinkDiscord = discord.loaded && discord.available && !discord.busy;
+    void focusDiscordOrContinue() {
+      if (canLinkDiscord) {
+        _requestSetupFocus(_discordFocusNode, towardEnd: true);
+      } else {
+        _focusContinue();
+      }
+    }
+
     final discordLabel = discord.busy
         ? 'Connecting Discord'
         : !discord.loaded
         ? 'Checking Discord'
         : !discord.available
         ? 'Discord unavailable on this device'
+        : discord.desktopClient
+        ? discord.enabled
+              ? 'Discord desktop presence enabled'
+              : 'Enable Discord desktop presence (optional)'
         : discord.linked
         ? discord.enabled
               ? 'Discord linked and enabled'
@@ -870,102 +716,308 @@ class _AccountsStep extends ConsumerWidget {
       title: 'Connect your accounts',
       subtitle: 'Sync your watchlist and Discord presence, or skip either one.',
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _SetupChoiceRow(
-            label: 'Anime list',
+          SetupCardRow(
             children: [
-              for (final provider in TrackingProvider.values)
-                _SetupChoice(
-                  label: provider.displayName,
-                  focusNode: provider == TrackingProvider.values.first
-                      ? firstFocusNode
-                      : null,
-                  selected: preferences.trackingProvider == provider,
-                  onPressed: () => ref
-                      .read(settingsPreferencesProvider.notifier)
-                      .setTrackingProvider(provider),
+              SetupContentCard(
+                key: const ValueKey('setup-accounts-tracker-card'),
+                icon: Icons.bookmark_outline_rounded,
+                title: 'Anime list',
+                footer: Text(
+                  context.tr(
+                    'Tracking updates: {timing}. Change this anytime in Settings.',
+                    {
+                      'timing': context.tr(
+                        preferences.trackerUpdateThreshold.displayName,
+                      ),
+                    },
+                  ),
+                  key: const ValueKey('setup-tracker-timing'),
+                  style: TextStyle(
+                    color: context.appPalette.mutedText,
+                    fontSize: 13,
+                    height: 1.35,
+                  ),
                 ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _SetupOptions(
+                      children: [
+                        for (final provider in TrackingProvider.values)
+                          _SetupChoice(
+                            label: provider.displayName,
+                            focusNode: provider == TrackingProvider.values.first
+                                ? widget.firstFocusNode
+                                : _trackerFocusNodes[provider],
+                            selected: preferences.trackingProvider == provider,
+                            onKeyEvent: (_, event) => handleTvDirectionalFocusEvent(
+                              event,
+                              TvDirectionalFocusCallbacks(
+                                left: switch (provider) {
+                                  TrackingProvider.myAnimeList =>
+                                    () => _requestSetupFocus(
+                                      widget.firstFocusNode,
+                                    ),
+                                  TrackingProvider.simkl =>
+                                    () => _requestSetupFocus(
+                                      _trackerFocusNodes[TrackingProvider
+                                          .kitsu]!,
+                                    ),
+                                  _ => () {},
+                                },
+                                right: switch (provider) {
+                                  TrackingProvider.anilist =>
+                                    () => _requestSetupFocus(
+                                      _trackerFocusNodes[TrackingProvider
+                                          .myAnimeList]!,
+                                    ),
+                                  TrackingProvider.kitsu =>
+                                    () => _requestSetupFocus(
+                                      _trackerFocusNodes[TrackingProvider
+                                          .simkl]!,
+                                    ),
+                                  _ => focusDiscordOrContinue,
+                                },
+                                down: () {
+                                  if (provider == TrackingProvider.anilist) {
+                                    _requestSetupFocus(
+                                      _trackerFocusNodes[TrackingProvider
+                                          .kitsu]!,
+                                    );
+                                    return;
+                                  }
+                                  if (provider ==
+                                      TrackingProvider.myAnimeList) {
+                                    _requestSetupFocus(
+                                      _trackerFocusNodes[TrackingProvider
+                                          .simkl]!,
+                                    );
+                                    return;
+                                  }
+                                  // Keep the bottom tracker row in its
+                                  // action column: Kitsu -> QR, SIMKL -> manual.
+                                  _requestSetupFocus(
+                                    provider == TrackingProvider.simkl
+                                        ? _manualFocusNode
+                                        : _connectFocusNode,
+                                  );
+                                },
+                                up: switch (provider) {
+                                  TrackingProvider.kitsu =>
+                                    () => _requestSetupFocus(
+                                      widget.firstFocusNode,
+                                    ),
+                                  TrackingProvider.simkl =>
+                                    () => _requestSetupFocus(
+                                      _trackerFocusNodes[TrackingProvider
+                                          .myAnimeList]!,
+                                    ),
+                                  _ => null,
+                                },
+                              ),
+                            ),
+                            onPressed: () => ref
+                                .read(settingsPreferencesProvider.notifier)
+                                .setTrackingProvider(provider),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 10,
+                      children: [
+                        _SetupButton(
+                          focusNode: _connectFocusNode,
+                          label: trackingConnected
+                              ? '${preferences.trackingProvider.displayName} connected'
+                              : 'Connect ${preferences.trackingProvider.displayName}',
+                          icon: trackingConnected
+                              ? Icons.check_rounded
+                              : Icons.qr_code_rounded,
+                          onKeyEvent: (_, event) =>
+                              handleTvDirectionalFocusEvent(
+                                event,
+                                TvDirectionalFocusCallbacks(
+                                  up: () => _requestSetupFocus(
+                                    _trackerFocusNodes[TrackingProvider.kitsu]!,
+                                  ),
+                                  down: focusDiscordOrContinue,
+                                  right: () =>
+                                      _requestSetupFocus(_manualFocusNode),
+                                ),
+                              ),
+                          onPressed: () => context.push(switch (preferences
+                              .trackingProvider) {
+                            TrackingProvider.anilist => '/pair/anilist',
+                            TrackingProvider.myAnimeList => '/pair/myanimelist',
+                            TrackingProvider.kitsu => '/pair/kitsu',
+                            TrackingProvider.simkl => '/pair/simkl',
+                          }),
+                        ),
+                        _SetupButton(
+                          key: const ValueKey('setup-tracker-manual'),
+                          focusNode: _manualFocusNode,
+                          label: 'Add manually',
+                          icon: Icons.keyboard_outlined,
+                          onKeyEvent: (_, event) =>
+                              handleTvDirectionalFocusEvent(
+                                event,
+                                TvDirectionalFocusCallbacks(
+                                  left: _focusConnect,
+                                  up: () => _requestSetupFocus(
+                                    _trackerFocusNodes[TrackingProvider.simkl]!,
+                                  ),
+                                  down: focusDiscordOrContinue,
+                                  right: focusDiscordOrContinue,
+                                ),
+                              ),
+                          onPressed: () => showSetupTrackingTokenDialog(
+                            context,
+                            preferences.trackingProvider,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              SetupContentCard(
+                key: const ValueKey('setup-accounts-discord-card'),
+                icon: Icons.forum_outlined,
+                title: 'Discord presence',
+                footer: LocalizedText(
+                  'Connections are optional. TetoTV never sees or stores your account passwords.',
+                  style: TextStyle(
+                    color: context.appPalette.mutedText,
+                    fontSize: 13,
+                    height: 1.35,
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (!canLinkDiscord)
+                      _FeaturePill(Icons.forum_rounded, discordLabel)
+                    else
+                      _SetupButton(
+                        focusNode: _discordFocusNode,
+                        label: discordLabel,
+                        icon: discord.linked
+                            ? Icons.check_rounded
+                            : Icons.forum_rounded,
+                        onKeyEvent: (_, event) => handleTvDirectionalFocusEvent(
+                          event,
+                          TvDirectionalFocusCallbacks(
+                            down: _focusContinue,
+                            right: _focusContinue,
+                            up: _focusConnect,
+                            left: () => _requestSetupFocus(
+                              _trackerFocusNodes[TrackingProvider.myAnimeList]!,
+                            ),
+                          ),
+                        ),
+                        onPressed: discord.linked
+                            ? () =>
+                                  discordController.setEnabled(!discord.enabled)
+                            : () async {
+                                final resolver = ref.read(
+                                  discordAccountLinkResolverProvider,
+                                );
+                                final flow = await resolver.resolve(
+                                  startupTelevision: isTelevision,
+                                );
+                                if (!context.mounted) return;
+                                if (flow == DiscordAccountLinkFlow.deviceQr) {
+                                  await context.push('/pair/discord');
+                                } else {
+                                  final confirmation =
+                                      await showDiscordMinimumAgeConfirmationDialog(
+                                        context,
+                                      );
+                                  if (confirmation != null) {
+                                    await discordController.linkAccount(
+                                      confirmation,
+                                    );
+                                  }
+                                }
+                              },
+                      ),
+                    if (discord.error case final error?) ...[
+                      const SizedBox(height: 9),
+                      Text(
+                        error,
+                        style: TextStyle(
+                          color: context.appPalette.accentBright,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
             ],
           ),
-          const SizedBox(height: 10),
-          _SetupButton(
-            label: trackingConnected
-                ? '${preferences.trackingProvider.displayName} connected'
-                : 'Connect ${preferences.trackingProvider.displayName}',
-            icon: trackingConnected
-                ? Icons.check_rounded
-                : Icons.qr_code_rounded,
-            onPressed: () =>
-                context.push(switch (preferences.trackingProvider) {
-                  TrackingProvider.anilist => '/pair/anilist',
-                  TrackingProvider.myAnimeList => '/pair/myanimelist',
-                  TrackingProvider.kitsu => '/pair/kitsu',
-                  TrackingProvider.simkl => '/pair/simkl',
-                }),
-          ),
-          const SizedBox(height: 18),
-          const LocalizedText(
-            'Discord presence',
-            style: TextStyle(fontWeight: FontWeight.w900),
-          ),
-          const SizedBox(height: 8),
-          if (discord.busy || !discord.loaded || !discord.available)
-            _FeaturePill(Icons.forum_rounded, discordLabel)
-          else
-            _SetupButton(
-              label: discordLabel,
-              icon: discord.linked ? Icons.check_rounded : Icons.forum_rounded,
-              primary: !discord.linked,
-              onPressed: discord.linked
-                  ? () => discordController.setEnabled(!discord.enabled)
-                  : () async {
-                      final resolver = ref.read(
-                        discordAccountLinkResolverProvider,
-                      );
-                      final flow = await resolver.resolve(
-                        startupTelevision: isTelevision,
-                      );
-                      if (!context.mounted) return;
-                      if (flow == DiscordAccountLinkFlow.deviceQr) {
-                        await context.push('/pair/discord');
-                      } else {
-                        final confirmation =
-                            await showDiscordMinimumAgeConfirmationDialog(
-                              context,
-                            );
-                        if (confirmation != null) {
-                          await discordController.linkAccount(confirmation);
-                        }
-                      }
-                    },
-            ),
-          const SizedBox(height: 9),
-          LocalizedText(
-            'Connections are optional. TetoTV never sees or stores your account passwords.',
-            textAlign: TextAlign.center,
-            style: TextStyle(color: context.appPalette.mutedText, fontSize: 10),
-          ),
-          if (discord.error case final error?) ...[
-            const SizedBox(height: 9),
-            Text(
-              error,
-              textAlign: TextAlign.center,
-              style: TextStyle(color: context.appPalette.accentBright),
-            ),
-          ],
         ],
       ),
     );
   }
 }
 
-class _StreamingStep extends ConsumerWidget {
+class _StreamingStep extends ConsumerStatefulWidget {
   const _StreamingStep({required this.firstFocusNode});
 
   final FocusNode firstFocusNode;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_StreamingStep> createState() => _StreamingStepState();
+}
+
+class _StreamingStepState extends ConsumerState<_StreamingStep> {
+  final _connectFocus = FocusNode(debugLabel: 'setup.debrid.connect');
+  final _checkFocus = FocusNode(debugLabel: 'setup.debrid.check');
+  final _phoneFocus = FocusNode(debugLabel: 'setup.sources.phone');
+  final _checkingServices = <DebridService>{};
+  final _failedChecks = <DebridService>{};
+
+  @override
+  void dispose() {
+    _connectFocus.dispose();
+    _checkFocus.dispose();
+    _phoneFocus.dispose();
+    super.dispose();
+  }
+
+  Future<void> _checkConnection(DebridService service) async {
+    if (_checkingServices.contains(service)) return;
+    setState(() {
+      _checkingServices.add(service);
+      _failedChecks.remove(service);
+    });
+    try {
+      await switch (service) {
+        DebridService.realDebrid =>
+          ref.read(realDebridSettingsControllerProvider.notifier).load(),
+        DebridService.torBox =>
+          ref.read(torBoxSettingsControllerProvider.notifier).load(),
+        DebridService.allDebrid =>
+          ref.read(allDebridSettingsControllerProvider.notifier).load(),
+        DebridService.premiumize =>
+          ref.read(premiumizeSettingsControllerProvider.notifier).load(),
+      };
+    } catch (_) {
+      // Do not display raw provider exceptions or credentials in onboarding.
+      if (mounted) setState(() => _failedChecks.add(service));
+    } finally {
+      if (mounted) setState(() => _checkingServices.remove(service));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final preferences = ref.watch(settingsPreferencesProvider);
     final realDebrid = ref.watch(realDebridSettingsControllerProvider);
     final torBox = ref.watch(torBoxSettingsControllerProvider);
@@ -973,123 +1025,286 @@ class _StreamingStep extends ConsumerWidget {
     final premiumize = ref.watch(premiumizeSettingsControllerProvider);
     final marketplace = ref.watch(marketplaceControllerProvider);
     final torrentSources = ref.watch(userTorrentSourcesControllerProvider);
-    final repositoryCount = marketplace.repositories.length;
+    final nativeRepositoryCount =
+        FeatureAvailability.aniyomi && ref.watch(aniyomiEnabledProvider)
+        ? ref.watch(
+            aniyomiControllerProvider.select(
+              (state) => state.repositories.length,
+            ),
+          )
+        : 0;
+    final repositoryCount =
+        marketplace.repositories.length + nativeRepositoryCount;
     final manifestCount = torrentSources.manifestUrls.length;
-    final selectedConnected = switch (preferences.debridProvider) {
-      DebridService.realDebrid => realDebrid.hasSavedToken,
-      DebridService.torBox => torBox.hasSavedToken,
-      DebridService.allDebrid => allDebrid.hasSavedToken,
-      DebridService.premiumize => premiumize.hasSavedToken,
+    final service = preferences.debridProvider;
+    final (hasToken, loading, verified, hasError) = switch (service) {
+      DebridService.realDebrid => (
+        realDebrid.hasSavedToken,
+        realDebrid.isLoading,
+        realDebrid.account != null,
+        realDebrid.errorMessage != null,
+      ),
+      DebridService.torBox => (
+        torBox.hasSavedToken,
+        torBox.isLoading,
+        torBox.account != null,
+        torBox.errorMessage != null,
+      ),
+      DebridService.allDebrid => (
+        allDebrid.hasSavedToken,
+        allDebrid.isLoading,
+        allDebrid.account != null,
+        allDebrid.errorMessage != null,
+      ),
+      DebridService.premiumize => (
+        premiumize.hasSavedToken,
+        premiumize.isLoading,
+        premiumize.account != null,
+        premiumize.errorMessage != null,
+      ),
     };
+    final checking = loading || _checkingServices.contains(service);
+    final failed = hasError || _failedChecks.contains(service);
+    final connected = hasToken && verified && !failed && !checking;
+    final provider = _SetupGroup(
+      icon: Icons.cloud_done_outlined,
+      title: 'Debrid provider',
+      children: [
+        _SetupOptions(
+          children: [
+            for (final choice in DebridService.values)
+              _SetupChoice(
+                label: choice.displayName,
+                focusNode: choice == DebridService.values.first
+                    ? widget.firstFocusNode
+                    : null,
+                selected: service == choice,
+                onPressed: () => ref
+                    .read(settingsPreferencesProvider.notifier)
+                    .setDebridProvider(choice),
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        LocalizedText(
+          'Debrid services are paid third-party services and are not affiliated with TetoTV. You need an active paid subscription from your chosen provider to use debrid features.',
+          key: const ValueKey('setup-debrid-paid-notice'),
+          style: TextStyle(
+            color: context.appPalette.mutedText,
+            fontSize: 12,
+            height: 1.4,
+          ),
+        ),
+        if (checking || connected || hasToken || failed) ...[
+          const SizedBox(height: 12),
+          Row(
+            key: const ValueKey('setup-debrid-verification'),
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(
+                checking
+                    ? Icons.hourglass_top_rounded
+                    : connected
+                    ? Icons.verified_outlined
+                    : Icons.info_outline_rounded,
+                size: 19,
+                color: context.appPalette.accentBright,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: LocalizedText(
+                  checking
+                      ? 'Checking connection…'
+                      : connected
+                      ? 'Account verified. Your debrid library is ready.'
+                      : 'Could not verify this account. Retry the check or reconnect your provider.',
+                  style: const TextStyle(fontSize: 13, height: 1.35),
+                ),
+              ),
+            ],
+          ),
+        ],
+        const SizedBox(height: 14),
+        Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          children: [
+            _SetupButton(
+              key: const ValueKey('setup-debrid-manual'),
+              label: 'Enter API key',
+              icon: Icons.keyboard_outlined,
+              onPressed: checking
+                  ? null
+                  : () => showSetupDebridKeyDialog(context, service),
+            ),
+            _SetupButton(
+              focusNode: _connectFocus,
+              onKeyEvent: (_, event) => handleTvDirectionalFocusEvent(
+                event,
+                TvDirectionalFocusCallbacks(
+                  right: !hasToken && !failed
+                      ? () => _requestSetupFocus(_phoneFocus)
+                      : null,
+                ),
+              ),
+              label: hasToken
+                  ? context.tr('Reconnect {provider}', {
+                      'provider': service.displayName,
+                    })
+                  : 'Connect ${service.displayName}',
+              icon: Icons.qr_code_rounded,
+              onPressed: checking
+                  ? null
+                  : () => context.push(switch (service) {
+                      DebridService.realDebrid => '/pair/realdebrid',
+                      DebridService.torBox => '/pair/torbox',
+                      DebridService.allDebrid => '/pair/alldebrid',
+                      DebridService.premiumize => '/pair/premiumize',
+                    }),
+            ),
+            if (hasToken || failed)
+              _SetupButton(
+                key: const ValueKey('setup-debrid-check'),
+                focusNode: _checkFocus,
+                retainFocusWhenDisabled: true,
+                label: failed ? 'Retry connection' : 'Check connection',
+                icon: Icons.refresh_rounded,
+                onPressed: checking ? null : () => _checkConnection(service),
+              ),
+          ],
+        ),
+      ],
+    );
+    final sources = _SetupGroup(
+      icon: Icons.video_library_outlined,
+      title: 'Your sources',
+      children: [
+        const StreamSourceSetupNotice(
+          key: ValueKey('setup-stream-source-notice'),
+          showTitle: false,
+        ),
+        const SizedBox(height: 6),
+        LocalizedText(
+          'Only add sources you trust and are authorized to use.',
+          style: TextStyle(
+            color: context.appPalette.mutedText,
+            fontSize: 11,
+            height: 1.35,
+          ),
+        ),
+        const SizedBox(height: 10),
+        Text(
+          context.tr('Repositories: {repositories} · Manifests: {manifests}', {
+            'repositories': '$repositoryCount',
+            'manifests': '$manifestCount',
+          }),
+          key: const ValueKey('setup-source-counts'),
+          style: TextStyle(
+            color: context.appPalette.accentBright,
+            fontSize: 13,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          children: [
+            _SetupButton(
+              label: 'Add with phone',
+              focusNode: _phoneFocus,
+              icon: Icons.phone_android_rounded,
+              onKeyEvent: (_, event) => handleTvDirectionalFocusEvent(
+                event,
+                TvDirectionalFocusCallbacks(
+                  left: () => _requestSetupFocus(_connectFocus),
+                ),
+              ),
+              onPressed: () => showSourcePairingDialog(context),
+            ),
+            _SetupButton(
+              key: const ValueKey('setup-sources-manual'),
+              label: 'Add manually',
+              icon: Icons.keyboard_outlined,
+              onPressed: () => context.push('/settings/marketplace'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Divider(height: 1, color: TetoBoxStyle.outline(context.appPalette)),
+        const SizedBox(height: 10),
+        const LocalizedText(
+          'Your debrid library',
+          style: TextStyle(fontWeight: FontWeight.w800),
+        ),
+        const SizedBox(height: 4),
+        LocalizedText(
+          'Watch existing debrid files in Downloads → Debrid. No torrent manifests are needed for your library.',
+          key: const ValueKey('setup-debrid-library-hint'),
+          style: TextStyle(
+            color: context.appPalette.mutedText,
+            fontSize: 13,
+            height: 1.35,
+          ),
+        ),
+      ],
+    );
     return _SetupPage(
       icon: Icons.cloud_done_rounded,
       title: 'Set up streaming',
       subtitle:
           'Choose a debrid provider if you use one. Connecting it now is optional.',
-      child: Column(
-        children: [
-          const LocalizedText(
-            'Debrid provider',
-            style: TextStyle(fontWeight: FontWeight.w900),
-          ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            alignment: WrapAlignment.center,
-            children: [
-              for (final service in DebridService.values)
-                _SetupChoice(
-                  label: service.displayName,
-                  focusNode: service == DebridService.values.first
-                      ? firstFocusNode
-                      : null,
-                  selected: preferences.debridProvider == service,
-                  onPressed: () => ref
-                      .read(settingsPreferencesProvider.notifier)
-                      .setDebridProvider(service),
+      child: LayoutBuilder(
+        builder: (_, constraints) => constraints.maxWidth >= 650
+            ? IntrinsicHeight(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(child: provider),
+                    const SizedBox(width: 14),
+                    Expanded(child: sources),
+                  ],
                 ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          _SetupButton(
-            label: selectedConnected
-                ? '${preferences.debridProvider.displayName} connected'
-                : 'Connect ${preferences.debridProvider.displayName}',
-            icon: selectedConnected
-                ? Icons.check_rounded
-                : Icons.qr_code_rounded,
-            primary: !selectedConnected,
-            onPressed: () => context.push(switch (preferences.debridProvider) {
-              DebridService.realDebrid => '/pair/realdebrid',
-              DebridService.torBox => '/pair/torbox',
-              DebridService.allDebrid => '/pair/alldebrid',
-              DebridService.premiumize => '/pair/premiumize',
-            }),
-          ),
-          const SizedBox(height: 20),
-          const LocalizedText(
-            'Your sources',
-            style: TextStyle(fontWeight: FontWeight.w900),
-          ),
-          const SizedBox(height: 5),
-          LocalizedText(
-            'Add only repositories and manifests you trust and are authorized to use. TetoTV does not bundle or recommend sources.',
-            textAlign: TextAlign.center,
-            style: TextStyle(color: context.appPalette.mutedText, fontSize: 10),
-          ),
-          const SizedBox(height: 10),
-          Wrap(
-            spacing: 10,
-            runSpacing: 10,
-            alignment: WrapAlignment.center,
-            children: [
-              _SourceCount(
-                icon: Icons.extension_rounded,
-                count: repositoryCount,
-                label: repositoryCount == 1
-                    ? 'Marketplace repository'
-                    : 'Marketplace repositories',
-              ),
-              _SourceCount(
-                icon: Icons.cloud_download_outlined,
-                count: manifestCount,
-                label: manifestCount == 1
-                    ? 'Torrent source manifest'
-                    : 'Torrent source manifests',
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          Wrap(
-            spacing: 10,
-            runSpacing: 10,
-            alignment: WrapAlignment.center,
-            children: [
-              _SetupButton(
-                label: 'Add sources with phone',
-                icon: Icons.phone_android_rounded,
-                primary: true,
-                onPressed: () => showSourcePairingDialog(context),
-              ),
-              _SetupButton(
-                label: 'Open Marketplace manually',
-                icon: Icons.tune_rounded,
-                onPressed: () => context.push('/settings/marketplace'),
-              ),
-            ],
-          ),
-        ],
+              )
+            : Column(children: [provider, const SizedBox(height: 14), sources]),
       ),
     );
   }
 }
 
+class _SetupGroup extends StatelessWidget {
+  const _SetupGroup({
+    required this.icon,
+    required this.title,
+    required this.children,
+  });
+  final IconData icon;
+  final String title;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => SetupContentCard(
+    icon: icon,
+    title: title,
+    compactHeading: true,
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: children,
+    ),
+  );
+}
+
 class _PrivacyStep extends ConsumerWidget {
-  const _PrivacyStep({required this.preferences, required this.firstFocusNode});
+  const _PrivacyStep({
+    required this.preferences,
+    required this.firstFocusNode,
+    required this.continueFocusNode,
+  });
 
   final SettingsPreferences preferences;
   final FocusNode firstFocusNode;
+  final FocusNode continueFocusNode;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -1100,64 +1315,105 @@ class _PrivacyStep extends ConsumerWidget {
       title: 'One last choice',
       subtitle: 'Review the optional privacy controls used by this build.',
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _SetupChoiceRow(
-            label: 'Anonymous crash and error reports',
+          SetupCardRow(
             children: [
-              _SetupChoice(
-                label: 'Do not send',
-                focusNode: firstFocusNode,
-                selected: !preferences.anonymousCrashReportingEnabled,
-                onPressed: () =>
-                    settings.setAnonymousCrashReportingEnabled(false),
+              SetupContentCard(
+                key: const ValueKey('setup-privacy-reports-card'),
+                icon: Icons.bug_report_outlined,
+                title: 'Anonymous crash and error reports',
+                footer: LocalizedText(
+                  'Optional error reports start enabled on new installs. They exclude accounts, viewing history, device IDs, and source URLs.',
+                  style: TextStyle(
+                    color: context.appPalette.mutedText,
+                    fontSize: 14,
+                    height: 1.4,
+                  ),
+                ),
+                child: _SetupOptions(
+                  singleColumnOnCompact: true,
+                  children: [
+                    _SetupChoice(
+                      label: 'Do not send',
+                      focusNode: firstFocusNode,
+                      selected: !preferences.anonymousCrashReportingEnabled,
+                      onPressed: () =>
+                          settings.setAnonymousCrashReportingEnabled(false),
+                    ),
+                    _SetupChoice(
+                      label: 'Allow error reports',
+                      selected: preferences.anonymousCrashReportingEnabled,
+                      onPressed: () =>
+                          settings.setAnonymousCrashReportingEnabled(true),
+                    ),
+                  ],
+                ),
               ),
-              _SetupChoice(
-                label: 'Allow error reports',
-                selected: preferences.anonymousCrashReportingEnabled,
-                onPressed: () =>
-                    settings.setAnonymousCrashReportingEnabled(true),
-              ),
+              if (isBeta)
+                SetupContentCard(
+                  key: const ValueKey('setup-privacy-count-card'),
+                  icon: Icons.people_outline_rounded,
+                  title: 'Anonymous Beta live count',
+                  footer: LocalizedText(
+                    'Optional activity count. No account or viewing details are shared; paused or loading MPV players can count as watching.',
+                    style: TextStyle(
+                      color: context.appPalette.mutedText,
+                      fontSize: 14,
+                      height: 1.4,
+                    ),
+                  ),
+                  child: _SetupOptions(
+                    singleColumnOnCompact: true,
+                    children: [
+                      _SetupChoice(
+                        label: 'Count me in',
+                        selected: preferences.anonymousUsageCountEnabled,
+                        onPressed: () =>
+                            settings.setAnonymousUsageCountEnabled(true),
+                      ),
+                      _SetupChoice(
+                        label: 'Opt out',
+                        onKeyEvent: (_, event) => handleTvDirectionalFocusEvent(
+                          event,
+                          TvDirectionalFocusCallbacks(
+                            right: () => _requestSetupFocus(
+                              continueFocusNode,
+                              towardEnd: true,
+                            ),
+                          ),
+                        ),
+                        selected: !preferences.anonymousUsageCountEnabled,
+                        onPressed: () =>
+                            settings.setAnonymousUsageCountEnabled(false),
+                      ),
+                    ],
+                  ),
+                ),
             ],
           ),
-          const SizedBox(height: 10),
-          LocalizedText(
-            'Anonymous crash reports start enabled on new installs and are optional. Existing installs keep their current choice. You can turn them off here or anytime in Settings. Reports contain only the app/build, error type and time, Android version, CPU architecture, device class, and a redacted technical trace. They never include a show, episode, account, device ID, source, or URL.',
-            textAlign: TextAlign.center,
-            style: TextStyle(color: context.appPalette.mutedText, fontSize: 10),
-          ),
-          if (isBeta) ...[
-            const SizedBox(height: 12),
-            _SetupChoiceRow(
-              label: 'Anonymous Beta live count',
-              children: [
-                _SetupChoice(
-                  label: 'Count me in',
-                  selected: preferences.anonymousUsageCountEnabled,
-                  onPressed: () => settings.setAnonymousUsageCountEnabled(true),
+          const SizedBox(height: 14),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: _SetupButton(
+              key: const ValueKey('setup-privacy-more-info'),
+              label: 'More info',
+              icon: Icons.info_outline_rounded,
+              onKeyEvent: (_, event) => handleTvDirectionalFocusEvent(
+                event,
+                TvDirectionalFocusCallbacks(
+                  down: () =>
+                      _requestSetupFocus(continueFocusNode, towardEnd: true),
                 ),
-                _SetupChoice(
-                  label: 'Opt out',
-                  selected: !preferences.anonymousUsageCountEnabled,
-                  onPressed: () =>
-                      settings.setAnonymousUsageCountEnabled(false),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            LocalizedText(
-              'Shares only whether this Beta app process is active or has an '
-              'MPV player open. A paused or loading player can still count as '
-              'watching. No profile, title, episode, source, device ID, URL, or media '
-              'information is sent. HTTPS and abuse limits may process your IP, '
-              'but it is not stored in the presence record.',
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                color: context.appPalette.mutedText,
-                fontSize: 10,
+              ),
+              onPressed: () => showTetoDialog<void>(
+                context: context,
+                blurBackground: false,
+                builder: (_) => SetupPrivacyDetailsDialog(isBeta: isBeta),
               ),
             ),
-          ],
-          const SizedBox(height: 18),
+          ),
+          const SizedBox(height: 14),
           const _SetupNote(
             icon: Icons.check_circle_outline_rounded,
             text:
@@ -1167,50 +1423,6 @@ class _PrivacyStep extends ConsumerWidget {
       ),
     );
   }
-}
-
-class _SourceCount extends StatelessWidget {
-  const _SourceCount({
-    required this.icon,
-    required this.count,
-    required this.label,
-  });
-
-  final IconData icon;
-  final int count;
-  final String label;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
-    decoration: BoxDecoration(
-      color: context.appPalette.surfaceRaised,
-      borderRadius: BorderRadius.circular(10),
-      border: Border.all(color: Colors.white12),
-    ),
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(icon, size: 18, color: context.appPalette.secondaryAccent),
-        const SizedBox(width: 7),
-        LocalizedText(
-          '$count',
-          style: TextStyle(
-            color: context.appPalette.accentBright,
-            fontWeight: FontWeight.w900,
-          ),
-        ),
-        const SizedBox(width: 5),
-        Flexible(
-          child: LocalizedText(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-        ),
-      ],
-    ),
-  );
 }
 
 class _SetupPage extends StatelessWidget {
@@ -1232,29 +1444,15 @@ class _SetupPage extends StatelessWidget {
       final contentWidth = constraints.maxWidth.clamp(0.0, 900.0).toDouble();
       final card = SizedBox(
         width: contentWidth,
-        child: Container(
-          width: double.infinity,
-          padding: EdgeInsets.all(context.isCompactWidth ? 18 : 22),
-          decoration: BoxDecoration(
-            color: context.appPalette.surface,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: Colors.white.withValues(alpha: .08)),
-          ),
+        child: SetupPanel(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Icon(icon, color: context.appPalette.accentBright, size: 40),
-              const SizedBox(height: 8),
-              LocalizedText(
-                title,
-                textAlign: TextAlign.center,
-                style: Theme.of(context).textTheme.headlineSmall,
-              ),
-              const SizedBox(height: 5),
-              LocalizedText(
-                subtitle,
-                textAlign: TextAlign.center,
-                style: TextStyle(color: context.appPalette.mutedText),
+              SetupSectionHeading(
+                icon: icon,
+                title: title,
+                subtitle: subtitle,
+                compact: true,
               ),
               const SizedBox(height: 16),
               child,
@@ -1323,7 +1521,7 @@ class _SetupProgress extends StatelessWidget {
                 decoration: BoxDecoration(
                   color: index <= step
                       ? context.appPalette.accentBright
-                      : Colors.white12,
+                      : context.appPalette.mutedText.withValues(alpha: .18),
                   borderRadius: BorderRadius.circular(99),
                 ),
               ),
@@ -1336,26 +1534,74 @@ class _SetupProgress extends StatelessWidget {
   );
 }
 
+/// Uniform option cells instead of uneven pills. No scrollable grid is needed,
+/// so TV focus stays within the current setup page.
+class _SetupOptions extends StatelessWidget {
+  const _SetupOptions({
+    required this.children,
+    this.singleColumnOnCompact = false,
+  });
+  final List<Widget> children;
+  final bool singleColumnOnCompact;
+
+  @override
+  Widget build(BuildContext context) {
+    final columns = singleColumnOnCompact && context.isCompactWidth ? 1 : 2;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (var row = 0; row < children.length; row += columns) ...[
+          if (row > 0) const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(child: children[row]),
+              if (columns > 1 && row + 1 < children.length) ...[
+                const SizedBox(width: 10),
+                Expanded(child: children[row + 1]),
+              ],
+            ],
+          ),
+        ],
+      ],
+    );
+  }
+}
+
 class _SetupChoiceRow extends StatelessWidget {
-  const _SetupChoiceRow({required this.label, required this.children});
+  const _SetupChoiceRow({
+    required this.label,
+    required this.children,
+    this.icon,
+  });
 
   final String label;
   final List<Widget> children;
+  final IconData? icon;
 
   @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      LocalizedText(label, style: const TextStyle(fontWeight: FontWeight.w900)),
-      const SizedBox(height: 8),
-      Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        alignment: WrapAlignment.start,
-        children: children,
-      ),
-    ],
-  );
+  Widget build(BuildContext context) {
+    final choices = _SetupOptions(children: children);
+    if (icon case final leading?) {
+      return SetupContentCard(
+        icon: leading,
+        title: label,
+        compactHeading: true,
+        child: choices,
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        LocalizedText(
+          label,
+          style: const TextStyle(fontWeight: FontWeight.w900),
+        ),
+        const SizedBox(height: 8),
+        choices,
+      ],
+    );
+  }
 }
 
 class _SetupChoice extends StatelessWidget {
@@ -1364,54 +1610,65 @@ class _SetupChoice extends StatelessWidget {
     required this.selected,
     required this.onPressed,
     this.focusNode,
-    this.downFocusNode,
+    this.onKeyEvent,
   });
 
   final String label;
   final bool selected;
   final VoidCallback onPressed;
   final FocusNode? focusNode;
-  final FocusNode? downFocusNode;
+  final FocusOnKeyEventCallback? onKeyEvent;
 
   @override
-  Widget build(BuildContext context) => TvFocusable(
-    focusNode: focusNode,
-    onKeyEvent: downFocusNode == null
-        ? null
-        : (node, event) {
-            if (event is! KeyDownEvent ||
-                event.logicalKey != LogicalKeyboardKey.arrowDown) {
-              return KeyEventResult.ignored;
-            }
-            downFocusNode!.requestFocus();
-            return KeyEventResult.handled;
-          },
-    onPressed: onPressed,
-    borderRadius: BorderRadius.circular(8),
-    child: Container(
-      height: 40,
-      padding: EdgeInsets.symmetric(
-        horizontal: context.isCompactWidth ? 10 : 14,
-      ),
-      decoration: BoxDecoration(
-        color: selected
-            ? context.appPalette.accent
-            : context.appPalette.surfaceRaised,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(
-          color: selected ? context.appPalette.accentBright : Colors.white12,
+  Widget build(BuildContext context) => Semantics(
+    selected: selected,
+    child: TvFocusable(
+      focusNode: focusNode,
+      onKeyEvent: onKeyEvent,
+      onPressed: onPressed,
+      focusScale: 1,
+      showFocusContrastKeyline: false,
+      borderRadius: BorderRadius.circular(TetoBoxStyle.radius),
+      child: Container(
+        height: 44,
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        decoration: TetoBoxStyle.decoration(
+          context.appPalette,
+          color: selected
+              ? Color.alphaBlend(
+                  context.appPalette.accent.withValues(alpha: .08),
+                  TetoBoxStyle.fill(context.appPalette),
+                )
+              : TetoBoxStyle.fill(context.appPalette),
         ),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(selected ? Icons.check_rounded : Icons.add_rounded, size: 17),
-          const SizedBox(width: 6),
-          LocalizedText(
-            label,
-            style: const TextStyle(fontWeight: FontWeight.w900),
-          ),
-        ],
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(right: 24),
+              child: LocalizedText(
+                label,
+                textAlign: TextAlign.center,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 14,
+                  height: 1.15,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            if (selected)
+              Positioned(
+                right: 0,
+                child: Icon(
+                  Icons.check_rounded,
+                  size: 17,
+                  color: context.appPalette.accentBright,
+                ),
+              ),
+          ],
+        ),
       ),
     ),
   );
@@ -1426,10 +1683,10 @@ class _FeaturePill extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Container(
     padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
-    decoration: BoxDecoration(
+    decoration: TetoBoxStyle.decoration(
+      context.appPalette,
       color: context.appPalette.surfaceRaised,
-      borderRadius: BorderRadius.circular(99),
-      border: Border.all(color: Colors.white12),
+      cornerRadius: 99,
     ),
     child: Row(
       mainAxisSize: MainAxisSize.min,
@@ -1452,10 +1709,9 @@ class _SetupNote extends StatelessWidget {
   Widget build(BuildContext context) => Container(
     constraints: const BoxConstraints(maxWidth: 660),
     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-    decoration: BoxDecoration(
+    decoration: TetoBoxStyle.decoration(
+      context.appPalette,
       color: context.appPalette.surfaceRaised,
-      borderRadius: BorderRadius.circular(10),
-      border: Border.all(color: Colors.white.withValues(alpha: .08)),
     ),
     child: Row(
       mainAxisSize: MainAxisSize.min,
@@ -1465,7 +1721,11 @@ class _SetupNote extends StatelessWidget {
         Flexible(
           child: LocalizedText(
             text,
-            style: const TextStyle(fontWeight: FontWeight.w700),
+            style: const TextStyle(
+              fontSize: 14,
+              height: 1.4,
+              fontWeight: FontWeight.w600,
+            ),
           ),
         ),
       ],
@@ -1480,48 +1740,73 @@ class _SetupButton extends StatelessWidget {
     required this.onPressed,
     this.primary = false,
     this.focusNode,
+    this.retainFocusWhenDisabled = false,
+    this.onKeyEvent,
     super.key,
   });
 
   final String label;
   final IconData icon;
-  final VoidCallback onPressed;
+  final VoidCallback? onPressed;
   final bool primary;
+  final bool compact = false;
   final FocusNode? focusNode;
+  final bool retainFocusWhenDisabled;
+  final FocusOnKeyEventCallback? onKeyEvent;
 
   @override
-  Widget build(BuildContext context) => TvFocusable(
-    focusNode: focusNode,
-    onPressed: onPressed,
-    borderRadius: BorderRadius.circular(8),
-    child: Container(
-      height: 42,
-      padding: const EdgeInsets.symmetric(horizontal: 14),
-      decoration: BoxDecoration(
-        color: primary
-            ? context.appPalette.accent
-            : context.appPalette.surfaceRaised,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: Colors.white12),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 19, color: primary ? Colors.white : null),
-          const SizedBox(width: 7),
-          Flexible(
-            child: LocalizedText(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: primary ? Colors.white : null,
-                fontSize: context.isCompactWidth ? 12 : null,
-                fontWeight: FontWeight.w900,
-              ),
+  Widget build(BuildContext context) => IgnorePointer(
+    ignoring: onPressed == null,
+    child: ExcludeFocus(
+      excluding: onPressed == null && !retainFocusWhenDisabled,
+      child: Opacity(
+        opacity: onPressed == null ? .55 : 1,
+        child: TvFocusable(
+          focusNode: focusNode,
+          onKeyEvent: onKeyEvent,
+          onPressed: onPressed ?? () {},
+          enabled: onPressed != null,
+          focusScale: 1,
+          showFocusContrastKeyline: false,
+          borderRadius: BorderRadius.circular(TetoBoxStyle.radius),
+          child: Container(
+            height: 44,
+            padding: EdgeInsets.symmetric(horizontal: compact ? 14 : 18),
+            decoration: TetoBoxStyle.decoration(
+              context.appPalette,
+              color: primary
+                  ? context.appPalette.accent
+                  : TetoBoxStyle.fill(context.appPalette),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  icon,
+                  size: compact ? 18 : 20,
+                  color: primary
+                      ? contrastForeground(context.appPalette.accent)
+                      : null,
+                ),
+                SizedBox(width: compact ? 8 : 10),
+                Flexible(
+                  child: LocalizedText(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: primary
+                          ? contrastForeground(context.appPalette.accent)
+                          : null,
+                      fontSize: compact ? 12 : 14,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
-        ],
+        ),
       ),
     ),
   );

@@ -735,8 +735,8 @@ void main() {
         position: const Duration(minutes: 13),
         pendingResume: resume,
       ),
-      const Duration(minutes: 13),
-      reason: 'playback which reaches or passes the checkpoint supersedes it',
+      resume,
+      reason: 'an overshooting seek is not proof of the intended checkpoint',
     );
     expect(
       playerResumeTargetReached(
@@ -921,7 +921,7 @@ void main() {
     );
   });
 
-  test('provisional seek previews stay local to the device', () {
+  test('scrubbing never requests picture previews on any source', () {
     final web = StreamReady(
       uri: Uri.parse('https://provider.example/episode.m3u8'),
       displayName: 'Web',
@@ -943,8 +943,8 @@ void main() {
 
     expect(supportsProvisionalSeekPreview(web), isFalse);
     expect(supportsProvisionalSeekPreview(debrid), isFalse);
-    expect(supportsProvisionalSeekPreview(downloaded), isTrue);
-    expect(supportsProvisionalSeekPreview(deviceFile), isTrue);
+    expect(supportsProvisionalSeekPreview(downloaded), isFalse);
+    expect(supportsProvisionalSeekPreview(deviceFile), isFalse);
   });
 
   test('seek preview follows the thumb and stays inside the TV safe area', () {
@@ -996,6 +996,10 @@ void main() {
     expect(
       playerSeekPreviewBottom(viewportWidth: 640, viewportHeight: 360),
       162,
+    );
+    expect(
+      playerSeekPreviewBottom(viewportWidth: 800, viewportHeight: 360),
+      210,
     );
   });
 
@@ -1329,6 +1333,27 @@ void main() {
   );
 
   test('player release diagnostics use a closed privacy-safe classifier', () {
+    expect(
+      playerReleaseFailureCode(
+        PlatformException(
+          code: 'media3_command_failed',
+          details: {
+            'exceptionKind': 'network_on_main_thread',
+            'url': 'private',
+          },
+        ),
+      ),
+      'media3_network_on_main_thread',
+    );
+    expect(
+      playerReleaseFailureCode(
+        PlatformException(
+          code: 'media3_command_failed',
+          details: {'exceptionKind': 'https://private.example/token'},
+        ),
+      ),
+      'media3_command_failed',
+    );
     expect(
       playerReleaseFailureCode(
         PlatformException(code: 'INVALID CODE https://private.example/episode'),

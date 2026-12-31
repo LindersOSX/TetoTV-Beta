@@ -98,8 +98,8 @@ $resolvedNativeSource = Resolve-RequiredFile $NativeSourcePath "Native source bu
 $resolvedManifest = Resolve-RequiredFile $manifestPath "Native playback manifest"
 $resolvedNotice = Resolve-RequiredFile $noticePath "Native playback notice"
 
-if ($ReleaseTag -cnotmatch '^v2\.\d+\.\d+$') {
-    throw "ReleaseTag must be a canonical Beta v2.x.y tag."
+if ($ReleaseTag -cnotmatch '^v[12]\.\d+\.\d+$') {
+    throw "ReleaseTag must be a canonical Beta v1.x.y or transitional v2.x.y tag."
 }
 if ($GitCommit -cnotmatch '^[0-9a-f]{40}$') {
     throw "GitCommit must be the lowercase full Git commit ID."

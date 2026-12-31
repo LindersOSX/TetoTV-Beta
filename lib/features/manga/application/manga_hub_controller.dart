@@ -855,20 +855,15 @@ class MangaHubController extends StateNotifier<MangaHubState> {
       fallbackMessage: 'This chapter has an invalid title.',
     );
     final sourceHeaders = await _credentials.requestHeaders(source.id);
-    final occurrences = <String, int>{};
+    final catalogUri = state.selectedFeed?.documentUri;
     final pages = <MangaReaderPage>[];
     for (var index = 0; index < links.length; index++) {
       final link = links[index];
-      final uriKey = link.uri.toString();
-      final occurrence = occurrences.update(
-        uriKey,
-        (value) => value + 1,
-        ifAbsent: () => 0,
-      );
+
       final dimensions = _pageDimensions(link.properties);
       pages.add(
         MangaReaderPage(
-          id: 'page.${_digest(uriKey).substring(0, 32)}.$occurrence',
+          id: 'page.${_digest('$publicationId:$resolvedChapterId:$index').substring(0, 32)}',
           index: index,
           resource: MangaRemotePageResource(
             uri: link.uri,
@@ -900,6 +895,45 @@ class MangaHubController extends StateNotifier<MangaHubState> {
       return MangaReaderRequest(
         ownerKey: owner,
         sourceId: source.id,
+        refreshChapter: () async {
+          void check() {
+            if (!mounted || state.selectedSource?.id != source.id) {
+              throw StateError('Reader source changed.');
+            }
+          }
+
+          check();
+          if (await _ownerKey() != owner) {
+            throw StateError('Reader profile changed.');
+          }
+          var fresh = publication;
+          if (catalogUri != null) {
+            final document = await _client.fetch(
+              catalogUri,
+              sourceId: _sameOrigin(source.uri, catalogUri) ? source.id : null,
+              protocolHint: _protocolHint(source.kind),
+            );
+            if (document is! MangaFetchedFeed) {
+              throw StateError('Catalog unavailable.');
+            }
+            fresh = _feedPublications(document.feed).firstWhere(
+              (candidate) =>
+                  mangaPublicationStableId(candidate) == publicationId,
+            );
+          }
+          check();
+          if (await _ownerKey() != owner) {
+            throw StateError('Reader profile changed.');
+          }
+          final refreshed = await buildReaderRequest(
+            fresh,
+            chapterId: resolvedChapterId,
+            chapterTitle: resolvedChapterTitle,
+            chapterNumber: chapterNumber,
+          );
+          check();
+          return refreshed;
+        },
         publicationId: publicationId,
         chapterId: resolvedChapterId,
         seriesTitle: publication.title,
@@ -958,6 +992,7 @@ class MangaHubController extends StateNotifier<MangaHubState> {
       chapterId: request.chapterId,
       seriesTitle: request.seriesTitle,
       coverUri: request.coverUri ?? savedCover,
+      resolveDiscordArtwork: request.resolveDiscordArtwork,
       chapterTitle: request.chapterTitle,
       chapterNumber: request.chapterNumber,
       initialPageIndex: valid ? progress.pageIndex : request.initialPageIndex,
@@ -966,6 +1001,21 @@ class MangaHubController extends StateNotifier<MangaHubState> {
           : request.initialPageOffset,
       resolvePreviousChapter: request.resolvePreviousChapter,
       resolveNextChapter: request.resolveNextChapter,
+      downloadNextChapters: request.downloadNextChapters,
+      refreshChapter: request.refreshChapter,
+      chapters: request.chapters,
+      resolveChapter: request.resolveChapter == null
+          ? null
+          : (id) async {
+              if (!mounted || await _ownerKey() != owner) {
+                throw StateError('Reader profile changed.');
+              }
+              final next = await request.resolveChapter!(id);
+              if (!mounted || await _ownerKey() != owner) {
+                throw StateError('Reader profile changed.');
+              }
+              return applySavedProgress(next);
+            },
       pages: request.pages,
     );
   }

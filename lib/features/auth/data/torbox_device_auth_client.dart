@@ -1,4 +1,5 @@
 import 'package:dio/dio.dart';
+import 'package:anime_tv/core/network/service_health_interceptor.dart';
 
 class TorBoxDeviceAuthException implements Exception {
   const TorBoxDeviceAuthException(
@@ -91,7 +92,9 @@ class TorBoxDeviceAuthClient {
                 'User-Agent': 'TetoTV-Android',
               },
             ),
-          );
+          ) {
+    withServiceHealthMonitoring(_dio, MonitoredService.torbox);
+  }
 
   final Dio _dio;
 

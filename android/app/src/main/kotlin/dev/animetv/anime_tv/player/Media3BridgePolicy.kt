@@ -5,6 +5,13 @@ import java.util.Locale
 
 /** Pure validation shared by the platform bridge and JVM contract tests. */
 internal object Media3BridgePolicy {
+    fun exceptionKind(error: Exception): String = when {
+        error.javaClass.name == "android.os.NetworkOnMainThreadException" -> "network_on_main_thread"
+        error is java.util.ConcurrentModificationException -> "concurrent_modification"
+        error is SecurityException -> "security"
+        error is IllegalStateException -> "illegal_state"
+        else -> "other"
+    }
     const val MAX_SIDECAR_BYTES = 2 * 1024 * 1024
     const val MAX_SIDECARS = 32
     const val MAX_AUDIO_SIDECARS = 8
@@ -28,6 +35,70 @@ internal object Media3BridgePolicy {
         null, "texture" -> "texture"
         "surface" -> "surface"
         else -> throw IllegalArgumentException("invalid_surface_type")
+    }
+
+    // The same narrowly scoped compatibility trial used by Flutter must also
+    // apply before inflating PlayerView. A late/failed device-profile lookup
+    // must not accidentally create the output path that the viewer reported
+    // as corrupt. This does not claim to detect corrupt pixels or fix firmware.
+    fun effectiveSurfaceType(requested: String, manufacturer: String, model: String): String {
+        require(requested == "surface" || requested == "texture")
+        return if (requested == "surface" && manufacturer.equals("amazon", true) &&
+            model.equals("aftkrt", true)
+        ) "texture" else requested
+    }
+
+    // Reports from this exact device/firmware still show corrupt 2160p HEVC
+    // with TextureView AND synchronous queueing. Its software decoder then
+    // fails, while a 1080p alternative plays. Reject the observed native format
+    // before allocating a codec, so ordinary source recovery can choose an
+    // alternative. Do not infer the format from a provider's quality label.
+    fun avoidKnownCorruptVideoFormat(
+        manufacturer: String,
+        model: String,
+        sdk: Int,
+        mimeType: String?,
+        width: Int,
+        height: Int,
+    ): Boolean = manufacturer.equals("amazon", true) &&
+        model.equals("aftkrt", true) && sdk == 30 &&
+        mimeType == "video/hevc" && width == 3840 && height == 2160
+
+    fun isDeviceVideoCompatibilityFailure(error: Throwable): Boolean {
+        var current: Throwable? = error
+        repeat(12) {
+            val cause = current ?: return false
+            if (cause is Media3DeviceVideoCompatibilityException) return true
+            current = cause.cause
+        }
+        return false
+    }
+
+    // The reported 2160p HEVC encode renders green on this exact Fire TV even
+    // through TextureView. Media3 1.11 defaults to asynchronous codec queueing
+    // on Amazon TV devices from API 28; compare its synchronous adapter for
+    // only the confirmed native format/decoder combination. This is a bounded
+    // compatibility trial, not a diagnosis of all HEVC or HDR playback.
+    fun useSynchronousVideoQueueing(
+        manufacturer: String,
+        model: String,
+        sdk: Int,
+        decoderName: String,
+        mimeType: String?,
+        width: Int,
+        height: Int,
+    ): Boolean = manufacturer.equals("amazon", true) &&
+        model.equals("aftkrt", true) && sdk == 30 &&
+        decoderName == "OMX.MTK.VIDEO.DECODER.HEVC" &&
+        mimeType == "video/hevc" && width == 3840 && height == 2160
+
+    // The asynchronous implementation is not public API in Media3 1.11.0.
+    // Report only reviewed actual implementations, never a guessed mode or
+    // the arbitrary runtime class name of an unknown/future adapter.
+    fun codecQueueingMode(adapterClassName: String): String? = when (adapterClassName) {
+        "androidx.media3.exoplayer.mediacodec.SynchronousMediaCodecAdapter" -> "synchronous"
+        "androidx.media3.exoplayer.mediacodec.AsynchronousMediaCodecAdapter" -> "asynchronous"
+        else -> null
     }
 
     fun screenshotSize(width: Int, height: Int): Pair<Int, Int>? {
@@ -68,6 +139,22 @@ internal object Media3BridgePolicy {
                 "application/octet-stream",
             )
         }
+    }
+
+    // The app-owned HLS proxy uses the registered vendor MIME; Media3 uses
+    // x-mpegURL internally. Normalize both before selecting a MediaSource.
+    fun playbackMime(value: String?): String? {
+        val mime = value?.lowercase(Locale.ROOT)?.substringBefore(';')?.trim() ?: return null
+        return when (mime) {
+            "application/vnd.apple.mpegurl", "application/x-mpegurl" -> "application/x-mpegURL"
+            "application/dash+xml", "video/mp4", "video/webm", "video/x-matroska",
+            "video/mp2t", "application/octet-stream" -> mime
+            else -> throw IllegalArgumentException("invalid_media_mime")
+        }
+    }
+
+    fun normalizedExternalAudioMime(value: String?): String? = externalAudioMime(value)?.let {
+        if (it == "application/vnd.apple.mpegurl" || it == "application/x-mpegurl") "application/x-mpegURL" else it
     }
 
     fun mergedChildIndex(trackGroupId: String): Int? {
@@ -118,10 +205,11 @@ internal object Media3BridgePolicy {
             "fit", "subtitleSize", "subtitlePosition", "subtitleBackground",
             "subtitleColor", "subtitleBold", "audioLanguage", "subtitleLanguage",
             "audioDelayMs", "subtitleDelayMs",
+            "subtitleOutlineColor", "subtitleOutlineWidth",
+            "subtitleOverrideStyles",
+            "subtitleOverridePosition", "subtitleVerticalAnchor",
         )
-        return raw.keys.filterIsInstance<String>().filter {
-            it !in allowed || (it in setOf("audioDelayMs", "subtitleDelayMs") && raw[it] != 0 && raw[it] != 0.0)
-        }
+        return raw.keys.filterIsInstance<String>().filter { it !in allowed }
     }
 
     fun validTrackId(value: String): Boolean =
@@ -201,6 +289,51 @@ internal object Media3BridgePolicy {
         "audio/mpeg" -> "mp3"
         "audio/raw" -> "pcm"
         else -> null
+    }
+}
+
+/** Closed technical reason; contains no title, URI, or native exception text. */
+internal class Media3DeviceVideoCompatibilityException :
+    IllegalArgumentException("ERROR_CODE_FIRE_TV_HEVC_2160_UNSUPPORTED")
+
+internal data class Media3CodecQueueingSnapshot(
+    val mode: String?,
+    val compatibility: Boolean,
+    val activeHwdec: String? = null,
+)
+
+/** Atomic scalar-only evidence belonging to the current video adapter. */
+internal class Media3CodecQueueingState {
+    class Ticket internal constructor()
+    private data class State(val ticket: Ticket, val snapshot: Media3CodecQueueingSnapshot?)
+    @Volatile private var state: State? = null
+    val snapshot: Media3CodecQueueingSnapshot? get() = state?.snapshot
+
+    @Synchronized
+    fun begin(): Ticket = Ticket().also { state = State(it, null) }
+
+    @Synchronized
+    fun created(
+        ticket: Ticket,
+        adapterClassName: String,
+        compatibility: Boolean,
+        softwareOnly: Boolean = false,
+        hardwareAccelerated: Boolean = false,
+    ) {
+        if (state?.ticket !== ticket) return
+        val mode = Media3BridgePolicy.codecQueueingMode(adapterClassName)
+        val activeHwdec = when {
+            softwareOnly -> "no"
+            hardwareAccelerated -> "mediacodec"
+            else -> null
+        }
+        state = State(ticket, if (mode == null && activeHwdec == null) null else
+            Media3CodecQueueingSnapshot(mode, compatibility, activeHwdec))
+    }
+
+    @Synchronized
+    fun released(ticket: Ticket) {
+        if (state?.ticket === ticket) state = null
     }
 }
 

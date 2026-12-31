@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'package:anime_tv/core/desktop/desktop_context_menu.dart';
 
 import 'package:anime_tv/core/layout/poster_card_geometry.dart';
+import 'catalog_episode_count_label.dart';
 import 'package:anime_tv/core/preferences/title_language_preference.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
@@ -9,6 +11,7 @@ import 'package:anime_tv/core/widgets/network_artwork.dart';
 import 'package:anime_tv/core/widgets/poster_metadata_overlay.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
 import 'package:anime_tv/features/catalog/presentation/localized_anime_title.dart';
+import 'package:anime_tv/features/catalog/presentation/poster_audio_badge.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
@@ -21,8 +24,13 @@ class CatalogGrid extends StatefulWidget {
     this.firstFocusNode,
     this.onNavigateLeftFromFirstColumn,
     this.onNavigateUpFromFirstRow,
+    this.onEndReached,
+    this.onNavigateDownFromLastRow,
     this.onLongPress,
     this.itemBadgeText,
+    this.itemSubtitleText,
+    this.onOpen,
+    this.showEpisodeCounts = false,
     super.key,
   });
 
@@ -32,8 +40,15 @@ class CatalogGrid extends StatefulWidget {
   final FocusNode? firstFocusNode;
   final VoidCallback? onNavigateLeftFromFirstColumn;
   final VoidCallback? onNavigateUpFromFirstRow;
+  final VoidCallback? onEndReached;
+  final VoidCallback? onNavigateDownFromLastRow;
   final ValueChanged<AnimeSummary>? onLongPress;
   final String? Function(AnimeSummary anime)? itemBadgeText;
+  final String? Function(AnimeSummary anime)? itemSubtitleText;
+  final Future<void> Function(AnimeSummary anime)? onOpen;
+
+  /// Show known totals below titles when no context badge uses that space.
+  final bool showEpisodeCounts;
 
   @override
   State<CatalogGrid> createState() => _CatalogGridState();
@@ -302,6 +317,8 @@ class _CatalogGridState extends State<CatalogGrid> {
           crossAxisCount: crossAxisCount,
           cardMainAxisExtent: cardMainAxisExtent,
         );
+      } else {
+        widget.onNavigateDownFromLastRow?.call();
       }
       return KeyEventResult.handled;
     }
@@ -317,7 +334,11 @@ class _CatalogGridState extends State<CatalogGrid> {
   }) async {
     _lastFocusedIndex = index;
     _lastFocusedIdentity = _itemIdentities[index];
-    await context.push('/anime/${anime.id}');
+    if (widget.onOpen case final open?) {
+      await open(anime);
+    } else {
+      await context.push('/anime/${anime.id}');
+    }
     if (!mounted || widget.items.isEmpty) return;
     final identityIndex = _lastFocusedIdentity == null
         ? -1
@@ -441,6 +462,7 @@ class _CatalogGridState extends State<CatalogGrid> {
 
   @override
   Widget build(BuildContext context) {
+    final maximumCardWidth = _maximumCardWidth;
     return LayoutBuilder(
       builder: (context, constraints) {
         final gridWidth = (constraints.maxWidth - _gridPadding.horizontal)
@@ -452,7 +474,7 @@ class _CatalogGridState extends State<CatalogGrid> {
         // here while the sliver still lays out one), so Down/Up would target
         // a card in a different visual row.
         final calculatedCrossAxisCount =
-            (gridWidth / (_maximumCardWidth + _crossAxisSpacing)).ceil();
+            (gridWidth / (maximumCardWidth + _crossAxisSpacing)).ceil();
         final crossAxisCount = calculatedCrossAxisCount < 1
             ? 1
             : calculatedCrossAxisCount;
@@ -460,17 +482,21 @@ class _CatalogGridState extends State<CatalogGrid> {
             (gridWidth - _crossAxisSpacing * (crossAxisCount - 1)) /
             crossAxisCount;
         final cardMainAxisExtent =
-            cardCrossAxisExtent / defaultPosterAspectRatio;
+            cardCrossAxisExtent / defaultPosterAspectRatio +
+            (widget.itemSubtitleText == null ? 0 : 16);
         _currentCrossAxisCount = crossAxisCount;
         _currentCardMainAxisExtent = cardMainAxisExtent;
         return GridView.builder(
           controller: _scrollController,
           padding: _gridPadding,
-          gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-            maxCrossAxisExtent: _maximumCardWidth,
+          gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+            maxCrossAxisExtent: maximumCardWidth,
             childAspectRatio: defaultPosterAspectRatio,
             crossAxisSpacing: _crossAxisSpacing,
             mainAxisSpacing: _mainAxisSpacing,
+            mainAxisExtent: widget.itemSubtitleText == null
+                ? null
+                : cardMainAxisExtent,
           ),
           itemCount: widget.items.length,
           findChildIndexCallback: (key) {
@@ -483,113 +509,214 @@ class _CatalogGridState extends State<CatalogGrid> {
           itemBuilder: (context, index) {
             final anime = widget.items[index];
             final itemBadgeText = widget.itemBadgeText?.call(anime);
-            return TvFocusable(
+            final hasItemBadge =
+                itemBadgeText != null && itemBadgeText.trim().isNotEmpty;
+            return DesktopContextMenu(
               key: ValueKey(_itemIdentities[index]),
-              focusNode: _focusNodeAt(index),
-              autofocus: widget.autofocus && index == 0,
-              onFocusChanged: (focused) {
-                if (focused) {
-                  _lastFocusedIndex = index;
-                  _lastFocusedIdentity = _itemIdentities[index];
-                }
-              },
-              onKeyEvent: (_, event) => _handleCardKey(
-                index: index,
-                crossAxisCount: crossAxisCount,
-                cardMainAxisExtent: cardMainAxisExtent,
-                event: event,
-              ),
-              onPressed: () => unawaited(
-                _openDetails(
-                  anime,
+              actions: [
+                DesktopMenuAction(
+                  'Open details',
+                  Icons.info_outline_rounded,
+                  () => unawaited(
+                    _openDetails(
+                      anime,
+                      index: index,
+                      crossAxisCount: crossAxisCount,
+                      cardMainAxisExtent: cardMainAxisExtent,
+                    ),
+                  ),
+                  shortcut: 'Enter',
+                ),
+                if (widget.onLongPress != null)
+                  DesktopMenuAction(
+                    'Manage / tracking options',
+                    Icons.bookmark_outline_rounded,
+                    () => widget.onLongPress!(anime),
+                  ),
+                DesktopMenuAction(
+                  'Copy title',
+                  Icons.copy_rounded,
+                  () => unawaited(
+                    Clipboard.setData(
+                      ClipboardData(
+                        text: anime.displayTitle(widget.titlePreference),
+                      ),
+                    ),
+                  ),
+                  startsGroup: true,
+                ),
+              ],
+              child: TvFocusable(
+                key: ValueKey(_itemIdentities[index]),
+                focusNode: _focusNodeAt(index),
+                autofocus: widget.autofocus && index == 0,
+                onFocusChanged: (focused) {
+                  if (focused) {
+                    _lastFocusedIndex = index;
+                    _lastFocusedIdentity = _itemIdentities[index];
+                    if (index >= crossAxisCount &&
+                        index >= widget.items.length - 2 * crossAxisCount) {
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        if (mounted &&
+                            index < _renderedFocusNodes.length &&
+                            _focusNodeAt(index).hasFocus) {
+                          widget.onEndReached?.call();
+                        }
+                      });
+                    }
+                  }
+                },
+                onKeyEvent: (_, event) => _handleCardKey(
                   index: index,
                   crossAxisCount: crossAxisCount,
                   cardMainAxisExtent: cardMainAxisExtent,
+                  event: event,
                 ),
-              ),
-              onLongPress: widget.onLongPress == null
-                  ? null
-                  : () => widget.onLongPress!(anime),
-              focusScale: 1.035,
-              borderRadius: BorderRadius.circular(7),
-              child: ColoredBox(
-                color: Colors.black,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(5),
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            NetworkArtwork(
-                              url: anime.coverImageUrl,
-                              cacheWidth: 260,
-                            ),
-                            if (animeAiringStatusLabel(anime.status) != null)
+                onPressed: () => unawaited(
+                  _openDetails(
+                    anime,
+                    index: index,
+                    crossAxisCount: crossAxisCount,
+                    cardMainAxisExtent: cardMainAxisExtent,
+                  ),
+                ),
+                onLongPress: widget.onLongPress == null
+                    ? null
+                    : () => widget.onLongPress!(anime),
+                focusScale: 1.035,
+                borderRadius: BorderRadius.circular(7),
+                child: ColoredBox(
+                  color: Colors.black,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(5),
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              NetworkArtwork(
+                                url: anime.coverImageUrl,
+                                cacheWidth: 260,
+                              ),
                               Positioned(
                                 left: 5,
-                                top: 5,
-                                child: PosterAiringStatusBadge(
-                                  status: anime.status,
-                                ),
-                              ),
-                            if (itemBadgeText != null &&
-                                itemBadgeText.trim().isNotEmpty)
-                              Positioned(
                                 right: 5,
-                                top:
-                                    animeAiringStatusLabel(anime.status) == null
-                                    ? 5
-                                    : 29,
-                                child: ConstrainedBox(
-                                  constraints: BoxConstraints(
-                                    maxWidth: cardCrossAxisExtent * .88,
-                                  ),
-                                  child: _CatalogItemContextBadge(
-                                    key: ValueKey(
-                                      'catalog-item-context-${anime.id}',
-                                    ),
-                                    label: itemBadgeText,
+                                top: 5,
+                                child: Align(
+                                  alignment: AlignmentDirectional.topStart,
+                                  child: PosterAiringStatusBadge(
+                                    status: anime.status,
                                   ),
                                 ),
                               ),
-                            Positioned(
-                              left: 5,
-                              right: 5,
-                              bottom: 5,
-                              child: PosterMetadataOverlay(
-                                score: anime.score,
-                                releaseYear: anime.seasonYear,
-                                durationMinutes: anime.durationMinutes,
+                              Positioned(
+                                left: 5,
+                                right: 5,
+                                bottom: 5,
+                                child: PosterAnimeMetadataOverlay(
+                                  score: anime.score,
+                                  releaseYear: anime.seasonYear,
+                                  status: anime.status,
+                                  malId: anime.idMal,
+                                  hasJapaneseVoiceCast:
+                                      anime.hasJapaneseVoiceCast,
+                                  countryOfOrigin: anime.countryOfOrigin,
+                                ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
-                    ),
-                    const SizedBox(height: 6),
-                    Padding(
-                      // TvFocusable paints a 3 px focus ring plus an inner
-                      // keyline over the card. Keep title glyphs clear of it
-                      // on every edge instead of letting the red ring cover
-                      // the first letter or second-line descenders.
-                      padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
-                      child: LocalizedAnimeTitle(
-                        anime.displayTitle(widget.titlePreference),
-                        aniListId: anime.id,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: context.appPalette.primaryText,
-                          fontSize: 11,
-                          height: 1.05,
-                          fontWeight: FontWeight.w800,
+                      SizedBox(
+                        // Like Home, the caption owns a fixed area. Short titles,
+                        // two-line titles and relation badges must never change
+                        // the size or crop of the poster above them.
+                        height:
+                            defaultPosterCaptionHeight +
+                            (widget.itemSubtitleText == null ? 0 : 16),
+                        child: Padding(
+                          // Keep glyphs inside TvFocusable's ring and keyline.
+                          padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              if (hasItemBadge)
+                                SizedBox(
+                                  height: 22,
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(bottom: 2),
+                                    child: _CatalogItemContextBadge(
+                                      key: ValueKey(
+                                        'catalog-item-context-${anime.id}',
+                                      ),
+                                      label: itemBadgeText,
+                                    ),
+                                  ),
+                                ),
+                              SizedBox(
+                                height: defaultPosterTitleHeight,
+                                child: LocalizedAnimeTitle(
+                                  anime.displayTitle(widget.titlePreference),
+                                  aniListId: anime.id,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: context.appPalette.primaryText,
+                                    fontSize: 11,
+                                    height: 1.05,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ),
+                              if (widget.itemSubtitleText != null)
+                                SizedBox(
+                                  height: 14,
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(top: 3),
+                                    child: Text(
+                                      widget.itemSubtitleText!(anime) ?? '',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: context.appPalette.mutedText,
+                                        fontSize: 9,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              if (widget.itemSubtitleText == null &&
+                                  widget.showEpisodeCounts &&
+                                  !hasItemBadge &&
+                                  (anime.episodes ?? 0) > 0)
+                                SizedBox(
+                                  height: 14,
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(top: 3),
+                                    child: Text(
+                                      catalogEpisodeCountLabel(
+                                        context,
+                                        episodes: anime.episodes!,
+                                        durationMinutes: anime.durationMinutes,
+                                      ),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: context.appPalette.mutedText,
+                                        fontSize: 9,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             );
@@ -609,25 +736,24 @@ class _CatalogItemContextBadge extends StatelessWidget {
   Widget build(BuildContext context) {
     return DecoratedBox(
       decoration: BoxDecoration(
-        color: const Color(0xE8101010),
-        borderRadius: BorderRadius.circular(4),
+        color: context.appPalette.selectableSurface.withValues(alpha: .88),
+        borderRadius: BorderRadius.circular(8),
         border: Border.all(
-          color: context.appPalette.accentBright.withValues(alpha: .72),
+          color: context.appPalette.primaryText.withValues(alpha: .14),
         ),
       ),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
         child: FittedBox(
           fit: BoxFit.scaleDown,
-          alignment: Alignment.centerRight,
+          alignment: Alignment.centerLeft,
           child: Text(
             label,
             maxLines: 1,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 8,
-              fontWeight: FontWeight.w900,
-              letterSpacing: .25,
+            style: TextStyle(
+              color: context.appPalette.mutedText,
+              fontSize: 9,
+              fontWeight: FontWeight.w700,
               height: 1,
             ),
           ),

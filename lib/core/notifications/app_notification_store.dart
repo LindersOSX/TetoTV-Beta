@@ -108,17 +108,34 @@ class AppNotificationStore {
   Future<void> syncAnnouncements(
     Iterable<AppNotification> announcements,
   ) async {
-    final items = announcements.toList(growable: false);
-    final retained = <String>{};
-    for (final item in items) {
+    final received = announcements.toList(growable: false);
+    final receivedIds = <String>{};
+    for (final item in received) {
       if (item.kind != AppNotificationKind.announcement ||
           item.action != AppNotificationAction.none ||
-          !retained.add(item.id)) {
+          !receivedIds.add(item.id)) {
         throw const FormatException('Invalid announcement mirror.');
       }
     }
     final database = await _database.database;
     await database.transaction((transaction) async {
+      final delivery = await transaction.query(
+        'app_announcement_delivery',
+        columns: ['not_before'],
+        where: 'id = 1',
+        limit: 1,
+      );
+      final cutoff = delivery.isEmpty
+          ? null
+          : delivery.single['not_before'] as int?;
+      final items = received
+          .where(
+            (item) =>
+                cutoff == null ||
+                item.createdAtUtc.toUtc().millisecondsSinceEpoch >= cutoff,
+          )
+          .toList(growable: false);
+      final retained = items.map((item) => item.id).toSet();
       if (retained.isEmpty) {
         await transaction.delete(
           'app_notifications',
@@ -178,6 +195,7 @@ AppNotification _notificationFromRow(Map<String, Object?> row) {
   final kind = switch (row['kind']) {
     'app_update' => AppNotificationKind.appUpdate,
     'announcement' => AppNotificationKind.announcement,
+    'service_status' => AppNotificationKind.serviceStatus,
     _ => throw const FormatException('Unknown app notification kind.'),
   };
   final action = switch (row['action']) {
@@ -211,6 +229,7 @@ AppNotification _notificationFromRow(Map<String, Object?> row) {
 String _kindName(AppNotificationKind kind) => switch (kind) {
   AppNotificationKind.appUpdate => 'app_update',
   AppNotificationKind.announcement => 'announcement',
+  AppNotificationKind.serviceStatus => 'service_status',
 };
 
 String _actionName(AppNotificationAction action) => switch (action) {

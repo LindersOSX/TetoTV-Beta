@@ -41,6 +41,8 @@ void main() {
         nextAiringAt: DateTime.utc(2024, 6, 24, 17),
         isAdult: true,
         metadataSource: CatalogMetadataSource.kitsu,
+        hasJapaneseVoiceCast: true,
+        countryOfOrigin: 'JP',
         studios: const [AnimeStudio(id: 1, name: 'Studio')],
         staff: const [
           AnimePerson(
@@ -92,6 +94,8 @@ void main() {
       expect(restored.nextAiringAt, DateTime.utc(2024, 6, 24, 17));
       expect(restored.genres, ['Comedy', 'Drama']);
       expect(restored.metadataSource, CatalogMetadataSource.kitsu);
+      expect(restored.hasJapaneseVoiceCast, isTrue);
+      expect(restored.countryOfOrigin, 'JP');
       expect(restored.trailer?.videoId, 'abcdefghijk');
       expect(restored.studios.single.name, 'Studio');
       expect(restored.staff.single.name, 'Director');
@@ -135,6 +139,7 @@ void main() {
     expect(restored.score, 7.5);
     expect(restored.genres, ['Drama']);
     expect(restored.staff, isEmpty);
+    expect(restored.hasJapaneseVoiceCast, isFalse);
     expect(restored.coverImageUrl, isNull);
     expect(restored.bannerImageUrl, isNull);
   });

@@ -286,6 +286,18 @@ class SimklAccountSession {
     return actual;
   }
 
+  Future<void> setRating({required SimklMediaIds ids, int? rating}) async {
+    await client.setAnimeRating(ids: ids, rating: rating);
+    _replaceMatching(
+      ids,
+      (row) => _copyEntry(row, replaceScore: true, score: rating?.toDouble()),
+    );
+    // Honor the activity/delta sync path, including a server-normalized status.
+    _animeDirty = true;
+    _lastActivityCheck = null;
+    await _savePersistent();
+  }
+
   Future<void> remove(SimklMediaIds ids) async {
     await client.removeAnime(ids);
     final rows = _anime;
@@ -623,6 +635,8 @@ SimklAnimeListEntry _copyEntry(
   String? status,
   int? progress,
   Set<int>? watchedEpisodeNumbers,
+  bool replaceScore = false,
+  double? score,
 }) => SimklAnimeListEntry(
   simklId: row.simklId,
   anilistId: row.anilistId,
@@ -633,7 +647,7 @@ SimklAnimeListEntry _copyEntry(
   totalEpisodes: row.totalEpisodes,
   posterPath: row.posterPath,
   slug: row.slug,
-  score: row.score,
+  score: replaceScore ? score : row.score,
   updatedAt: row.updatedAt,
   watchedEpisodeNumbers: watchedEpisodeNumbers ?? row.watchedEpisodeNumbers,
 );

@@ -1,9 +1,12 @@
-import 'package:anime_tv/core/localization/teto_localizations.dart';
 import 'dart:async';
 
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
+import 'package:anime_tv/core/platform/platform_capabilities.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/widgets/teto_back_button.dart';
+import 'package:anime_tv/core/widgets/teto_browse_status.dart';
 import 'package:anime_tv/features/catalog/domain/anime_trailer.dart';
+import 'windows_embedded_trailer.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -33,7 +36,7 @@ class _TrailerPlayerScreenState extends State<TrailerPlayerScreen> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_openTrailer());
+      if (mounted && !PlatformCapabilities.windows) unawaited(_openTrailer());
     });
   }
 
@@ -72,8 +75,14 @@ class _TrailerPlayerScreenState extends State<TrailerPlayerScreen> {
 
   @override
   Widget build(BuildContext context) {
+    if (PlatformCapabilities.windows) {
+      return WindowsEmbeddedTrailer(
+        title: widget.request.title,
+        trailer: widget.request.trailer,
+      );
+    }
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: context.appPalette.background,
       body: SafeArea(
         minimum: const EdgeInsets.all(28),
         child: Center(
@@ -82,14 +91,6 @@ class _TrailerPlayerScreenState extends State<TrailerPlayerScreen> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(
-                  _error == null
-                      ? Icons.play_circle_fill_rounded
-                      : Icons.error_outline_rounded,
-                  color: context.appPalette.accentBright,
-                  size: 72,
-                ),
-                const SizedBox(height: 18),
                 Text(
                   widget.request.title,
                   textAlign: TextAlign.center,
@@ -100,33 +101,26 @@ class _TrailerPlayerScreenState extends State<TrailerPlayerScreen> {
                   ),
                 ),
                 const SizedBox(height: 12),
-                Text(
-                  _error ?? 'Opening trailer inside TetoTV…',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: context.appPalette.mutedText),
+                Flexible(
+                  child: _opening
+                      ? TetoBrowseLoading(
+                          title: PlatformCapabilities.windows
+                              ? 'Opening trailer in your browser…'
+                              : 'Opening trailer inside TetoTV…',
+                          actions: TetoBackButton(
+                            autofocus: true,
+                            onPressed: () => Navigator.of(context).maybePop(),
+                          ),
+                        )
+                      : TetoBrowseError(
+                          title: 'Trailer unavailable',
+                          message:
+                              _error ??
+                              'This trailer could not be played on this device.',
+                          onRetry: _openTrailer,
+                          onBack: () => Navigator.of(context).maybePop(),
+                        ),
                 ),
-                const SizedBox(height: 24),
-                if (_opening)
-                  const CircularProgressIndicator()
-                else
-                  Wrap(
-                    spacing: 12,
-                    runSpacing: 10,
-                    alignment: WrapAlignment.center,
-                    children: [
-                      FilledButton.icon(
-                        autofocus: true,
-                        onPressed: _openTrailer,
-                        icon: const Icon(Icons.replay_rounded),
-                        label: Text(context.tr("Try again")),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: () => Navigator.of(context).maybePop(),
-                        icon: const Icon(Icons.arrow_back_rounded),
-                        label: Text(context.tr("Back")),
-                      ),
-                    ],
-                  ),
               ],
             ),
           ),

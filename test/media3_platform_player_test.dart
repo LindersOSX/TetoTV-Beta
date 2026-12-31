@@ -11,6 +11,120 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test(
+    'Media3 passes nonzero timing offsets without modifying the public timeline',
+    () async {
+      final h = await _Harness.create();
+      await h.open();
+      h.state({'positionMs': 12000, 'durationMs': 60000, 'playing': false});
+      await h.player.setOptions({'audioDelayMs': -250, 'subtitleDelayMs': 500});
+      expect(h.arguments('setOptions')['options'], {
+        'audioDelayMs': -250,
+        'subtitleDelayMs': 500,
+      });
+      expect(h.player.state.position, const Duration(seconds: 12));
+      expect(h.player.state.playing, isFalse);
+    },
+  );
+
+  test(
+    'preview uses the presented frame timestamp and does not block player commands',
+    () async {
+      final entered = Completer<void>();
+      final completion = Completer<Object?>();
+      final h = await _Harness.create(
+        onCall: (call) async {
+          if (call.method == 'seekPreview') {
+            entered.complete();
+            return completion.future;
+          }
+          return null;
+        },
+      );
+      await h.open();
+      await h.player.seek(const Duration(seconds: 10));
+      final preview = h.player.seekPreview(const Duration(seconds: 10));
+      await entered.future;
+      await h.player.pause().timeout(const Duration(seconds: 1));
+      completion.complete({
+        'bytes': Uint8List.fromList([1, 2, 3]),
+        'positionMs': 10033,
+      });
+      final result = await preview;
+      expect(result?.position, const Duration(milliseconds: 10033));
+      expect(result?.bytes, [1, 2, 3]);
+      expect(h.arguments('seekPreview')['openId'], 1);
+      expect(h.arguments('seekPreview')['positionMs'], 10000);
+    },
+  );
+
+  for (final invalidation in ['seek', 'open', 'dispose']) {
+    test('pending preview cannot survive $invalidation', () async {
+      final entered = Completer<void>();
+      final completion = Completer<Object?>();
+      final h = await _Harness.create(
+        onCall: (call) async {
+          if (call.method == 'seekPreview') {
+            entered.complete();
+            return completion.future;
+          }
+          return null;
+        },
+      );
+      await h.open();
+      final preview = h.player.seekPreview(const Duration(seconds: 10));
+      await entered.future;
+      switch (invalidation) {
+        case 'seek':
+          await h.player.seek(const Duration(seconds: 20));
+        case 'open':
+          await h.open();
+        case 'dispose':
+          await h.player.dispose();
+      }
+      completion.complete({
+        'bytes': Uint8List.fromList([1]),
+        'positionMs': 10000,
+      });
+      expect(await preview, isNull);
+    });
+  }
+
+  test('invalid and distant preview data is discarded', () async {
+    Object? response;
+    final h = await _Harness.create(
+      onCall: (call) async => call.method == 'seekPreview' ? response : null,
+    );
+    await h.open();
+    for (final value in [
+      null,
+      {'bytes': Uint8List(0), 'positionMs': 10000},
+      {'bytes': Uint8List(256 * 1024 + 1), 'positionMs': 10000},
+      {'bytes': Uint8List(1), 'positionMs': 13000},
+      {'bytes': Uint8List(1), 'positionMs': -1},
+      {'bytes': 'not-an-image', 'positionMs': 10000},
+    ]) {
+      response = value;
+      expect(await h.player.seekPreview(const Duration(seconds: 10)), isNull);
+    }
+  });
+
+  test(
+    'paused Media3 captures its current frame without playback commands',
+    () async {
+      final frame = Uint8List.fromList([1, 2, 3]);
+      final h = await _Harness.create(
+        onCall: (call) async => call.method == 'screenshot' ? frame : null,
+      );
+      await h.open();
+      await h.player.pause();
+      final before = h.calls.length;
+      expect(await h.player.screenshot(format: 'image/jpeg'), frame);
+      expect(h.calls.skip(before).map((call) => call.method), ['screenshot']);
+      expect(h.arguments('screenshot')['format'], 'image/jpeg');
+    },
+  );
+
+  test(
     'sidecar batches deduplicate URIs and only forward typed supported fields',
     () async {
       final h = await _Harness.create();
@@ -711,6 +825,91 @@ void main() {
   );
 
   test(
+    'native output and health counters reach the diagnostic sampler',
+    () async {
+      final h = await _Harness.create();
+      await h.open();
+      h.state({
+        'metrics': {
+          'surfaceType': 'texture',
+          'androidSdk': 30,
+          'decoderName': 'OMX.MTK.VIDEO.DECODER.HEVC',
+          'codecQueueingMode': 'synchronous',
+          'codecQueueingCompatibility': true,
+          'audioUnderruns': 3,
+          'audioSinkErrors': 1,
+          'videoCodecErrors': 2,
+        },
+      });
+      final properties = <String, String?>{
+        for (final property in media3PlaybackPerformanceProperties)
+          property: await h.player.readProperty(property),
+      };
+      final metrics = playbackPerformanceMetricsFromProperties(
+        properties,
+        engine: 'media3',
+      );
+      expect(metrics, containsPair('surfaceType', 'texture'));
+      expect(metrics, containsPair('androidSdk', 30));
+      expect(metrics, containsPair('codecQueueingMode', 'synchronous'));
+      expect(metrics, containsPair('codecQueueingCompatibility', true));
+      expect(
+        metrics,
+        containsPair('decoderName', 'omx.mtk.video.decoder.hevc'),
+      );
+      expect(metrics, containsPair('audioUnderruns', 3));
+      expect(metrics, containsPair('audioSinkErrors', 1));
+      expect(metrics, containsPair('videoCodecErrors', 2));
+
+      h.state({
+        'generation': 2,
+        'metrics': {'surfaceType': 'detached'},
+      });
+      expect(
+        await h.player.readProperty('tetotv-video-surface-type'),
+        'detached',
+      );
+      expect(
+        await h.player.readProperty('tetotv-video-codec-error-count'),
+        isNull,
+      );
+      expect(await h.player.readProperty('tetotv-android-sdk'), isNull);
+      expect(await h.player.readProperty('tetotv-codec-queueing-mode'), isNull);
+      expect(
+        await h.player.readProperty('tetotv-codec-queueing-compatibility'),
+        isNull,
+      );
+    },
+  );
+
+  test(
+    'normal native adapters report their mode without a compatibility trial',
+    () async {
+      final h = await _Harness.create();
+      await h.open();
+      for (final mode in ['synchronous', 'asynchronous']) {
+        h.state({
+          'metrics': {
+            'codecQueueingMode': mode,
+            'codecQueueingCompatibility': false,
+          },
+        });
+        expect(await h.player.readProperty('tetotv-codec-queueing-mode'), mode);
+        expect(
+          await h.player.readProperty('tetotv-codec-queueing-compatibility'),
+          'no',
+        );
+        final metrics = playbackPerformanceMetricsFromProperties({
+          'tetotv-codec-queueing-mode': mode,
+          'tetotv-codec-queueing-compatibility': 'no',
+        }, engine: 'media3');
+        expect(metrics, containsPair('codecQueueingMode', mode));
+        expect(metrics, containsPair('codecQueueingCompatibility', false));
+      }
+    },
+  );
+
+  test(
     'native errors expose only safe codes, not URLs or native messages',
     () async {
       final h = await _Harness.create();
@@ -754,6 +953,29 @@ void main() {
       expect(errors.join(), isNot(contains('private')));
       expect(h.player.state.playing, isFalse);
       expect(h.player.state.buffering, isFalse);
+    },
+  );
+
+  test(
+    'device format rejection reaches source recovery as a safe code',
+    () async {
+      final h = await _Harness.create();
+      await h.open();
+      final errors = <String>[];
+      final subscription = h.player.stream.error.listen(errors.add);
+      addTearDown(subscription.cancel);
+      h.events.add({
+        'type': 'error',
+        'id': 42,
+        'openId': 1,
+        'code': 'ERROR_CODE_FIRE_TV_HEVC_2160_UNSUPPORTED',
+        'message': 'private native details are not forwarded',
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(errors, [
+        'Media3 could not play this stream (ERROR_CODE_FIRE_TV_HEVC_2160_UNSUPPORTED).',
+      ]);
+      expect(h.player.state.playing, isFalse);
     },
   );
 

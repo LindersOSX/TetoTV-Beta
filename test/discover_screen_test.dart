@@ -1,9 +1,12 @@
 import 'package:anime_tv/app/app.dart';
 import 'package:anime_tv/app/router.dart';
+import 'package:anime_tv/core/widgets/teto_apply_button.dart';
+import 'package:anime_tv/core/widgets/network_artwork.dart';
 import 'package:anime_tv/features/auth/domain/tracking_provider.dart';
 import 'package:anime_tv/features/catalog/application/catalog_providers.dart';
 import 'package:anime_tv/features/catalog/data/anilist_catalog_client.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
+import 'package:anime_tv/features/catalog/presentation/catalog_grid.dart';
 import 'package:anime_tv/features/catalog/presentation/discover_screen.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/core/tv/tv_shortcuts.dart';
@@ -20,6 +23,86 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 
 void main() {
+  for (final layout in const [
+    (mode: InterfaceMode.television, size: Size(960, 540)),
+    (mode: InterfaceMode.television, size: Size(1280, 720)),
+    (mode: InterfaceMode.television, size: Size(1920, 1080)),
+    (mode: InterfaceMode.phone, size: Size(430, 844)),
+  ]) {
+    testWidgets(
+      'Discover thumbnails stay uniform in ${layout.mode} at ${layout.size}',
+      (tester) async {
+        tester.view.physicalSize = layout.size;
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              settingsPreferencesProvider.overrideWith(
+                (_) => _LayoutSettingsController(layout.mode),
+              ),
+              catalogClientProvider.overrideWithValue(
+                _FakeCatalog(
+                  results: const [
+                    AnimeSummary(
+                      id: 501,
+                      title: 'Short',
+                      description: '',
+                      episodes: 12,
+                      score: 8,
+                      status: 'FINISHED',
+                    ),
+                    AnimeSummary(
+                      id: 502,
+                      title: 'A very long anime title that needs two lines',
+                      description: '',
+                      episodes: null,
+                      score: null,
+                      status: 'NOT_YET_RELEASED',
+                    ),
+                    AnimeSummary(
+                      id: 503,
+                      title: 'Another title',
+                      description: '',
+                      episodes: 24,
+                      score: 7,
+                      status: 'RELEASING',
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            child: const MaterialApp(home: DiscoverScreen()),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('12 episodes'), findsOneWidget);
+        expect(find.text('24 episodes'), findsOneWidget);
+        expect(find.text('null episodes'), findsNothing);
+        for (final episodeCount in ['12 episodes', '24 episodes']) {
+          final label = tester.widget<Text>(find.text(episodeCount));
+          expect(label.style?.fontSize, 9);
+          expect(label.style?.fontWeight, FontWeight.w600);
+          expect(label.maxLines, 1);
+        }
+        final artwork = find.descendant(
+          of: find.byType(CatalogGrid),
+          matching: find.byType(NetworkArtwork),
+        );
+        expect(artwork, findsNWidgets(3));
+        final firstSize = tester.getSize(artwork.first);
+        for (var index = 1; index < 3; index++) {
+          final size = tester.getSize(artwork.at(index));
+          expect(size.width, closeTo(firstSize.width, .01));
+          expect(size.height, closeTo(firstSize.height, .01));
+        }
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
   for (final mode in [InterfaceMode.television, InterfaceMode.phone]) {
     testWidgets('${mode.displayName} opens Discover on the upper-left result', (
       tester,
@@ -318,6 +401,13 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Fantasy').last);
     await tester.pumpAndSettle();
+    expect(
+      find.ancestor(
+        of: find.text('Show results'),
+        matching: find.byType(TetoApplyButton),
+      ),
+      findsOneWidget,
+    );
     await tester.tap(find.text('Show results'));
     await tester.pumpAndSettle();
 
@@ -701,6 +791,115 @@ void main() {
     },
   );
 
+  testWidgets('scrolling Discover loads later pages without replacing shows', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final catalog = _FakeCatalog(
+      pages: {
+        1: _shows(1, 60),
+        2: _shows(61, 60),
+        3: _shows(121, 5),
+        4: const [],
+      },
+    );
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [catalogClientProvider.overrideWithValue(catalog)],
+        child: const MaterialApp(home: DiscoverScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(catalog.requestedPages, [1]);
+
+    await tester.drag(find.byType(GridView), const Offset(0, -3000));
+    await tester.pumpAndSettle();
+    expect(catalog.requestedPages, contains(2));
+    expect(
+      tester.widget<CatalogGrid>(find.byType(CatalogGrid)).items.last.id,
+      greaterThanOrEqualTo(120),
+    );
+
+    await tester.drag(find.byType(GridView), const Offset(0, -3000));
+    await tester.pumpAndSettle();
+    expect(catalog.requestedPages, contains(3));
+    expect(
+      tester.widget<CatalogGrid>(find.byType(CatalogGrid)).items.last.id,
+      125,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('TV remote Down loads another Discover page', (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final catalog = _FakeCatalog(pages: {1: _shows(1, 5), 2: _shows(6, 5)});
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [catalogClientProvider.overrideWithValue(catalog)],
+        child: const MaterialApp(home: TvShortcuts(child: DiscoverScreen())),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final lastCard = find.ancestor(
+      of: find.text('Show 5'),
+      matching: find.byType(FocusableActionDetector),
+    );
+    tester
+        .widget<FocusableActionDetector>(lastCard.first)
+        .focusNode!
+        .requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+
+    expect(catalog.requestedPages, [1, 2]);
+    expect(
+      tester.widget<CatalogGrid>(find.byType(CatalogGrid)).items.length,
+      10,
+    );
+    expect(_focusedResult(tester, 'Show 5'), isTrue);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a failed later page keeps results and retries that page', (
+    tester,
+  ) async {
+    final catalog = _FakeCatalog(
+      pages: {1: _shows(1, 5), 2: _shows(6, 5)},
+      transientFailures: {2: 1},
+    );
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [catalogClientProvider.overrideWithValue(catalog)],
+        child: const MaterialApp(home: DiscoverScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('discover-load-more')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Could not load more shows.'), findsOneWidget);
+    expect(
+      tester.widget<CatalogGrid>(find.byType(CatalogGrid)).items.length,
+      5,
+    );
+    await tester.tap(find.byKey(const ValueKey('discover-load-more-retry')));
+    await tester.pumpAndSettle();
+
+    expect(catalog.requestedPages, [1, 2, 2]);
+    expect(
+      tester.widget<CatalogGrid>(find.byType(CatalogGrid)).items.length,
+      10,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('holding a Discover result can add it to Planning', (
     tester,
   ) async {
@@ -746,6 +945,8 @@ void main() {
     await tester.pumpAndSettle();
 
     await tester.longPress(find.text('Discover Planning Show'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Status on all linked trackers'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Planning'));
     await tester.pumpAndSettle();
@@ -821,6 +1022,8 @@ void main() {
 
     await tester.longPress(find.text('Remove Planned Show'));
     await tester.pumpAndSettle();
+    await tester.tap(find.text('Status on all linked trackers'));
+    await tester.pumpAndSettle();
     expect(find.text('Remove from Planning'), findsOneWidget);
     expect(
       find.textContaining('Dropped keeps the show in your list'),
@@ -835,11 +1038,19 @@ void main() {
 }
 
 class _FakeCatalog extends AniListCatalogClient {
-  _FakeCatalog({this.results = const [], this.error});
+  _FakeCatalog({
+    this.results = const [],
+    this.error,
+    this.pages,
+    Map<int, int>? transientFailures,
+  }) : transientFailures = transientFailures ?? {};
 
   final List<AnimeSummary> results;
   final Object? error;
+  final Map<int, List<AnimeSummary>>? pages;
+  final Map<int, int> transientFailures;
   final requests = <CatalogFilters>[];
+  final requestedPages = <int>[];
 
   @override
   Future<List<AnimeSummary>> discover(
@@ -847,10 +1058,27 @@ class _FakeCatalog extends AniListCatalogClient {
     int page = 1,
   }) async {
     requests.add(filters);
+    requestedPages.add(page);
+    final failuresRemaining = transientFailures[page] ?? 0;
+    if (failuresRemaining > 0) {
+      transientFailures[page] = failuresRemaining - 1;
+      throw StateError('Temporary page failure');
+    }
     if (error != null) throw error!;
-    return results;
+    return pages?[page] ?? (pages == null ? results : const []);
   }
 }
+
+List<AnimeSummary> _shows(int firstId, int count) => [
+  for (var offset = 0; offset < count; offset++)
+    AnimeSummary(
+      id: firstId + offset,
+      title: 'Show ${firstId + offset}',
+      description: '',
+      episodes: 12,
+      score: 8,
+    ),
+];
 
 class _LayoutSettingsController extends SettingsPreferencesController {
   _LayoutSettingsController(InterfaceMode mode)

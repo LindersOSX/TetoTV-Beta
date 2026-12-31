@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:anime_tv/core/network/service_health_monitor.dart';
+import 'package:anime_tv/core/notifications/service_health_messages.dart';
 import 'package:anime_tv/core/updates/release_notes_summary.dart';
 import 'package:anime_tv/core/notifications/app_notification.dart';
 import 'package:anime_tv/core/notifications/app_announcement_client.dart';
@@ -28,6 +30,7 @@ final appNotificationControllerProvider =
         AppNotificationStore(ref.watch(tetoTvDatabaseProvider)),
         announcementApi: announcementClient,
       );
+      controller.startExpiryMaintenance();
       unawaited(controller.load());
       AppNotificationRefreshScheduler? refreshScheduler;
       if (announcementClient != null) {
@@ -231,7 +234,8 @@ class AppNotificationRefreshScheduler with WidgetsBindingObserver {
   }
 }
 
-class AppNotificationController extends StateNotifier<AppNotificationState> {
+class AppNotificationController extends StateNotifier<AppNotificationState>
+    with WidgetsBindingObserver {
   AppNotificationController(
     this._store, {
     this.announcementApi,
@@ -242,6 +246,32 @@ class AppNotificationController extends StateNotifier<AppNotificationState> {
   final AppAnnouncementApi? announcementApi;
   final AppNotificationClock _clock;
   Future<void> _pendingMutation = Future.value();
+  Timer? _expiryTimer;
+  bool _expiryMaintenanceStarted = false;
+  bool _foreground = false;
+
+  /// The provider owns this local-only maintenance. It runs independently of
+  /// remote polling, pauses with the app and rechecks overdue items on resume.
+  void startExpiryMaintenance() {
+    if (!mounted || _expiryMaintenanceStarted) return;
+    _expiryMaintenanceStarted = true;
+    WidgetsBinding.instance.addObserver(this);
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _foreground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    _scheduleExpiry();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!mounted || !_expiryMaintenanceStarted) return;
+    _foreground = state == AppLifecycleState.resumed;
+    if (_foreground) {
+      unawaited(load());
+    } else {
+      _expiryTimer?.cancel();
+      _expiryTimer = null;
+    }
+  }
 
   Future<void> load() => _enqueue(() async {
     await _reload();
@@ -299,6 +329,73 @@ class AppNotificationController extends StateNotifier<AppNotificationState> {
     await _reload();
   });
 
+  /// One durable entry per service, a 30-minute alert cooldown across app
+  /// restarts, and no resurrection after dismissal. Recovery updates the same
+  /// incident instead of filling the inbox with duplicate messages.
+  Future<AppNotification?> syncServiceHealth(ServiceHealthEvent event) async {
+    AppNotification? notice;
+    await _enqueue(() async {
+      if (!state.loaded) await _reload();
+      final prefix = 'service-health:${event.service.name}:';
+      final existing = state.items
+          .where(
+            (item) =>
+                item.kind == AppNotificationKind.serviceStatus &&
+                item.id.startsWith(prefix),
+          )
+          .toList();
+      final matching = existing
+          .where((item) => item.id == event.notificationId)
+          .firstOrNull;
+      final same =
+          matching ??
+          (event.recovered
+              ? existing
+                    .where((item) => item.title != serviceHealthTitle(event))
+                    .firstOrNull
+              : null);
+      if (event.recovered && same == null) return;
+      if (event.recovered && same?.title == serviceHealthTitle(event)) return;
+      if (!event.recovered && same != null) return;
+      final now = _clock().toUtc();
+      // A disconnected device may fail against several providers at once.
+      // One connection notice is enough; do not call them separate outages.
+      if (!event.recovered &&
+          event.failure == ServiceHealthResult.connectionFailure &&
+          state.items.any(
+            (item) =>
+                item.kind == AppNotificationKind.serviceStatus &&
+                item.body == serviceHealthBody(event) &&
+                now.difference(item.createdAtUtc) < const Duration(minutes: 5),
+          )) {
+        return;
+      }
+      if (!event.recovered &&
+          existing.any(
+            (item) =>
+                now.difference(item.createdAtUtc) < const Duration(minutes: 30),
+          )) {
+        return;
+      }
+      final item = AppNotification(
+        id: same?.id ?? event.notificationId,
+        kind: AppNotificationKind.serviceStatus,
+        title: serviceHealthTitle(event),
+        body: serviceHealthBody(event),
+        action: AppNotificationAction.none,
+        createdAtUtc: same?.createdAtUtc ?? now,
+        readAtUtc: same?.readAtUtc,
+      );
+      await _store.upsert(item);
+      await _store.deleteIds(
+        existing.where((old) => old.id != item.id).map((old) => old.id),
+      );
+      await _reload();
+      if (!item.isRead) notice = item;
+    }, exposeError: false);
+    return notice;
+  }
+
   /// Removes one message from the visible inbox without deleting the durable
   /// record that prevents a provider refresh from recreating it.
   Future<void> dismiss(String id) => markRead(id);
@@ -309,9 +406,61 @@ class AppNotificationController extends StateNotifier<AppNotificationState> {
   });
 
   Future<void> _reload() async {
-    final items = await _store.load();
+    final stored = await _store.load();
+    if (!mounted) return;
+    final now = _clock().toUtc();
+    final items = <AppNotification>[];
+    for (final item in stored) {
+      final deadline = item.autoDismissAtUtc;
+      if (!item.isRead && deadline != null && !deadline.isAfter(now)) {
+        // Keep the existing dismissal tombstone instead of deleting the row:
+        // remote refresh must not resurrect an expired announcement.
+        await _store.markRead(item.id, now);
+        items.add(item.copyWith(readAtUtc: now));
+      } else {
+        items.add(item);
+      }
+    }
     if (!mounted) return;
     state = state.copyWith(loaded: true, items: items, clearError: true);
+    _scheduleExpiry();
+  }
+
+  void _scheduleExpiry() {
+    _expiryTimer?.cancel();
+    _expiryTimer = null;
+    if (!mounted || !_expiryMaintenanceStarted || !_foreground) return;
+    DateTime? earliest;
+    for (final item in state.inboxItems) {
+      final deadline = item.autoDismissAtUtc;
+      if (deadline != null &&
+          (earliest == null || deadline.isBefore(earliest))) {
+        earliest = deadline;
+      }
+    }
+    if (earliest == null) return;
+    final remaining = earliest.difference(_clock().toUtc());
+    // A failed local write or clock correction must not create a busy loop.
+    final delay = remaining > Duration.zero
+        ? remaining
+        : const Duration(minutes: 1);
+    _expiryTimer = Timer(delay, () {
+      _expiryTimer = null;
+      unawaited(
+        _enqueue(_reload, exposeError: false).whenComplete(() {
+          if (mounted) _scheduleExpiry();
+        }),
+      );
+    });
+  }
+
+  @override
+  void dispose() {
+    _expiryTimer?.cancel();
+    if (_expiryMaintenanceStarted) {
+      WidgetsBinding.instance.removeObserver(this);
+    }
+    super.dispose();
   }
 
   Future<void> _enqueue(
@@ -319,6 +468,7 @@ class AppNotificationController extends StateNotifier<AppNotificationState> {
     bool exposeError = true,
   }) {
     final next = _pendingMutation.then((_) async {
+      if (!mounted) return;
       try {
         await operation();
       } catch (_) {
@@ -388,8 +538,7 @@ bool _isInstalledUpdate(AppNotification item, String currentVersion) {
       break;
     }
   }
-  if (channel == null ||
-      appVersionMajor(currentVersion) != channel.releaseMajor) {
+  if (channel == null || installedAppUpdateChannel(currentVersion) != channel) {
     return false;
   }
   return !shouldOfferAppRelease(

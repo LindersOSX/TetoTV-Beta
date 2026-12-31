@@ -452,6 +452,11 @@ void main() {
         // default. Keep this fixture focused on the language write barrier;
         // the crash migration tests separately exercise the missing-key path.
         'privacy_anonymous_crash_reporting': 'true',
+        playerMedia3SurfaceMigration277Key: 'true',
+        // Unrelated one-time defaults have already been applied. Otherwise
+        // initial load waits on this test's deliberately blocked write gate.
+        trackerPlaybackStartMigration1080Key: 'true',
+        navigationLabelExpansionMigrationKey: 'true',
       };
       var reads = 0;
       final controller = SettingsPreferencesController(
@@ -569,6 +574,11 @@ void main() {
       expect(find.text(language.nativeName), findsOneWidget);
     }
     await tester.tap(find.byKey(const ValueKey('choose-language-es')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('before-start-screen')), findsOneWidget);
+    expect(find.text('home content'), findsNothing);
+    expect(await storage.read(key: interfaceLanguageChosenStorageKey), 'false');
+    await tester.tap(find.byKey(const ValueKey('before-start-continue')));
     await tester.pumpAndSettle();
     expect(find.text('home content'), findsOneWidget);
     expect(await storage.read(key: interfaceLanguageStorageKey), 'es');

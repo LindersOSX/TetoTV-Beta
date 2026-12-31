@@ -1,4 +1,6 @@
 import 'package:anime_tv/core/preferences/title_language_preference.dart';
+import 'package:anime_tv/core/widgets/network_artwork.dart';
+import 'package:anime_tv/core/theme/app_theme.dart';
 import 'package:anime_tv/features/catalog/application/catalog_providers.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
 import 'package:anime_tv/features/catalog/domain/franchise_watch_order.dart';
@@ -95,6 +97,33 @@ void main() {
     expect(find.text('#2 · Movie · Sequel'), findsOneWidget);
     expect(find.text('#3 · OVA · Side story'), findsOneWidget);
     expect(find.text('#4 · Special · Spin-off'), findsOneWidget);
+    final badge = find.byKey(const ValueKey('catalog-item-context-1'));
+    final artwork = find.byType(NetworkArtwork).first;
+    expect(
+      tester.getTopLeft(badge).dy,
+      greaterThan(tester.getBottomLeft(artwork).dy),
+    );
+    expect(
+      tester.getBottomLeft(badge).dy,
+      lessThan(tester.getTopLeft(find.text('Romaji first')).dy),
+    );
+    final decoration =
+        tester
+                .widget<DecoratedBox>(
+                  find
+                      .descendant(
+                        of: badge,
+                        matching: find.byType(DecoratedBox),
+                      )
+                      .first,
+                )
+                .decoration
+            as BoxDecoration;
+    expect(decoration.borderRadius, BorderRadius.circular(8));
+    expect(
+      decoration.border!.top.color,
+      AppThemePalette.defaults.primaryText.withValues(alpha: .14),
+    );
     expect(tester.takeException(), isNull);
   });
 }

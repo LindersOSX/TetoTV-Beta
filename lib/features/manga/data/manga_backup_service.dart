@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:anime_tv/features/manga/domain/manga_page_bookmark.dart';
 import 'dart:math';
 
 import 'package:anime_tv/features/manga/data/manga_parse_support.dart';
@@ -48,12 +49,14 @@ class MangaBackupImportPreview {
     required this.conflictingHistoryChapters,
     required List<_BackupTitle> data,
     required List<_BackupHistory> history,
+    required List<Map<String, dynamic>> pageBookmarks,
     required Map<String, String> preferences,
     required this._fingerprint,
     required this._service,
   }) : titles = List.unmodifiable(titles),
        _data = List.unmodifiable(data),
        _history = List.unmodifiable(history),
+       _pageBookmarks = List.unmodifiable(pageBookmarks),
        _preferences = Map.unmodifiable(preferences);
   final String ownerKey;
   final DateTime createdAt;
@@ -73,6 +76,12 @@ class MangaBackupImportPreview {
       titles.where((item) => item.requiresReconnect).length;
   final List<_BackupTitle> _data;
   final List<_BackupHistory> _history;
+  final List<Map<String, dynamic>> _pageBookmarks;
+  int get pageBookmarkCount => _pageBookmarks.fold(
+    0,
+    (count, row) =>
+        count + (((row['data'] as Map)['bookmarks'] as List).length),
+  );
   final Map<String, String> _preferences;
   final String _fingerprint;
   final Object _service;
@@ -220,6 +229,7 @@ class MangaBackupService {
         'preferences': await _readGlobalPreferences(),
         'titles': exported,
         'history': history,
+        'pageBookmarks': await transaction.pageBookmarkRecords(ownerKey),
       };
     });
     final encoded = jsonEncode(payload);
@@ -315,8 +325,9 @@ class MangaBackupService {
         'preferences',
         'titles',
         'history',
+        'pageBookmarks',
       },
-      optional: {'history'},
+      optional: {'history', 'pageBookmarks'},
     ); // Accept earlier saved-library-only backups.
     if (payload['version'] != 1 ||
         payload['identityPolicy'] != 'encrypted-seanime-identity') {
@@ -329,6 +340,31 @@ class MangaBackupService {
       499,
       'titles',
     ).map((value) => _parseTitle(_map(value, 'title'), ownerKey)).toList();
+    final pageBookmarks = <Map<String, dynamic>>[];
+    final bookmarkIds = <String>{};
+    for (final raw in _list(
+      payload['pageBookmarks'] ?? [],
+      500,
+      'page bookmarks',
+    )) {
+      final row = _map(raw, 'page bookmarks');
+      _keys(row, {'data', 'updatedAt'});
+      final data = validateMangaPageBookmarks(row['data']);
+      final key = mangaPageBookmarkScope(
+        data['sourceId'] as String,
+        data['entryId'] as String,
+      );
+      if (!bookmarkIds.add(key)) {
+        throw const FormatException('Duplicate page bookmarks.');
+      }
+      pageBookmarks.add({
+        'data': data,
+        'updatedAt': _date(
+          row['updatedAt'],
+          'bookmark timestamp',
+        ).millisecondsSinceEpoch,
+      });
+    }
     final ids = <String>{};
     var chapters = 0;
     for (final title in titles) {
@@ -397,6 +433,7 @@ class MangaBackupService {
         ),
         data: titles,
         history: history,
+        pageBookmarks: pageBookmarks,
         conflictingHistoryChapters: history
             .where(
               (item) => currentHistory.contains(_progressKey(item.progress)),
@@ -435,6 +472,15 @@ class MangaBackupService {
             preview._fingerprint) {
           throw StateError(
             'Manga data changed. Preview the backup again before importing.',
+          );
+        }
+        for (final row in preview._pageBookmarks) {
+          await transaction.restorePageBookmarkRecord(
+            preview.ownerKey,
+            row['data'] as Map<String, dynamic>,
+            row['updatedAt'] as int,
+            keepExisting:
+                conflictPolicy == MangaBackupConflictPolicy.keepExisting,
           );
         }
         var imported = 0;
@@ -633,6 +679,7 @@ class MangaBackupService {
   }) async {
     final values = <Object?>[
       globalPreferences ?? await _readGlobalPreferences(),
+      await transaction.pageBookmarkRecords(ownerKey),
       // Include unsaved-title history and resume pointers, with deterministic
       // ordering. A read/bookmark/clear after preview requires a fresh preview.
       for (final rows in [
@@ -939,6 +986,7 @@ String _seriesPreferenceKey(String source, String entry) =>
     'manga_reader_series_v1_${digest.sha256.convert(utf8.encode(jsonEncode([source, entry])))}';
 
 const _preferenceEnums = <String, Set<String>>{
+  'rotation': {'automatic', 'portrait', 'landscape'},
   'mode': {'paged', 'vertical', 'webtoon'},
   'direction': {'rightToLeft', 'leftToRight'},
   'spread': {'automatic', 'single', 'double'},
@@ -955,6 +1003,7 @@ const _preferenceNumbers = <String, double>{
   'warmth': 1,
 };
 const _preferenceBooleans = {
+  'trim_borders',
   'cover_alone',
   'invert_spread',
   'tap_zones',

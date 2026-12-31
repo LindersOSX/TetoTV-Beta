@@ -28,11 +28,14 @@ param(
     [switch]$AcknowledgeKnownProvenanceLimits,
 
     [Parameter(Mandatory = $true)]
-    [switch]$ConfirmNoGitHubAppsInstalledForRepository
+    [switch]$ConfirmNoGitHubAppsInstalledForRepository,
+
+    [string]$PublicVersion = ''
 )
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot "release_version_policy.ps1")
 
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $manifestPath = Join-Path $PSScriptRoot "native_playback_manifest.json"
@@ -43,6 +46,13 @@ if (-not $versionMatch.Success) {
     throw "pubspec.yaml does not contain a supported release version."
 }
 $releaseTag = "v$($versionMatch.Groups[1].Value)"
+if ($PublicVersion) {
+    $releaseTag = "v$PublicVersion"
+}
+$reviewRepository = Get-TetoReleaseRepositoryForTag $releaseTag
+if ($PublicVersion -and $reviewRepository -cne 'LindersOSX/TetoTV-Public') {
+    throw 'PublicVersion requires a Public version.'
+}
 
 if ($ReviewerIdentity -notmatch '^[A-Za-z0-9][A-Za-z0-9._@+-]{2,127}$') {
     throw "ReviewerIdentity must be a stable exact principal with no whitespace or wildcard characters."
@@ -64,6 +74,10 @@ foreach ($confirmation in @(
 
 $resolvedApk = (Resolve-Path -LiteralPath $ApkPath).Path
 $resolvedNativeSource = (Resolve-Path -LiteralPath $NativeSourcePath).Path
+if ($PublicVersion -and ([IO.Path]::GetFileName($resolvedApk) -cne "TetoTV-${releaseTag}-universal.apk" -or
+    [IO.Path]::GetFileName($resolvedNativeSource) -cne "TetoTV-${releaseTag}-native-playback-sources.zip")) {
+    throw 'Public review inputs must use the canonical release asset names.'
+}
 $resolvedOutput = [IO.Path]::GetFullPath($OutputPath)
 $allowedRoot = [IO.Path]::GetFullPath((Join-Path $repositoryRoot "build\release-compliance"))
 if (-not $resolvedOutput.StartsWith($allowedRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
@@ -122,7 +136,7 @@ $statement = [ordered]@{
     knownProvenanceLimitsAcknowledged = $true
     knownProvenanceLimitsSha256 = $limitsHash
     githubAppInventory = [ordered]@{
-        repository = "LindersOSX/TetoTV-Beta"
+        repository = $reviewRepository
         checkedAtUtc = $reviewedAtUtc
         reviewMethod = "github-repository-settings-installed-github-apps"
         inventoryComplete = $true

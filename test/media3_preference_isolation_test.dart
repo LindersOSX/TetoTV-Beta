@@ -86,7 +86,8 @@ void main() {
         ),
       ),
     );
-    expect(save, contains('subtitleSize: _subtitleSize'));
+    // Caption Studio is global appearance, not an engine-specific series value.
+    expect(save, contains('subtitleSize: _seriesPreferences.subtitleSize'));
     expect(save, contains('audioLanguage: audioLanguage'));
     expect(save, contains('videoFit: switch (_videoFit)'));
   });

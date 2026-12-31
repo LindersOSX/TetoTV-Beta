@@ -1,10 +1,54 @@
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
 import 'package:anime_tv/features/player/presentation/player_control_overlay.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('single-track web help offers a separate stream choice', (
+    tester,
+  ) async {
+    final streamChoice = Object();
+    Object? selected;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.dark,
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: ElevatedButton(
+              onPressed: () async => selected = await showPlayerTrackPicker<Object>(
+                context: context,
+                title: 'Audio track (1 found)',
+                icon: Icons.audiotrack,
+                selectedValue: 'jpn',
+                description:
+                    'This web stream provides one audio track. Other languages may be separate streams.',
+                options: [
+                  const PlayerTrackOption(value: 'jpn', label: 'Japanese'),
+                  PlayerTrackOption(
+                    value: streamChoice,
+                    label: 'Choose another stream',
+                  ),
+                ],
+              ),
+              child: const Text('Audio'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Audio'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('one audio track'), findsOneWidget);
+    expect(find.text('English'), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(selected, same(streamChoice));
+    expect(tester.takeException(), isNull);
+  });
   test('skip action takes focus only from playback or the transport HUD', () {
     expect(
       shouldAutoFocusSkipAction(
@@ -161,13 +205,14 @@ void main() {
   });
 
   test('caption sizes and labels stay stable in the MPV HUD', () {
-    expect(playerCaptionSizeValues, const [28.0, 34.0, 42.0, 50.0]);
+    expect(playerCaptionSizeValues, const [12.0, 18.0, 28.0, 34.0, 42.0, 50.0]);
+    expect(nearestPlayerCaptionSize(12), 12);
+    expect(nearestPlayerCaptionSize(18), 18);
     expect(nearestPlayerCaptionSize(36), 34);
     expect(nearestPlayerCaptionSize(40), 42);
-    expect(playerCaptionSizeLabel(28), 'Small');
-    expect(playerCaptionSizeLabel(34), 'Medium');
-    expect(playerCaptionSizeLabel(42), 'Large');
-    expect(playerCaptionSizeLabel(50), 'Extra large');
+    for (final size in playerCaptionSizeValues) {
+      expect(playerCaptionSizeLabel(size), size.round().toString());
+    }
   });
 
   testWidgets('caption Size opens its direct themed D-pad picker', (
@@ -204,15 +249,25 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Choose caption size'), findsOneWidget);
-    for (final label in ['Small', 'Medium', 'Large', 'Extra large']) {
-      expect(find.text(label), findsOneWidget);
-    }
+    final picker = tester.widget<PlayerTrackPicker<double>>(
+      find.byType(PlayerTrackPicker<double>),
+    );
+    expect(picker.options.map((option) => option.label), [
+      '12',
+      '18',
+      '28',
+      '34',
+      '42',
+      '50',
+    ]);
+    expect(find.text('Small'), findsNothing);
+    expect(find.text('Medium'), findsNothing);
     final panel = tester.widget<DecoratedBox>(
       find.byKey(const ValueKey('player-track-picker-panel')),
     );
     final decoration = panel.decoration as BoxDecoration;
     expect(decoration.color, palette.surface.withValues(alpha: .98));
-    expect(decoration.border!.top.color, palette.accent.withValues(alpha: .75));
+    expect(decoration.border!.top.color, TetoBoxStyle.outline(palette));
 
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
@@ -292,10 +347,7 @@ void main() {
       panelDecoration.color,
       palette.surface.withValues(alpha: const Color(0xFA09090B).a),
     );
-    expect(
-      panelDecoration.border!.top.color,
-      palette.accent.withValues(alpha: .3),
-    );
+    expect(panelDecoration.border!.top.color, TetoBoxStyle.outline(palette));
     final continueSurface = tester.widget<Container>(
       find.byKey(const ValueKey('player-exit-continue-surface')),
     );

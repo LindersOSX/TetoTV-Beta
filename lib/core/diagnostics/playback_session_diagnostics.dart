@@ -1,3 +1,5 @@
+import 'package:anime_tv/core/diagnostics/playback_performance_diagnostics.dart';
+
 const playbackSessionDiagnosticComponent = 'playback-session';
 const playbackSessionDiagnosticSchema = 'tetotv-playback-sessions-v2';
 const maximumPlaybackSessionTimelines = 24;
@@ -123,9 +125,26 @@ class PlaybackDiagnosticInterruption {
 /// messages and unknown context never enter a playback session summary.
 Map<String, Object?> derivePlaybackSessionDiagnostics(
   Object? rawEvents, {
+  Object? performanceSnapshots,
   Iterable<PlaybackDiagnosticInterruption> interruptions =
       const <PlaybackDiagnosticInterruption>[],
 }) {
+  final performanceByAttempt = <(String, int), Map<String, Object?>>{};
+  if (performanceSnapshots is Iterable) {
+    for (final raw in performanceSnapshots.take(24)) {
+      final safe = sanitizePlaybackPerformanceSnapshot(raw);
+      if (safe.isEmpty) continue;
+      final key = (safe['sessionId']! as String, safe['attempt']! as int);
+      final previous = performanceByAttempt[key];
+      if (previous == null ||
+          (safe['updatedAt']! as String).compareTo(
+                previous['updatedAt']! as String,
+              ) >
+              0) {
+        performanceByAttempt[key] = safe;
+      }
+    }
+  }
   final grouped = <String, List<Map<String, Object?>>>{};
   if (rawEvents is Iterable) {
     for (final raw in rawEvents) {
@@ -262,8 +281,24 @@ Map<String, Object?> derivePlaybackSessionDiagnostics(
         : timeline;
     final sourceKind = _lastField(boundedTimeline, 'sourceKind') ?? 'unknown';
     final decoder = _lastField(boundedTimeline, 'decoder') ?? 'unknown';
-    final codec = _lastField(boundedTimeline, 'codec') ?? 'unknown';
-    final decoderName = _lastField(boundedTimeline, 'decoderName') ?? 'unknown';
+    // MediaKit's selected track may initially contain only its ID. The bounded
+    // read-only MPV probe later knows the codec, so correlate that evidence by
+    // BOTH session and attempt. Never borrow metrics from a previous fallback.
+    int? attempt;
+    for (final event in timeline) {
+      final value = event['attempt'];
+      if (value is int && (attempt == null || value > attempt)) attempt = value;
+    }
+    final performance = attempt == null
+        ? null
+        : performanceByAttempt[(entry.key, attempt)];
+    final metrics = performance?['summary'] as Map<String, Object?>?;
+    final codec =
+        metrics?['codec'] ?? _lastField(boundedTimeline, 'codec') ?? 'unknown';
+    final decoderName =
+        metrics?['decoderName'] ??
+        _lastField(boundedTimeline, 'decoderName') ??
+        'unknown';
     final requestedAudio =
         _lastField(boundedTimeline, 'requestedAudio') ?? 'unknown';
     final sourceAudioMode =
@@ -307,6 +342,13 @@ Map<String, Object?> derivePlaybackSessionDiagnostics(
       'decoder': decoder,
       'codec': codec,
       'decoderName': decoderName,
+      if (metrics != null) ...{
+        'metricsAttempt': attempt,
+        'engine': performance!['engine'],
+        'activeHwdec': ?metrics['activeHwdec'],
+        'width': ?metrics['width'],
+        'height': ?metrics['height'],
+      },
       'requestedAudio': requestedAudio,
       'sourceAudioMode': sourceAudioMode,
       'selectedAudioLanguage': selectedAudioLanguage,
@@ -483,6 +525,11 @@ Map<String, Object?> _comparisonSide(Map<String, Object?> session) => {
   'decoder': session['decoder'],
   'codec': session['codec'],
   'decoderName': session['decoderName'],
+  'metricsAttempt': ?session['metricsAttempt'],
+  'engine': ?session['engine'],
+  'activeHwdec': ?session['activeHwdec'],
+  'width': ?session['width'],
+  'height': ?session['height'],
   'requestedAudio': session['requestedAudio'],
   'sourceAudioMode': session['sourceAudioMode'],
   'selectedAudioLanguage': session['selectedAudioLanguage'],

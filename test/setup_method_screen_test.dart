@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/widgets/teto_back_button.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/features/settings/application/setup_progress_controller.dart';
 import 'package:anime_tv/features/settings/presentation/language_selection_screen.dart';
@@ -18,6 +19,45 @@ void main() {
 
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
   tearDown(() => FlutterSecureStorage.setMockInitialValues({}));
+
+  for (final (parameters, completed, shouldResume) in [
+    ('', false, true),
+    ('?step=language', false, false),
+    ('?focus=phone', false, false),
+    ('', true, false),
+  ]) {
+    testWidgets(
+      'method choice resumes only unfinished on-device setup ($parameters, completed=$completed)',
+      (tester) async {
+        FlutterSecureStorage.setMockInitialValues({
+          initialSetupStartedStorageKey: 'true',
+          initialSetupStepStorageKey: 'privacy',
+          if (completed) initialSetupCompletedStorageKey: 'true',
+        });
+        final router = _testRouter(
+          initialLocation: '${SetupMethodScreen.routePath}$parameters',
+        );
+        addTearDown(router.dispose);
+        await tester.pumpWidget(
+          _TestApp(
+            router: router,
+            progress: SetupProgressController(const FlutterSecureStorage()),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('tv-setup-destination')),
+          shouldResume ? findsOneWidget : findsNothing,
+        );
+        if (parameters == '?step=language') {
+          expect(find.byType(LanguageSelectionScreen), findsOneWidget);
+        } else if (!shouldResume) {
+          expect(find.byType(SetupMethodScreen), findsOneWidget);
+        }
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 
   for (final size in [const Size(360, 480), const Size(800, 320)]) {
     testWidgets('short-screen D-pad reveals each focused target at $size', (
@@ -37,12 +77,7 @@ void main() {
 
       void expectVisible(String key, String focus) {
         final target = find.byKey(ValueKey(key));
-        // IconButton adds unpainted touch padding around the focused Material.
-        // Verify the complete visible control, while keeping cards' full bounds.
-        final visibleTarget = key == 'setup-method-back'
-            ? find.descendant(of: target, matching: find.byType(Material)).first
-            : target;
-        final rect = tester.getRect(visibleTarget);
+        final rect = tester.getRect(target);
         expect(FocusManager.instance.primaryFocus?.debugLabel, focus);
         expect(
           rect.top,
@@ -106,7 +141,7 @@ void main() {
       await tester.pumpAndSettle();
 
       final back = find.byKey(const ValueKey('setup-method-back'));
-      final button = tester.widget<IconButton>(back);
+      final button = tester.widget<TetoBackButton>(back);
       expect(button.tooltip, 'Back');
       expect(button.focusNode?.debugLabel, 'setup-method.back');
       expect(button.onPressed, isNotNull);
@@ -410,41 +445,43 @@ void main() {
   });
 }
 
-GoRouter _testRouter() => GoRouter(
-  initialLocation: SetupMethodScreen.routePath,
-  routes: [
-    GoRoute(
-      path: SetupMethodScreen.routePath,
-      builder: (context, state) => SetupMethodScreen(
-        focusPhoneOnReady: state.uri.queryParameters['focus'] == 'phone',
-      ),
-    ),
-    GoRoute(
-      path: '/setup',
-      builder: (context, state) => Scaffold(
-        body: Center(
-          child: TextButton(
-            key: const ValueKey('tv-setup-back'),
-            onPressed: () => context.go('/setup/start?focus=tv'),
-            child: const SizedBox(key: ValueKey('tv-setup-destination')),
+GoRouter _testRouter({String initialLocation = SetupMethodScreen.routePath}) =>
+    GoRouter(
+      initialLocation: initialLocation,
+      routes: [
+        GoRoute(
+          path: SetupMethodScreen.routePath,
+          builder: (context, state) => SetupMethodScreen(
+            focusPhoneOnReady: state.uri.queryParameters['focus'] == 'phone',
+            startWithLanguage: state.uri.queryParameters['step'] == 'language',
           ),
         ),
-      ),
-    ),
-    GoRoute(
-      path: PhoneSetupScreen.routePath,
-      builder: (context, state) => Scaffold(
-        body: Center(
-          child: TextButton(
-            key: const ValueKey('phone-setup-back'),
-            onPressed: () => context.go('/setup/start?focus=phone'),
-            child: const SizedBox(key: ValueKey('phone-setup-destination')),
+        GoRoute(
+          path: '/setup',
+          builder: (context, state) => Scaffold(
+            body: Center(
+              child: TextButton(
+                key: const ValueKey('tv-setup-back'),
+                onPressed: () => context.go('/setup/start?focus=tv'),
+                child: const SizedBox(key: ValueKey('tv-setup-destination')),
+              ),
+            ),
           ),
         ),
-      ),
-    ),
-  ],
-);
+        GoRoute(
+          path: PhoneSetupScreen.routePath,
+          builder: (context, state) => Scaffold(
+            body: Center(
+              child: TextButton(
+                key: const ValueKey('phone-setup-back'),
+                onPressed: () => context.go('/setup/start?focus=phone'),
+                child: const SizedBox(key: ValueKey('phone-setup-destination')),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
 
 class _TestApp extends StatelessWidget {
   const _TestApp({required this.router, required this.progress});

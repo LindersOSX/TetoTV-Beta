@@ -3,6 +3,7 @@ import 'dart:math';
 
 import 'package:anime_tv/core/diagnostics/explicit_diagnostics_reporter.dart';
 import 'package:anime_tv/core/diagnostics/playback_performance_diagnostics.dart';
+import 'package:anime_tv/core/diagnostics/playback_session_diagnostics.dart';
 import 'package:anime_tv/core/diagnostics/ui_diagnostic_context.dart';
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
@@ -12,6 +13,74 @@ import 'package:flutter_test/flutter_test.dart';
 import 'support/playback_performance_fixture.dart';
 
 void main() {
+  test('an isolated extension exit cannot mark active playback as crashed', () {
+    final exit = DateTime.utc(2026, 11, 28, 8, 14, 49);
+    const sessionId = 'pbs-javaCrashSession12';
+    final snapshot = {
+      'diagnosticEvents': [
+        {
+          'timestamp': exit
+              .subtract(const Duration(seconds: 3))
+              .toIso8601String(),
+          'component': playbackSessionDiagnosticComponent,
+          'severity': 'info',
+          'context': {
+            'session_id': sessionId,
+            'sequence': 1,
+            'stage': 'source_selected',
+            'status': 'selected_by_user',
+          },
+        },
+      ],
+    };
+    Map<String, Object?> report(String processRole) =>
+        attachRecentCrashSummaries(snapshot, [
+          {
+            'occurred_at': exit.toIso8601String(),
+            'kind': 'java',
+            'stack': 'exit_context process_role=$processRole',
+          },
+        ], now: exit);
+
+    final worker = report('aniyomi_worker');
+    expect(
+      (worker['recentCrashSummaries']! as List).single['incidentSeverity'],
+      'high',
+    );
+    expect(
+      (worker['playbackSessions']! as List).single['finalOutcome'],
+      'in_progress',
+    );
+    final main = report('main');
+    expect(
+      (main['recentCrashSummaries']! as List).single['incidentSeverity'],
+      'critical',
+    );
+    expect(
+      (main['playbackSessions']! as List).single['finalReasonCode'],
+      'java_crash',
+    );
+  });
+
+  test(
+    'two-part Public version stays attributable in manual crash exports',
+    () {
+      final now = DateTime.utc(2026, 10, 3);
+      final payload = attachRecentCrashSummaries({}, [
+        {
+          'occurred_at': now.toIso8601String(),
+          'kind': 'anr',
+          'message': 'stall',
+          'app_version': '1.0',
+          'build_number': 410057,
+        },
+      ], now: now);
+      final summary = (payload['recentCrashSummaries']! as List).single as Map;
+      expect(summary['appVersion'], '1.0');
+      expect(summary['buildAttribution'], 'recorded');
+    },
+  );
+
   test(
     'local crash summaries retain original build with explicit unknown fallback',
     () {
@@ -373,6 +442,48 @@ void main() {
   });
 
   test(
+    'recent player release evidence survives a separately reduced event ring',
+    () {
+      final text = buildRedactedDiagnosticsText(
+        version: const AppVersionInfo(name: '2.0.78', code: 410055),
+        profile: _profile,
+        isTelevision: true,
+        generatedAt: DateTime.utc(2026, 10, 1),
+        diagnostics: {
+          'diagnosticEvents': [
+            for (var i = 0; i < 480; i++)
+              {'category': 'tracking-sync', 'message': 'event-$i'},
+            for (var i = 0; i < 20; i++)
+              {
+                'component': 'player-release',
+                'message': 'close-$i',
+                'context': {
+                  'stage': 'native_release_started',
+                  'token': 'private-credential',
+                },
+              },
+          ],
+        },
+      );
+      final decoded = jsonDecode(text) as Map;
+      final diagnostics = decoded['diagnostics'] as Map;
+      final history = diagnostics['playerReleaseHistory'] as List;
+      expect(history, hasLength(16));
+      expect((history.first as Map)['message'], 'close-19');
+      expect((history.last as Map)['message'], 'close-4');
+      expect(text, isNot(contains('private-credential')));
+      // Even a receiving service taking the first fifty general events has
+      // these bounded, separately redacted latest lifecycle events available.
+      expect(
+        (diagnostics['diagnosticEvents'] as List)
+            .take(50)
+            .every((event) => (event as Map)['category'] != 'player-release'),
+        isTrue,
+      );
+    },
+  );
+
+  test(
     'performance export keeps technical metrics without granting generic exemptions',
     () {
       final now = DateTime.utc(2026, 9, 4, 18);
@@ -527,15 +638,11 @@ void main() {
       expect(eventExport['droppedForExport'], 500 - events.length);
       expect(eventExport['selection'], 'newest-retained-events');
       final completeness = decoded['reportCompleteness'] as Map;
-      expect(
-        completeness['fullSanitizedCharacters'],
-        greaterThan(maximumExplicitDiagnosticsCharacters),
-      );
-      expect(completeness['reduced'], true);
-      expect(events, hasLength(50));
+      expect(completeness['reduced'], false);
+      expect(events, hasLength(500));
       expect(
         (events.first as Map)['message'],
-        startsWith('Playback diagnostic event 450 '),
+        startsWith('Playback diagnostic event 0 '),
       );
     },
   );

@@ -1,4 +1,6 @@
 import 'package:anime_tv/core/preferences/playback_audio_preference.dart';
+import 'package:anime_tv/core/preferences/caption_language.dart';
+import 'package:anime_tv/features/streaming/domain/release_audio_language.dart';
 import 'package:anime_tv/features/streaming/domain/stream_resolver.dart';
 
 bool releaseAdvertisesDualAudio(ReleaseCandidate release) {
@@ -31,6 +33,13 @@ PlaybackAudioPreference? releaseExplicitAudioPreference(
   }
 
   if (releaseAdvertisesDualAudio(release)) return null;
+  final languages = releaseAudioLanguages(release);
+  if (languages.length > 1) return null;
+  if (languages.isNotEmpty) {
+    return languages.contains('jpn')
+        ? PlaybackAudioPreference.sub
+        : PlaybackAudioPreference.dub;
+  }
   if (release.isDubbed) return PlaybackAudioPreference.dub;
 
   final normalized = release.releaseName
@@ -68,13 +77,20 @@ PlaybackAudioPreference preferredAudioPreferenceForRelease({
 }
 
 String releaseAudioPickerLabel(ReleaseCandidate release) {
+  final explicit = releaseExplicitAudioPreference(release);
+  if (explicit != null) {
+    return explicit == PlaybackAudioPreference.dub ? 'DUB' : 'SUB';
+  }
   if (release.audioIntent == ReleaseAudioIntent.multi ||
       releaseAdvertisesDualAudio(release)) {
     return 'SUB / DUB';
   }
-  return releaseExplicitAudioPreference(release) == PlaybackAudioPreference.dub
-      ? 'DUB'
-      : 'SUB';
+  final languages = releaseAudioLanguages(release);
+  if (languages.contains('jpn') &&
+      languages.any((language) => language != 'jpn')) {
+    return 'SUB / DUB';
+  }
+  return languages.isNotEmpty ? 'DUB' : 'SUB';
 }
 
 /// Whether a torrent can satisfy the requested playback style.
@@ -86,24 +102,37 @@ bool releaseSupportsAudioPreference(
   ReleaseCandidate release,
   PlaybackAudioPreference preference,
 ) {
+  final explicit = releaseExplicitAudioPreference(release);
+  if (explicit != null) return explicit == preference;
   final isMulti =
       release.audioIntent == ReleaseAudioIntent.multi ||
       releaseAdvertisesDualAudio(release);
   if (isMulti) return true;
-  return switch (preference) {
-    PlaybackAudioPreference.dub =>
-      release.audioIntent == ReleaseAudioIntent.dub || release.isDubbed,
-    PlaybackAudioPreference.sub =>
-      release.audioIntent == ReleaseAudioIntent.sub || !release.isDubbed,
-  };
+  final languages = releaseAudioLanguages(release);
+  if (languages.isNotEmpty) {
+    return preference == PlaybackAudioPreference.sub
+        ? languages.contains('jpn')
+        : languages.any((language) => language != 'jpn');
+  }
+  return preference == PlaybackAudioPreference.sub;
 }
 
 /// Lower values are preferred. This is used when optional filters must be
 /// relaxed after no matching cached release is available.
 int releaseAudioPreferenceRank(
   ReleaseCandidate release,
-  PlaybackAudioPreference preference,
-) {
+  PlaybackAudioPreference preference, {
+  String preferredLanguage = 'auto',
+}) {
+  final language = canonicalCaptionLanguageCode(preferredLanguage);
+  if (language.isNotEmpty) {
+    final reported = releaseAudioLanguages(release);
+    if (reported.contains(language)) return 0;
+    if (reported.isNotEmpty) return 4;
+    // Keep unknown/multi releases as fallback, but never assume they include
+    // English or Spanish simply because they are called dubbed/dual audio.
+    return 1 + releaseAudioPreferenceRank(release, preference);
+  }
   if (!releaseSupportsAudioPreference(release, preference)) return 2;
   final isMulti =
       release.audioIntent == ReleaseAudioIntent.multi ||
@@ -114,6 +143,19 @@ int releaseAudioPreferenceRank(
   }
   return 0;
 }
+
+// Ranking compares the same immutable candidate many times. Weak keys keep
+// parsed language evidence from becoming an unbounded search-history cache.
+final _releaseLanguages = Expando<Set<String>>();
+Set<String> releaseAudioLanguages(ReleaseCandidate release) =>
+    _releaseLanguages[release] ??= Set.unmodifiable({
+      for (final language
+          in release.audioLanguages.isNotEmpty
+              ? release.audioLanguages
+              : releaseAudioLanguagesFromLabel(release.releaseName))
+        if (canonicalCaptionLanguageCode(language).isNotEmpty)
+          canonicalCaptionLanguageCode(language),
+    });
 
 bool subtitlesEnabledForAudioPreference(
   ReleaseCandidate release,

@@ -1,4 +1,9 @@
+import 'package:anime_tv/core/widgets/teto_dialog.dart';
+import 'package:anime_tv/features/catalog/presentation/catalog_episode_count_label.dart';
 import 'dart:async';
+import 'package:anime_tv/core/desktop/desktop_shortcuts.dart';
+import 'package:anime_tv/core/layout/scroll_readiness.dart';
+import 'package:anime_tv/core/desktop/desktop_context_menu.dart';
 
 import 'package:anime_tv/core/localization/teto_localizations.dart';
 import 'package:anime_tv/core/preferences/title_language_preference.dart';
@@ -6,21 +11,32 @@ import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/core/layout/poster_card_geometry.dart';
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_ui_tokens.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/core/tv/tv_shelf_focus.dart';
 import 'package:anime_tv/core/widgets/network_artwork.dart';
-import 'package:anime_tv/core/widgets/release_highlights.dart';
+import 'package:anime_tv/core/widgets/icon_label_alignment.dart';
+import 'package:anime_tv/core/widgets/teto_artwork_scrim.dart';
+import 'package:anime_tv/core/widgets/teto_browse_status.dart';
 import 'package:anime_tv/core/widgets/poster_metadata_overlay.dart';
 import 'package:anime_tv/core/storage/storage_providers.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:anime_tv/features/catalog/application/catalog_providers.dart';
+import 'package:anime_tv/features/catalog/application/latest_releases_provider.dart';
+import 'package:anime_tv/features/home/application/home_releases_provider.dart';
+import 'package:anime_tv/features/home/presentation/home_release_mode_picker.dart';
+import 'package:anime_tv/features/settings/application/home_release_preferences_controller.dart';
+import 'package:anime_tv/features/catalog/domain/latest_release.dart';
+import 'package:anime_tv/features/catalog/presentation/latest_release_labels.dart';
 import 'package:anime_tv/features/catalog/presentation/localized_anime_title.dart';
+import 'package:anime_tv/features/catalog/presentation/poster_audio_badge.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
 import 'package:anime_tv/features/home/application/top_navigation_availability.dart';
 import 'package:anime_tv/features/settings/application/display_preferences_controller.dart';
 import 'package:anime_tv/features/settings/application/settings_preferences_controller.dart';
 import 'package:anime_tv/features/settings/application/setup_progress_controller.dart';
-import 'package:anime_tv/features/settings/application/app_update_controller.dart';
+import 'package:anime_tv/features/settings/presentation/setup_extensions_screen.dart';
+import 'package:anime_tv/features/home/application/tracker_watching_shelf_provider.dart';
 import 'package:anime_tv/features/settings/application/home_shelf_preferences_controller.dart';
 import 'package:anime_tv/features/settings/application/local_profiles_controller.dart';
 import 'package:anime_tv/features/settings/application/tracking_accounts_controller.dart';
@@ -30,6 +46,7 @@ import 'package:anime_tv/features/tracking/application/tracking_home_provider.da
 import 'package:anime_tv/features/tracking/application/my_list_controller.dart';
 import 'package:anime_tv/features/tracking/domain/tracking_repository.dart';
 import 'package:anime_tv/features/tracking/presentation/catalog_tracking_action.dart';
+import 'package:anime_tv/features/tracking/presentation/anime_tracking_editor_dialog.dart';
 import 'package:anime_tv/features/tracking/presentation/tracking_status_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -46,6 +63,8 @@ class HomeScreen extends ConsumerStatefulWidget {
 }
 
 class _HomeScreenState extends ConsumerState<HomeScreen> {
+  bool _openingTrackerItem = false;
+  bool _managingShelfItem = false;
   static const _connectTracking = [
     _ShelfItem(
       'Connect your tracker',
@@ -57,10 +76,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   final _heroFocus = FocusNode(debugLabel: 'home.watch-now');
   final _heroMyListFocus = FocusNode(debugLabel: 'home.hero-my-list');
   final _homeNavFocus = FocusNode(debugLabel: 'home.navigation.home');
-  final _searchFocus = FocusNode(debugLabel: 'home.header-search');
   final _notificationFocus = FocusNode(debugLabel: 'home.notifications');
   final _profileFocus = FocusNode(debugLabel: 'home.profile-switcher');
-  final _homeSearchController = TextEditingController();
+  final _seasonalRetryFocus = FocusNode(
+    debugLabel: 'home.recently-released.retry',
+  );
+  final _releaseModeFocus = FocusNode(debugLabel: 'home.latest-releases.mode');
   final _scrollController = ScrollController();
   final _verticalRepeatGate = TvDirectionalRepeatGate(
     repeatInterval: const Duration(milliseconds: 92),
@@ -70,13 +91,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       shelf: GlobalKey<_MediaShelfState>(debugLabel: 'home.${shelf.name}'),
   };
   bool _catalogFocusSettled = false;
+  bool _latestNoticeVisible = false;
   bool _hasVisibleNavigationAction = true;
   Timer? _heroTimer;
   int _heroIndex = 0;
   DateTime? _lastHomeActivation;
   bool _homeRefreshInProgress = false;
   bool _headerVisibleAtTop = true;
-  bool _suppressNextNavigationHeroRestore = false;
   bool _sponsoredHeroRestoreInFlight = false;
   bool? _lastUseSideNavigation;
   bool _lastContentWasHero = true;
@@ -91,15 +112,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     _scrollController.addListener(_handleHomeScroll);
     _heroTimer = Timer.periodic(const Duration(seconds: 8), (_) {
       if (!mounted) return;
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      if ((lifecycle != null && lifecycle != AppLifecycleState.resumed) ||
+          ModalRoute.of(context)?.isCurrent == false) {
+        return;
+      }
       final count = ref.read(trendingAnimeProvider).valueOrNull?.take(5).length;
       if (count == null || count < 2) return;
-      final items = ref.read(trendingAnimeProvider).valueOrNull!;
       final nextIndex = ((_heroIndex % count) + 1) % count;
-      final nextArtwork =
-          items[nextIndex].bannerImageUrl ?? items[nextIndex].coverImageUrl;
-      if (nextArtwork != null && nextArtwork.isNotEmpty) {
-        NetworkArtwork.precache(context, nextArtwork, cacheWidth: 1280);
-      }
       setState(() => _heroIndex = nextIndex);
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -109,12 +129,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       } else if ((ref.read(isTelevisionProvider) ||
               MediaQuery.sizeOf(context).width >
                   MediaQuery.sizeOf(context).height) &&
-          _searchFocus.context != null) {
-        // Side-rail layouts open at Search, including TV devices whose Android
-        // firmware reports a generic landscape device class. Focusing the
-        // control only highlights it; the keyboard still opens on activation.
+          _notificationFocus.context != null) {
+        // Keep a visible header target after removing its Search shortcut.
         // Down restores the remembered featured/shelf content focus.
-        _searchFocus.requestFocus();
+        _notificationFocus.requestFocus();
       } else {
         _focusHero();
       }
@@ -129,32 +147,17 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final setup = ref.read(setupProgressProvider.notifier);
     await setup.load();
     if (!mounted) return;
+    if (ref.read(setupProgressProvider).extensionInstallPending) {
+      await context.push(SetupExtensionsScreen.routePath);
+      return;
+    }
     if (!ref.read(setupProgressProvider).completed) {
       await context.push('/setup/start');
       if (!mounted) return;
     }
     final landingRoute = preferences.takeInitialLandingRoute();
-    // A release check can take tens of seconds on a slow or offline TV. Start
-    // it in the background so the configured landing page is never held behind
-    // network I/O. `_checkForUpdates` already stops UI work after disposal.
-    unawaited(_checkForUpdates());
+    // App-wide update prompts also work on a custom initial landing page.
     if (landingRoute != null && mounted) context.go(landingRoute);
-  }
-
-  Future<void> _checkForUpdates() async {
-    final updater = ref.read(appUpdateControllerProvider.notifier);
-    // Automatic checks may download a verified update in the background, but
-    // opening Android's installer without an explicit user action is jarring
-    // and gives the user no chance to read what changed. The Home notification
-    // bell surfaces the downloaded release and lets the user choose Install.
-    await updater.checkForUpdates(automatic: true, launchInstaller: false);
-    if (!mounted) return;
-    final notes = await updater.takeInstalledReleaseNotes();
-    if (!mounted || notes == null) return;
-    await showDialog<void>(
-      context: context,
-      builder: (context) => ReleaseHighlightsDialog(notes: notes),
-    );
   }
 
   void _focusHero({bool resetScroll = true}) {
@@ -167,7 +170,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     } else {
       _focusNavigationChrome();
     }
-    if (resetScroll && _scrollController.hasClients) {
+    if (resetScroll && scrollControllerIsReady(_scrollController)) {
       _scrollController.jumpTo(0);
     }
   }
@@ -175,8 +178,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   void _focusNavigationChrome() {
     if (_hasVisibleNavigationAction && _homeNavFocus.context != null) {
       _homeNavFocus.requestFocus();
-    } else if (_searchFocus.context != null) {
-      _searchFocus.requestFocus();
     } else if (_notificationFocus.context != null) {
       _notificationFocus.requestFocus();
     } else if (_profileFocus.context != null) {
@@ -187,20 +188,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   void _handleHomeScroll() {
-    if (!mounted || !_scrollController.hasClients) return;
+    if (!mounted || !scrollControllerIsReady(_scrollController)) return;
     final visibleAtTop = _scrollController.offset <= .5;
     if (visibleAtTop == _headerVisibleAtTop) return;
     if (!visibleAtTop &&
-        (_searchFocus.hasFocus ||
-            _notificationFocus.hasFocus ||
-            _profileFocus.hasFocus)) {
+        (_notificationFocus.hasFocus || _profileFocus.hasFocus)) {
       if (_hasVisibleNavigationAction && _homeNavFocus.context != null) {
-        // A pointer/remote scroll can hide the fixed header while Search or
-        // Profile still owns focus. Move focus somewhere visible without
-        // treating that synthetic transfer like an intentional rail visit;
-        // otherwise the rail focus callback immediately scrolls back to the
-        // hero and makes lower shelf cards impossible to interact with.
-        _suppressNextNavigationHeroRestore = true;
+        // A pointer/remote scroll can hide the fixed header while its bell or
+        // profile still owns focus. Move focus to the visible rail and retain
+        // the current Home viewport.
         _homeNavFocus.requestFocus();
       } else {
         unawaited(_revealAndFocusHeader());
@@ -210,7 +206,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   Future<void> _revealAndFocusHeader() async {
-    if (!_scrollController.hasClients) return;
+    if (!scrollControllerIsReady(_scrollController)) return;
     await _scrollController.animateTo(
       0,
       duration: const Duration(milliseconds: 170),
@@ -219,22 +215,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (!mounted) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      if (_searchFocus.context != null) {
-        _searchFocus.requestFocus();
-      } else if (_notificationFocus.context != null) {
+      if (_notificationFocus.context != null) {
         _notificationFocus.requestFocus();
       } else if (_profileFocus.context != null) {
         _profileFocus.requestFocus();
       }
     });
-  }
-
-  void _submitHeaderSearch(String value) {
-    final query = value.trim();
-    if (query.length < 2) return;
-    context.push(
-      Uri(path: '/search', queryParameters: {'q': query}).toString(),
-    );
   }
 
   KeyEventResult _handleHeaderProfileKey(FocusNode _, KeyEvent event) {
@@ -249,8 +235,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       if (key == LogicalKeyboardKey.arrowLeft) {
         if (_notificationFocus.context != null) {
           _notificationFocus.requestFocus();
-        } else if (_searchFocus.context != null) {
-          _searchFocus.requestFocus();
+        } else {
+          _focusNavigationChrome();
         }
       } else if (key == LogicalKeyboardKey.arrowDown) {
         _restoreContentFocus();
@@ -269,7 +255,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (!directional) return KeyEventResult.ignored;
     if (event is KeyDownEvent || event is KeyRepeatEvent) {
       if (key == LogicalKeyboardKey.arrowLeft) {
-        if (_searchFocus.context != null) _searchFocus.requestFocus();
+        _focusNavigationChrome();
       } else if (key == LogicalKeyboardKey.arrowRight) {
         if (_profileFocus.context != null) _profileFocus.requestFocus();
       } else if (key == LogicalKeyboardKey.arrowDown) {
@@ -301,8 +287,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (!directional) return KeyEventResult.ignored;
     if (event is KeyDownEvent || event is KeyRepeatEvent) {
       if (key == LogicalKeyboardKey.arrowUp) {
-        if (_searchFocus.context != null) {
-          _searchFocus.requestFocus();
+        if (_notificationFocus.context != null) {
+          _notificationFocus.requestFocus();
         } else if (_profileFocus.context != null) {
           _profileFocus.requestFocus();
         } else {
@@ -330,7 +316,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   Future<void> _restoreSponsoredHero() async {
     if (!mounted ||
         !ref.read(settingsPreferencesProvider).showHero ||
-        !_scrollController.hasClients ||
+        !scrollControllerIsReady(_scrollController) ||
         _scrollController.offset <= .5 ||
         _sponsoredHeroRestoreInFlight) {
       return;
@@ -359,9 +345,29 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   void _focusShelf(HomeShelf shelf, {int? preferredColumn}) {
     if (!mounted) return;
+    if (shelf == HomeShelf.recentlyReleased &&
+        _latestNoticeVisible &&
+        _seasonalRetryFocus.context?.mounted == true) {
+      _seasonalRetryFocus.requestFocus();
+      unawaited(
+        Scrollable.ensureVisible(
+          _seasonalRetryFocus.context!,
+          alignment: .62,
+          duration: const Duration(milliseconds: 190),
+        ),
+      );
+      return;
+    }
     final key = _shelfKeys[shelf];
     final state = key?.currentState;
     if (state == null || !state.requestFocus(preferredIndex: preferredColumn)) {
+      if (shelf == HomeShelf.recentlyReleased &&
+          _releaseModeFocus.context?.mounted == true) {
+        _releaseModeFocus.requestFocus();
+        unawaited(
+          Scrollable.ensureVisible(_releaseModeFocus.context!, alignment: .62),
+        );
+      }
       return;
     }
     final rowContext = key?.currentContext;
@@ -433,7 +439,39 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   Future<void> _openShelfItem(HomeShelf shelf, _ShelfItem item) async {
+    if (item.trackerProgress != null) {
+      if (_openingTrackerItem) return;
+      _openingTrackerItem = true;
+      try {
+        final id =
+            item.animeId ??
+            (item.malMediaId == null
+                ? null
+                : await ref.read(
+                    trackerWatchingAniListIdProvider(item.malMediaId!).future,
+                  ));
+        if (!mounted) return;
+        await context.push(
+          id == null
+              ? Uri(
+                  path: '/search',
+                  queryParameters: {'q': item.title},
+                ).toString()
+              : Uri(
+                  path: '/anime/$id',
+                  queryParameters: {
+                    'trackerProgress': '${item.trackerProgress}',
+                  },
+                ).toString(),
+        );
+      } finally {
+        _openingTrackerItem = false;
+        if (mounted) _focusShelf(shelf);
+      }
+      return;
+    }
     final route =
+        item.release?.sourceRoute ??
         item.route ??
         (item.animeId == null
             ? Uri(
@@ -462,7 +500,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     _lastHomeActivation = now;
     if (previous == null ||
         now.difference(previous) > const Duration(milliseconds: 650)) {
-      if (_scrollController.hasClients) {
+      if (scrollControllerIsReady(_scrollController)) {
         unawaited(
           _scrollController.animateTo(
             0,
@@ -482,7 +520,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     _homeRefreshInProgress = true;
     ref.invalidate(trendingAnimeProvider);
     ref.invalidate(seasonalAnimeProvider);
+    ref.invalidate(latestReleasesProvider);
+    ref.invalidate(homeReleasesProvider);
+    ref.invalidate(homeReleaseTasteProvider);
+    ref.invalidate(latestReleaseListIdsProvider);
     ref.invalidate(trackingHomeProvider);
+    ref.invalidate(trackingListProvider);
     ref.invalidate(recentPlaybackProvider);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -494,6 +537,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       await Future.wait([
         ref.read(trendingAnimeProvider.future),
         ref.read(seasonalAnimeProvider.future),
+        if (ref
+            .read(homeShelfPreferencesProvider)
+            .contains(HomeShelf.recentlyReleased))
+          ref.read(homeReleasesProvider.future),
         ref.read(trackingHomeProvider.future),
         ref.read(recentPlaybackProvider.future),
       ]);
@@ -522,7 +569,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   Future<void> _removeFromLocalHistory(_ShelfItem item) async {
     final mediaId = item.historyMediaId ?? item.animeId;
     if (mediaId == null) return;
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showTetoDialog<bool>(
       context: context,
       barrierDismissible: true,
       builder: (context) => AlertDialog(
@@ -568,41 +615,95 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   Future<void> _manageShelfItem(_ShelfItem item) async {
-    final action = await showDialog<Object>(
-      context: context,
-      barrierDismissible: true,
-      builder: (dialogContext) => _HomeShowActionsDialog(item: item),
-    );
-    if (!mounted || action == null) return;
-    if (action == _HomeShowAction.removeLocal) {
-      await _removeFromLocalHistory(item);
-      return;
+    if (_managingShelfItem) return;
+    _managingShelfItem = true;
+    try {
+      _HomeShowAction? action;
+      var allStatuses = false;
+      await showAnimeTrackingEditor(
+        context: context,
+        title: item.title,
+        ids: item.trackingIds,
+        onAllStatuses:
+            item.trackingIds.anilistId != null || item.trackingItems.isNotEmpty
+            ? () => allStatuses = true
+            : null,
+        actions: [
+          AnimeTrackingEditorAction(
+            label: 'Open show',
+            icon: Icons.open_in_new_rounded,
+            onSelected: () => action = _HomeShowAction.open,
+          ),
+          if (item.sourceUrl != null)
+            AnimeTrackingEditorAction(
+              label: 'View on SIMKL',
+              icon: Icons.public_rounded,
+              onSelected: () => action = _HomeShowAction.viewSource,
+            ),
+          if (item.historyMediaId != null)
+            AnimeTrackingEditorAction(
+              label: 'Remove locally',
+              icon: Icons.history_rounded,
+              onSelected: () => action = _HomeShowAction.removeLocal,
+            ),
+        ],
+      );
+      if (!mounted) return;
+      if (allStatuses) {
+        await _manageShelfStatusOnAll(item);
+      } else if (action == _HomeShowAction.removeLocal) {
+        await _removeFromLocalHistory(item);
+      } else if (action == _HomeShowAction.open) {
+        await _openShelfItem(_lastFocusedShelf ?? HomeShelf.tracking, item);
+      } else if (action == _HomeShowAction.viewSource &&
+          item.sourceUrl != null) {
+        await _openSimklSource(item.sourceUrl!);
+      }
+    } finally {
+      _managingShelfItem = false;
+      if (mounted) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _restoreContentFocus();
+        });
+      }
     }
-    if (action == _HomeShowAction.open) {
-      final route =
-          item.route ??
-          (item.animeId == null
-              ? Uri(
-                  path: '/search',
-                  queryParameters: {'q': item.title},
-                ).toString()
-              : '/anime/${item.animeId}');
-      if (mounted) await context.push(route);
-      return;
-    }
-    if (action == _HomeShowAction.viewSource && item.sourceUrl != null) {
-      await _openSimklSource(item.sourceUrl!);
-      return;
-    }
-    if (action is! TrackingListStatus) return;
+  }
 
-    if (item.animeId == null && item.trackingItems.isNotEmpty) {
+  Future<void> _manageShelfStatusOnAll(_ShelfItem item) async {
+    final animeId = item.trackingIds.anilistId;
+    if (animeId != null) {
+      await manageCatalogTrackingStatusOnAll(
+        context: context,
+        ref: ref,
+        anime: AnimeSummary(
+          id: animeId,
+          idMal: item.trackingIds.malId,
+          title: item.title,
+          description: '',
+          episodes: null,
+          score: null,
+        ),
+      );
+      return;
+    }
+    if (item.trackingItems.isNotEmpty) {
+      final selection = await showTrackingStatusPicker(
+        context,
+        title: item.title,
+        current: item.trackingItems.first.tracked.status,
+      );
+      if (!mounted || selection == null) return;
       var failures = 0;
       for (final tracked in item.trackingItems) {
         try {
-          await ref
-              .read(trackingStatusControllerProvider.notifier)
-              .update(tracked, action);
+          final controller = ref.read(
+            trackingStatusControllerProvider.notifier,
+          );
+          if (selection.remove) {
+            await controller.remove(tracked);
+          } else {
+            await controller.update(tracked, selection.status!);
+          }
         } catch (_) {
           failures++;
         }
@@ -613,54 +714,22 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         SnackBar(
           content: Text(
             failures == 0
-                ? context.tr("{value1} moved to {value2}.", {
-                    'value1': item.title,
-                    'value2': action.displayName,
-                  })
-                : 'Updated ${item.trackingItems.length - failures} of '
-                      '${item.trackingItems.length} connected lists.',
+                ? selection.remove
+                      ? context.tr('{value1} removed from {value2}.', {
+                          'value1': item.title,
+                          'value2': item.trackingItems
+                              .map((entry) => entry.provider.displayName)
+                              .join(', '),
+                        })
+                      : context.tr('{value1} moved to {value2}.', {
+                          'value1': item.title,
+                          'value2': context.tr(selection.status!.displayName),
+                        })
+                : context.tr('Could not update this show. Try again.'),
           ),
           backgroundColor: failures == 0
               ? context.appPalette.accent
               : const Color(0xFF7D1E32),
-        ),
-      );
-      return;
-    }
-    if (item.animeId == null) return;
-
-    try {
-      final result = await ref
-          .read(trackingStatusControllerProvider.notifier)
-          .updateCatalogStatus(
-            anilistId: item.animeId!,
-            malId: item.malMediaId,
-            status: action,
-          );
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            result.isPartial
-                ? '${item.title} updated on ${result.updatedProviderNames}; '
-                      'one linked tracker could not be updated.'
-                : '${item.title} moved to ${action.displayName} on '
-                      '${result.updatedProviderNames}.',
-          ),
-          backgroundColor: result.isPartial
-              ? const Color(0xFF7D1E32)
-              : context.appPalette.accent,
-        ),
-      );
-    } catch (error) {
-      if (!mounted) return;
-      final message = error is StateError
-          ? error.message.toString()
-          : 'Could not update this show. Try again.';
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(context.tr(message)),
-          backgroundColor: const Color(0xFF7D1E32),
         ),
       );
     }
@@ -693,10 +762,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     _heroFocus.dispose();
     _heroMyListFocus.dispose();
     _homeNavFocus.dispose();
-    _searchFocus.dispose();
     _notificationFocus.dispose();
     _profileFocus.dispose();
-    _homeSearchController.dispose();
+    _seasonalRetryFocus.dispose();
+    _releaseModeFocus.dispose();
     _verticalRepeatGate.reset();
     _scrollController.dispose();
     _heroTimer?.cancel();
@@ -705,6 +774,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(windowsNavigationFocusRequestProvider, (_, _) {
+      if (_homeNavFocus.context?.mounted == true &&
+          _homeNavFocus.canRequestFocus) {
+        _homeNavFocus.requestFocus();
+      }
+    });
     ref.listen(trendingAnimeProvider, (_, next) {
       if (!_catalogFocusSettled && next.valueOrNull?.isNotEmpty == true) {
         _catalogFocusSettled = true;
@@ -729,6 +804,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final localHistory = ref.watch(recentPlaybackProvider).valueOrNull;
     final titlePreference = ref.watch(titleLanguagePreferenceProvider);
     final enabledShelves = ref.watch(homeShelfPreferencesProvider);
+    final latestAsync = enabledShelves.contains(HomeShelf.recentlyReleased)
+        ? ref.watch(homeReleasesProvider)
+        : null;
+    final releaseMode = ref.watch(homeReleaseModeProvider);
+    final latestResult = latestAsync?.valueOrNull?.mode == releaseMode
+        ? latestAsync?.valueOrNull
+        : null;
+    final trackerWatching = enabledShelves.contains(HomeShelf.trackerWatching)
+        ? ref.watch(trackerWatchingShelfProvider)
+        : null;
     final shelfOrder = ref.watch(homeShelfOrderProvider);
     final preferences = ref.watch(settingsPreferencesProvider);
     final accounts = ref.watch(trackingAccountsControllerProvider);
@@ -744,11 +829,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         ? 0
         : _heroIndex % heroItems.length;
     final hero = heroItems.isEmpty ? null : heroItems[activeHeroIndex];
-    final seasonalItems = seasonal == null || seasonal.isEmpty
-        ? const <_ShelfItem>[]
-        : seasonal
-              .map((anime) => _ShelfItem.fromAnime(anime, titlePreference))
-              .toList(growable: false);
+    final latestItems =
+        latestResult?.items
+            .take(20)
+            .map(
+              (release) =>
+                  _ShelfItem.fromAnime(release.anime, titlePreference).copyWith(
+                    subtitle: latestReleaseTimeLabel(context, release),
+                    release: release,
+                  ),
+            )
+            .toList(growable: false) ??
+        const <_ShelfItem>[];
     final trendingItems = trending
         ?.skip(1)
         .map((anime) => _ShelfItem.fromAnime(anime, titlePreference))
@@ -799,26 +891,89 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             _HomeShelfRow(shelf: shelf, items: watchingItems, landscape: true),
           );
           break;
+        case HomeShelf.trackerWatching:
+          if (trackerWatching?.isLoading == true) {
+            shelfRows.add(
+              _HomeShelfRow(shelf: shelf, items: const [], loading: true),
+            );
+          } else if (trackerWatching?.valueOrNull?.isNotEmpty == true) {
+            shelfRows.add(
+              _HomeShelfRow(
+                shelf: shelf,
+                landscape: true,
+                items: [
+                  for (final entry in trackerWatching!.valueOrNull!)
+                    _ShelfItem.fromTrackerWatching(entry, titlePreference),
+                ],
+              ),
+            );
+          }
+          break;
         case HomeShelf.history:
           if (historyItems != null && historyItems.isNotEmpty) {
             shelfRows.add(_HomeShelfRow(shelf: shelf, items: historyItems));
           }
           break;
         case HomeShelf.recentlyReleased:
-          if (seasonalAsync.isLoading) {
+          if (latestAsync?.isLoading == true && latestItems.isEmpty) {
             shelfRows.add(
               _HomeShelfRow(shelf: shelf, items: const [], loading: true),
             );
-          } else if (seasonalItems.isNotEmpty) {
-            shelfRows.add(_HomeShelfRow(shelf: shelf, items: seasonalItems));
+          } else if (latestItems.isNotEmpty) {
+            shelfRows.add(_HomeShelfRow(shelf: shelf, items: latestItems));
           } else {
             shelfRows.add(
               _HomeShelfRow(
                 shelf: shelf,
                 items: const [],
-                emptyMessage: seasonalAsync.hasError
-                    ? 'Recently released titles are temporarily unavailable.'
-                    : 'No recently released titles are available yet.',
+                emptyMessage: latestAsync?.hasError == true
+                    ? 'Latest releases are temporarily unavailable'
+                    : switch (latestResult?.notice) {
+                        HomeReleaseNotice.connectTracker =>
+                          'Link an anime tracker to see releases from your lists.',
+                        HomeReleaseNotice.buildTaste =>
+                          'Watch a few shows or add titles to your lists to get suggestions.',
+                        HomeReleaseNotice.partial =>
+                          'Some personalization data could not refresh.',
+                        _ =>
+                          releaseMode == HomeReleaseMode.myLists
+                              ? 'No recent releases from your lists.'
+                              : releaseMode == HomeReleaseMode.suggestions
+                              ? 'No similar recent releases found. Try All releases.'
+                              : 'No recent releases',
+                      },
+                emptyActionLabel:
+                    latestAsync?.hasError == true ||
+                        latestResult?.notice == HomeReleaseNotice.partial
+                    ? 'Retry'
+                    : latestResult?.notice == HomeReleaseNotice.connectTracker
+                    ? 'Link accounts'
+                    : releaseMode == HomeReleaseMode.suggestions
+                    ? 'All releases'
+                    : 'View all',
+                onRetry:
+                    latestAsync?.hasError == true ||
+                        latestResult?.notice == HomeReleaseNotice.partial
+                    ? () {
+                        ref.invalidate(latestReleasesProvider);
+                        ref.invalidate(homeReleasesProvider);
+                        ref.invalidate(homeReleaseTasteProvider);
+                        ref.invalidate(latestReleaseListIdsProvider);
+                        ref.invalidate(trackingListProvider);
+                        // The retry row is replaced by loading placeholders.
+                        // Keep the remote on a surviving control while it loads.
+                        _focusHero(resetScroll: false);
+                      }
+                    : () => unawaited(
+                        context.push(
+                          latestResult?.notice ==
+                                  HomeReleaseNotice.connectTracker
+                              ? '/settings/accounts'
+                              : releaseMode == HomeReleaseMode.myLists
+                              ? '/latest-releases?myList=true'
+                              : '/latest-releases',
+                        ),
+                      ),
               ),
             );
           }
@@ -847,8 +1002,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }
 
     final focusableRows = shelfRows
-        .where((row) => !row.loading && row.items.isNotEmpty)
+        .where(
+          (row) =>
+              row.shelf == HomeShelf.recentlyReleased ||
+              (!row.loading && (row.items.isNotEmpty || row.onRetry != null)),
+        )
         .toList(growable: false);
+    _latestNoticeVisible = shelfRows.any(
+      (row) =>
+          row.shelf == HomeShelf.recentlyReleased && row.emptyMessage != null,
+    );
     _focusableShelfOrder = focusableRows
         .map((row) => row.shelf)
         .toList(growable: false);
@@ -881,29 +1044,61 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }
     _lastUseSideNavigation = useSideNavigation;
     if (useSideNavigation) {
-      final settingsInProfileMenu =
-          (accounts.profiles.isNotEmpty ||
-              localProfiles.activeProfile != null) &&
-          !accounts.isLoading &&
-          preferences.settingsEntryPlacement ==
-              SettingsEntryPlacement.profileMenu;
-      _hasVisibleNavigationAction = runtimeTopNavigationOrder(preferences).any(
-        (destination) =>
-            destination != TopNavigationDestination.settings ||
-            !settingsInProfileMenu,
-      );
+      _hasVisibleNavigationAction =
+          runtimeTopNavigationOrder(preferences).isNotEmpty ||
+          (accounts.profiles.isEmpty && localProfiles.activeProfile == null);
     } else {
       _hasVisibleNavigationAction = true;
     }
     final railMetrics = isPhoneLandscape
-        ? phoneLandscapeNavigationRailMetrics(preferences.navigationChromeSize)
-        : homeNavigationRailMetrics(preferences.navigationChromeSize);
+        ? phoneLandscapeNavigationRailMetrics(
+            preferences.navigationChromeSize,
+            scale: preferences.navigationChromeScale,
+          )
+        : homeNavigationRailMetrics(
+            preferences.navigationChromeSize,
+            scale: preferences.navigationChromeScale,
+          );
     final railWidth = railMetrics.width;
     final heroHeight = isPhoneLandscape
         ? (screenSize.height * .82).clamp(280.0, 360.0)
         : (screenSize.height * .48).clamp(300.0, 440.0);
 
     List<Widget> buildShelves({required bool tvNavigation}) {
+      Widget? releaseControl(_HomeShelfRow row) =>
+          row.shelf != HomeShelf.recentlyReleased
+          ? null
+          : HomeReleaseModeButton(
+              key: const ValueKey('home-latest-mode'),
+              mode: releaseMode,
+              focusNode: _releaseModeFocus,
+              onChanged: (mode) => unawaited(
+                ref.read(homeReleaseModeProvider.notifier).setMode(mode),
+              ),
+              onFocusChanged: (focused) {
+                if (focused) _rememberShelfFocus(row.shelf, 0);
+              },
+              onKeyEvent: (_, event) {
+                if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+                  if (event is KeyDownEvent) _focusShelf(row.shelf);
+                  return KeyEventResult.handled;
+                }
+                if (event.logicalKey == LogicalKeyboardKey.arrowLeft &&
+                    tvNavigation) {
+                  if (event is KeyDownEvent) _focusNavigationChrome();
+                  return KeyEventResult.handled;
+                }
+                if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
+                  return KeyEventResult.ignored;
+                }
+                return _handleShelfVerticalKey(
+                  event,
+                  rowIndex: _focusableShelfOrder.indexOf(row.shelf),
+                  column: 0,
+                  showHero: preferences.showHero,
+                );
+              },
+            );
       return [
         for (final row in shelfRows)
           Padding(
@@ -920,22 +1115,72 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     title: row.shelf.displayName,
                     preferences: preferences,
                     modernPosterSizing: tvNavigation,
+                    headerAction: releaseControl(row),
                   )
                 : row.emptyMessage != null
                 ? _MediaShelfNotice(
                     title: row.shelf.displayName,
                     message: row.emptyMessage!,
+                    headerAction: releaseControl(row),
                     preferences: preferences,
+                    onRetry: row.onRetry,
+                    actionLabel: row.emptyActionLabel,
+                    retryFocusNode: _seasonalRetryFocus,
+                    onFocusChanged: (focused) {
+                      if (focused) _rememberShelfFocus(row.shelf, 0);
+                    },
+                    onKeyEvent: (_, event) {
+                      if (row.shelf == HomeShelf.recentlyReleased &&
+                          event.logicalKey == LogicalKeyboardKey.arrowUp) {
+                        if (event is KeyDownEvent) {
+                          _releaseModeFocus.requestFocus();
+                        }
+                        return KeyEventResult.handled;
+                      }
+                      if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+                        if (event is KeyDownEvent) _focusNavigationChrome();
+                        return KeyEventResult.handled;
+                      }
+                      return _handleShelfVerticalKey(
+                        event,
+                        rowIndex: _focusableShelfOrder.indexOf(row.shelf),
+                        column: 0,
+                        showHero: preferences.showHero,
+                      );
+                    },
                   )
                 : _MediaShelf(
                     key: _shelfKeys[row.shelf],
                     title: row.shelf.displayName,
                     items: row.items,
+                    headerAction: releaseControl(row),
+                    headerFocusNode: row.shelf == HomeShelf.recentlyReleased
+                        ? _releaseModeFocus
+                        : null,
+                    viewAllLabel:
+                        row.shelf == HomeShelf.recentlyReleased &&
+                            releaseMode == HomeReleaseMode.suggestions
+                        ? 'All releases'
+                        : 'View all',
+                    headerNotice:
+                        row.shelf == HomeShelf.recentlyReleased &&
+                            latestResult?.notice == HomeReleaseNotice.partial
+                        ? 'Some personalization data could not refresh.'
+                        : null,
                     preferences: preferences,
                     landscape: row.landscape,
                     modernPosterSizing: tvNavigation,
                     onManage: _manageShelfItem,
                     onOpen: (item) => _openShelfItem(row.shelf, item),
+                    onViewAll: row.shelf == HomeShelf.recentlyReleased
+                        ? () async {
+                            await context.push(
+                              releaseMode == HomeReleaseMode.myLists
+                                  ? '/latest-releases?myList=true'
+                                  : '/latest-releases',
+                            );
+                          }
+                        : null,
                     onFocused: (column) =>
                         _rememberShelfFocus(row.shelf, column),
                     onLeftEdge: tvNavigation ? _focusNavigationChrome : null,
@@ -953,7 +1198,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final heroRoute = hero == null ? '/search?q=Frieren' : '/anime/${hero.id}';
     final heroPanel = _HeroPanel(
       anime: hero,
-      isTelevision: isTelevision,
+      isTelevision: isTelevision || isPhoneLandscape,
       isLoading: trendingAsync.isLoading,
       focusNode: _heroFocus,
       myListFocusNode: _heroMyListFocus,
@@ -985,23 +1230,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       ),
       child: HomeTopRightHeader(
         preferences: preferences,
-        searchFocusNode: _searchFocus,
-        searchController: _homeSearchController,
         notificationFocusNode: _notificationFocus,
         profileFocusNode: _profileFocus,
-        onSearchSubmitted: _submitHeaderSearch,
-        onSearchExitLeft: _focusNavigationChrome,
-        onSearchExitRight: () {
-          if (_notificationFocus.context != null) {
-            _notificationFocus.requestFocus();
-          }
-        },
-        onSearchExitDown: _restoreContentFocus,
         onProfileKeyEvent: _handleHeaderProfileKey,
         onNotificationKeyEvent: _handleHeaderNotificationKey,
-        onSearchFocusChanged: (focused) {
-          if (focused) unawaited(_restoreSponsoredHero());
-        },
         onProfileFocusChanged: (focused) {
           if (focused) unawaited(_restoreSponsoredHero());
         },
@@ -1030,7 +1262,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      if (isPhoneLandscape) phoneHeader(),
                       if (preferences.showHero) heroPanel,
                       if (!preferences.showHero) const SizedBox(height: 12),
                       ...buildShelves(tvNavigation: useSideNavigation),
@@ -1052,16 +1283,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   onHomePressed: _handleHomeActivation,
                   onExitRight: _restoreContentFocus,
                   onFocusChanged: (focused) {
-                    if (!focused) return;
-                    if (_suppressNextNavigationHeroRestore) {
-                      _suppressNextNavigationHeroRestore = false;
-                      return;
+                    // Visiting the rail from the hero can restore the
+                    // sponsored panel. A lower shelf owns its scroll offset,
+                    // so moving left to the rail must leave that offset alone.
+                    if (focused && _lastContentWasHero) {
+                      unawaited(_restoreSponsoredHero());
                     }
-                    unawaited(_restoreSponsoredHero());
                   },
                 ),
               ),
-              if (useTvRail && _headerVisibleAtTop)
+              if (_headerVisibleAtTop)
                 Positioned(
                   right: screenSize.width >= 1400 ? 30 : 22,
                   top: 14,
@@ -1069,23 +1300,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     key: const ValueKey('home-fixed-profile'),
                     child: HomeTopRightHeader(
                       preferences: preferences,
-                      searchFocusNode: _searchFocus,
-                      searchController: _homeSearchController,
                       notificationFocusNode: _notificationFocus,
                       profileFocusNode: _profileFocus,
-                      onSearchSubmitted: _submitHeaderSearch,
-                      onSearchExitLeft: _focusNavigationChrome,
-                      onSearchExitRight: () {
-                        if (_notificationFocus.context != null) {
-                          _notificationFocus.requestFocus();
-                        }
-                      },
-                      onSearchExitDown: _restoreContentFocus,
                       onProfileKeyEvent: _handleHeaderProfileKey,
                       onNotificationKeyEvent: _handleHeaderNotificationKey,
-                      onSearchFocusChanged: (focused) {
-                        if (focused) unawaited(_restoreSponsoredHero());
-                      },
                       onProfileFocusChanged: (focused) {
                         if (focused) unawaited(_restoreSponsoredHero());
                       },
@@ -1111,9 +1329,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                           child: heroPanel,
                         ),
                       SizedBox(
-                        height: preferences.homeLayout == HomeLayout.compact
-                            ? 10
-                            : 18,
+                        height: _layoutValue(
+                          18,
+                          10,
+                          preferences.effectiveHomeLayoutCompactness,
+                        ),
                       ),
                       ...buildShelves(tvNavigation: false),
                       const SizedBox(height: 42),
@@ -1156,9 +1376,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                         child: heroPanel,
                       ),
                     SizedBox(
-                      height: preferences.homeLayout == HomeLayout.compact
-                          ? 10
-                          : 18,
+                      height: _layoutValue(
+                        18,
+                        10,
+                        preferences.effectiveHomeLayoutCompactness,
+                      ),
                     ),
                     ...buildShelves(tvNavigation: false),
                     const SizedBox(height: 42),
@@ -1179,6 +1401,8 @@ class _HomeShelfRow {
     this.loading = false,
     this.landscape = false,
     this.emptyMessage,
+    this.onRetry,
+    this.emptyActionLabel = 'Retry',
   });
 
   final HomeShelf shelf;
@@ -1186,6 +1410,8 @@ class _HomeShelfRow {
   final bool loading;
   final bool landscape;
   final String? emptyMessage;
+  final String emptyActionLabel;
+  final VoidCallback? onRetry;
 }
 
 class _HeroPanel extends StatelessWidget {
@@ -1224,7 +1450,7 @@ class _HeroPanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final compact = context.isCompactWidth;
-    final dense = preferences.homeLayout == HomeLayout.compact;
+    final compactness = preferences.effectiveHomeLayoutCompactness;
     final cinematicTv = height != null && !compact;
     final shortTvHero = cinematicTv && height! < 380;
     final screenWidth = MediaQuery.sizeOf(context).width;
@@ -1248,7 +1474,7 @@ class _HeroPanel extends StatelessWidget {
     final titleStyle = Theme.of(context).textTheme.displaySmall?.copyWith(
       color: context.appPalette.primaryText,
       fontSize: cinematicTv
-          ? (shortTvHero ? 33 : (dense ? 39 : 46))
+          ? (shortTvHero ? 33 : _layoutValue(46, 39, compactness))
           : (compact ? 29 : 39),
       height: .98,
       fontWeight: FontWeight.w900,
@@ -1268,7 +1494,10 @@ class _HeroPanel extends StatelessWidget {
         ? measuredTitleHeight.ceilToDouble()
         : baseTitleHeight;
     final baseHeroHeight =
-        height ?? (compact ? (dense ? 360.0 : 410.0) : (dense ? 290.0 : 350.0));
+        height ??
+        (compact
+            ? _layoutValue(410, 360, compactness)
+            : _layoutValue(350, 290, compactness));
     // TV Home scrolls vertically, so an exceptional localized title can grow
     // the banner instead of shrinking, clipping, or painting over the facts
     // and actions below it. Normal titles keep the established hero height.
@@ -1289,6 +1518,27 @@ class _HeroPanel extends StatelessWidget {
       for (final genre in anime?.genres.take(2) ?? const <String>[])
         (text: genre, accent: false),
     ];
+    final featuredLabel = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(
+          Icons.star_rounded,
+          size: shortTvHero ? 15 : 18,
+          color: context.appPalette.accentBright,
+        ),
+        const SizedBox(width: 8),
+        Text(
+          context.tr("FEATURED"),
+          key: const ValueKey('home-hero-featured-label'),
+          style: TextStyle(
+            color: context.appPalette.accentBright,
+            fontSize: shortTvHero ? 12 : 14,
+            fontWeight: FontWeight.w900,
+            letterSpacing: 1.35,
+          ),
+        ),
+      ],
+    );
     return Container(
       key: const ValueKey('home-hero'),
       height: resolvedHeroHeight,
@@ -1307,7 +1557,7 @@ class _HeroPanel extends StatelessWidget {
             ),
           ),
           AnimatedSwitcher(
-            duration: const Duration(milliseconds: 420),
+            duration: TetoUiMotion.duration(context, TetoUiMotion.heroArtwork),
             switchInCurve: Curves.easeOut,
             switchOutCurve: Curves.easeIn,
             transitionBuilder: (child, animation) =>
@@ -1324,68 +1574,40 @@ class _HeroPanel extends StatelessWidget {
                     cacheWidth: 1280,
                   ),
           ),
-          const DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                colors: [
-                  Color(0xFF030508),
-                  Color(0xF0000308),
-                  Color(0x82000308),
-                  Color(0x12000308),
-                ],
-                stops: [0, .28, .57, 1],
-                begin: Alignment.centerLeft,
-                end: Alignment.centerRight,
+          const TetoArtworkScrim(hero: true),
+          if (cinematicTv)
+            Positioned(
+              left: 34,
+              top: 14,
+              height: 52,
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: featuredLabel,
               ),
             ),
-          ),
-          const DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                colors: [Color(0x16000000), Color(0xE8000000)],
-                begin: Alignment.center,
-                end: Alignment.bottomCenter,
-              ),
-            ),
-          ),
           Padding(
             padding: EdgeInsets.fromLTRB(
               cinematicTv ? 34 : (compact ? 15 : 18),
-              shortTvHero ? 60 : (cinematicTv ? 78 : (compact ? 24 : 30)),
+              cinematicTv ? 56 : (compact ? 24 : 30),
               cinematicTv ? 28 : (compact ? 15 : 24),
               shortTvHero ? 18 : (cinematicTv ? 28 : (compact ? 18 : 22)),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      Icons.star_rounded,
-                      size: shortTvHero ? 15 : 18,
-                      color: context.appPalette.accentBright,
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      context.tr("FEATURED"),
-                      key: const ValueKey('home-hero-featured-label'),
-                      style: TextStyle(
-                        color: context.appPalette.accentBright,
-                        fontSize: shortTvHero ? 12 : 14,
-                        fontWeight: FontWeight.w900,
-                        letterSpacing: 1.35,
-                      ),
-                    ),
-                  ],
-                ),
-                SizedBox(height: shortTvHero ? 8 : 12),
+                if (!cinematicTv) ...[
+                  featuredLabel,
+                  const SizedBox(height: 12),
+                ],
                 SizedBox(
                   key: ValueKey('hero-title-${anime?.id ?? 0}'),
                   width: copyWidth,
                   height: titleHeight,
                   child: AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 260),
+                    duration: TetoUiMotion.duration(
+                      context,
+                      TetoUiMotion.heroTitle,
+                    ),
                     transitionBuilder: (child, animation) =>
                         FadeTransition(opacity: animation, child: child),
                     child: Align(
@@ -1613,28 +1835,23 @@ class _HeroDot extends StatelessWidget {
   }
 }
 
-({double height, double width}) _posterCardMetrics(
+double _layoutValue(double roomy, double compact, double compactness) =>
+    roomy + (compact - roomy) * compactness.clamp(0, 1);
+
+({double height, double width}) _interpolatedPosterCardMetrics(
   BuildContext context, {
-  required bool dense,
+  required double compactness,
   required bool matchSearchDefault,
   required double availableWidth,
 }) {
-  if (!dense && matchSearchDefault) {
-    final geometry = defaultPosterCardGeometry(availableWidth);
-    return (height: geometry.height, width: geometry.width);
-  }
-  final compact = context.isCompactWidth;
-  final screenWidth = MediaQuery.sizeOf(context).width;
-  if (screenWidth >= 1600) {
-    return (height: dense ? 238 : 278, width: dense ? 144 : 166);
-  }
-  if (screenWidth >= 1200) {
-    return (height: dense ? 205 : 240, width: dense ? 118 : 138);
-  }
-  return (
-    height: dense ? (compact ? 198 : 170) : (compact ? 238 : 205),
-    width: dense ? (compact ? 104 : 88) : (compact ? 126 : 106),
+  final geometry = homePosterCardGeometry(
+    screenWidth: MediaQuery.sizeOf(context).width,
+    compactWindow: context.isCompactWidth,
+    matchSearchDefault: matchSearchDefault,
+    availableWidth: availableWidth,
+    compactness: compactness,
   );
+  return (height: geometry.height, width: geometry.width);
 }
 
 class _MediaShelf extends StatefulWidget {
@@ -1649,6 +1866,11 @@ class _MediaShelf extends StatefulWidget {
     this.landscape = false,
     this.onLeftEdge,
     this.onManage,
+    this.onViewAll,
+    this.headerAction,
+    this.headerFocusNode,
+    this.headerNotice,
+    this.viewAllLabel = 'View all',
     super.key,
   });
 
@@ -1662,6 +1884,11 @@ class _MediaShelf extends StatefulWidget {
   final bool landscape;
   final VoidCallback? onLeftEdge;
   final ValueChanged<_ShelfItem>? onManage;
+  final Future<void> Function()? onViewAll;
+  final Widget? headerAction;
+  final FocusNode? headerFocusNode;
+  final String? headerNotice;
+  final String viewAllLabel;
 
   @override
   State<_MediaShelf> createState() => _MediaShelfState();
@@ -1671,6 +1898,7 @@ class _MediaShelfState extends State<_MediaShelf> {
   late final TvShelfFocusController _focusController;
   double _itemExtent = 0;
   double _itemSpacing = 0;
+  final _viewAllFocus = FocusNode(debugLabel: 'home.latest-releases.view-all');
 
   @override
   void initState() {
@@ -1684,7 +1912,31 @@ class _MediaShelfState extends State<_MediaShelf> {
   @override
   void didUpdateWidget(covariant _MediaShelf oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final previousIndex = _focusController.selectedIndex;
+    final previous = previousIndex < oldWidget.items.length
+        ? oldWidget.items[previousIndex]
+        : null;
+    final previousFocus = previousIndex < _focusController.itemCount
+        ? _focusController.focusNodeAt(previousIndex)
+        : null;
+    final ownedFocus = previousFocus?.hasFocus == true;
     _focusController.syncItemCount(widget.items.length);
+    if (previous?.release != null) {
+      final next = widget.items.indexWhere(
+        (item) => item.animeId == previous!.animeId,
+      );
+      if (next >= 0) {
+        _focusController.rememberIndex(next);
+        if (ownedFocus && next != previousIndex) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted &&
+                identical(FocusManager.instance.primaryFocus, previousFocus)) {
+              requestFocus(preferredIndex: next);
+            }
+          });
+        }
+      }
+    }
   }
 
   bool requestFocus({int? preferredIndex}) {
@@ -1697,6 +1949,7 @@ class _MediaShelfState extends State<_MediaShelf> {
 
   @override
   void dispose() {
+    _viewAllFocus.dispose();
     _focusController.dispose();
     super.dispose();
   }
@@ -1708,21 +1961,19 @@ class _MediaShelfState extends State<_MediaShelf> {
   );
 
   Widget _buildShelf(BuildContext context, {required double availableWidth}) {
-    final dense = widget.preferences.homeLayout == HomeLayout.compact;
+    final compactness = widget.preferences.effectiveHomeLayoutCompactness;
     final screenWidth = MediaQuery.sizeOf(context).width;
-    final posterMetrics = _posterCardMetrics(
+    final posterMetrics = _interpolatedPosterCardMetrics(
       context,
-      dense: dense,
+      compactness: compactness,
       matchSearchDefault: widget.modernPosterSizing,
       availableWidth: availableWidth,
     );
-    final spacing = 12 * widget.preferences.contentDensity.spacingScale;
+    final spacing = 12 * widget.preferences.effectiveContentDensityScale;
     final width = widget.landscape
         ? (screenWidth >= 1600
-                  ? (dense ? 304.0 : 350.0)
-                  : dense
-                  ? 238.0
-                  : 278.0) *
+                  ? _layoutValue(350, 304, compactness)
+                  : _layoutValue(278, 238, compactness)) *
               widget.preferences.thumbnailScale
         : posterMetrics.width * widget.preferences.thumbnailScale;
     final cardHeight = widget.landscape
@@ -1730,23 +1981,86 @@ class _MediaShelfState extends State<_MediaShelf> {
         : posterMetrics.height * widget.preferences.thumbnailScale;
     final artworkHeight = widget.landscape
         ? cardHeight
-        : cardHeight - (widget.preferences.showCardSubtitles ? 60.0 : 46.0);
+        : cardHeight -
+              (widget.preferences.showCardSubtitles ||
+                      widget.items.any((item) => item.release != null)
+                  ? defaultPosterCaptionHeight
+                  : 46.0);
     _itemExtent = width;
     _itemSpacing = spacing;
     return Padding(
-      padding: EdgeInsets.only(bottom: dense ? 12 : 18),
+      padding: EdgeInsets.only(bottom: _layoutValue(18, 12, compactness)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          LocalizedText(
-            widget.title,
-            style: Theme.of(context).textTheme.titleLarge,
+          _ShelfHeading(
+            title: widget.title,
+            primary: widget.headerAction,
+            secondary: widget.onViewAll == null
+                ? null
+                : TvFocusable(
+                    key: const ValueKey('home-latest-view-all'),
+                    focusNode: _viewAllFocus,
+                    onPressed: () async {
+                      await widget.onViewAll!();
+                      if (mounted) _viewAllFocus.requestFocus();
+                    },
+                    onKeyEvent: (_, event) {
+                      if (event.logicalKey == LogicalKeyboardKey.arrowDown ||
+                          event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+                        if (event is KeyDownEvent) requestFocus();
+                        return KeyEventResult.handled;
+                      }
+                      return widget.onVerticalKey(
+                        event,
+                        _focusController.selectedIndex,
+                      );
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              context.tr(widget.viewAllLabel),
+                              style: TextStyle(
+                                color: context.appPalette.accentBright,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Icon(
+                            Icons.chevron_right_rounded,
+                            size: 18,
+                            color: context.appPalette.accentBright,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
           ),
           SizedBox(
             height:
                 (MediaQuery.sizeOf(context).width >= 840 ? 2 : 9) *
-                widget.preferences.contentDensity.spacingScale,
+                widget.preferences.effectiveContentDensityScale,
           ),
+          if (widget.headerNotice != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                context.tr(widget.headerNotice!),
+                style: TextStyle(
+                  color: context.appPalette.mutedText,
+                  fontSize: 11,
+                ),
+              ),
+            ),
           SizedBox(
             height: cardHeight,
             child: ListView.separated(
@@ -1757,40 +2071,67 @@ class _MediaShelfState extends State<_MediaShelf> {
               separatorBuilder: (_, _) => SizedBox(width: spacing),
               itemBuilder: (context, index) {
                 final item = widget.items[index];
-                return _PosterCard(
-                  item: item,
-                  width: width,
-                  artworkHeight: artworkHeight,
-                  preferences: widget.preferences,
-                  landscape: widget.landscape,
-                  focusNode: _focusController.focusNodeAt(index),
-                  onFocusChanged: (focused) {
-                    if (!focused) return;
-                    _focusController.rememberIndex(index);
-                    _focusController.reveal(
-                      index: index,
-                      itemExtent: width,
-                      spacing: spacing,
-                    );
-                    widget.onFocused(index);
-                  },
-                  onKeyEvent: (_, event) {
-                    final horizontal = _focusController.handleHorizontalKey(
-                      event,
-                      currentIndex: index,
-                      itemExtent: width,
-                      spacing: spacing,
-                      onLeftEdge: widget.onLeftEdge,
-                    );
-                    if (horizontal == KeyEventResult.handled) {
-                      return horizontal;
-                    }
-                    return widget.onVerticalKey(event, index);
-                  },
-                  onPressed: () => widget.onOpen(item),
-                  onLongPress: widget.onManage == null
-                      ? null
-                      : () => widget.onManage!(item),
+                return DesktopContextMenu(
+                  actions: [
+                    DesktopMenuAction(
+                      'Open / resume',
+                      Icons.play_arrow_rounded,
+                      () => widget.onOpen(item),
+                    ),
+                    if (widget.onManage != null)
+                      DesktopMenuAction(
+                        'Manage / tracking options',
+                        Icons.bookmark_outline_rounded,
+                        () => widget.onManage!(item),
+                      ),
+                  ],
+                  child: _PosterCard(
+                    item: item,
+                    width: width,
+                    artworkHeight: artworkHeight,
+                    preferences: widget.preferences,
+                    landscape: widget.landscape,
+                    focusNode: _focusController.focusNodeAt(index),
+                    onFocusChanged: (focused) {
+                      if (!focused) return;
+                      _focusController.rememberIndex(index);
+                      _focusController.reveal(
+                        index: index,
+                        itemExtent: width,
+                        spacing: spacing,
+                      );
+                      widget.onFocused(index);
+                    },
+                    onKeyEvent: (_, event) {
+                      if (widget.headerFocusNode != null &&
+                          event.logicalKey == LogicalKeyboardKey.arrowUp) {
+                        if (event is KeyDownEvent) {
+                          widget.headerFocusNode!.requestFocus();
+                        }
+                        return KeyEventResult.handled;
+                      }
+                      if (widget.onViewAll != null &&
+                          event.logicalKey == LogicalKeyboardKey.arrowUp) {
+                        if (event is KeyDownEvent) _viewAllFocus.requestFocus();
+                        return KeyEventResult.handled;
+                      }
+                      final horizontal = _focusController.handleHorizontalKey(
+                        event,
+                        currentIndex: index,
+                        itemExtent: width,
+                        spacing: spacing,
+                        onLeftEdge: widget.onLeftEdge,
+                      );
+                      if (horizontal == KeyEventResult.handled) {
+                        return horizontal;
+                      }
+                      return widget.onVerticalKey(event, index);
+                    },
+                    onPressed: () => widget.onOpen(item),
+                    onLongPress: widget.onManage == null
+                        ? null
+                        : () => widget.onManage!(item),
+                  ),
                 );
               },
             ),
@@ -1801,16 +2142,67 @@ class _MediaShelfState extends State<_MediaShelf> {
   }
 }
 
+class _ShelfHeading extends StatelessWidget {
+  const _ShelfHeading({required this.title, this.primary, this.secondary});
+  final String title;
+  final Widget? primary, secondary;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      final label = LocalizedText(
+        title,
+        style: Theme.of(context).textTheme.titleLarge,
+      );
+      if (primary == null && secondary == null) return label;
+      final stacked =
+          constraints.maxWidth < 600 ||
+          (MediaQuery.textScalerOf(context).scale(1) > 1.25 &&
+              constraints.maxWidth < 900);
+      if (stacked) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            label,
+            const SizedBox(height: 4),
+            Row(
+              children: [
+                if (primary != null)
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: primary!,
+                    ),
+                  ),
+                if (secondary != null) Flexible(child: secondary!),
+              ],
+            ),
+          ],
+        );
+      }
+      return Row(
+        children: [
+          Expanded(child: label),
+          if (primary != null) Flexible(child: primary!),
+          if (secondary != null) Flexible(child: secondary!),
+        ],
+      );
+    },
+  );
+}
+
 class _MediaShelfSkeleton extends StatelessWidget {
   const _MediaShelfSkeleton({
     required this.title,
     required this.preferences,
     required this.modernPosterSizing,
+    this.headerAction,
   });
 
   final String title;
   final SettingsPreferences preferences;
   final bool modernPosterSizing;
+  final Widget? headerAction;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -1822,27 +2214,28 @@ class _MediaShelfSkeleton extends StatelessWidget {
     BuildContext context, {
     required double availableWidth,
   }) {
-    final dense = preferences.homeLayout == HomeLayout.compact;
-    final posterMetrics = _posterCardMetrics(
+    final compactness = preferences.effectiveHomeLayoutCompactness;
+    final posterMetrics = _interpolatedPosterCardMetrics(
       context,
-      dense: dense,
+      compactness: compactness,
       matchSearchDefault: modernPosterSizing,
       availableWidth: availableWidth,
     );
     final width = posterMetrics.width * preferences.thumbnailScale;
     final cardHeight = posterMetrics.height * preferences.thumbnailScale;
     final artworkHeight =
-        cardHeight - (preferences.showCardSubtitles ? 60.0 : 46.0);
+        cardHeight -
+        (preferences.showCardSubtitles ? defaultPosterCaptionHeight : 46.0);
     return Padding(
-      padding: EdgeInsets.only(bottom: dense ? 12 : 18),
+      padding: EdgeInsets.only(bottom: _layoutValue(18, 12, compactness)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          LocalizedText(title, style: Theme.of(context).textTheme.titleLarge),
+          _ShelfHeading(title: title, primary: headerAction),
           SizedBox(
             height:
                 (MediaQuery.sizeOf(context).width >= 840 ? 2 : 9) *
-                preferences.contentDensity.spacingScale,
+                preferences.effectiveContentDensityScale,
           ),
           SizedBox(
             height: cardHeight,
@@ -1850,8 +2243,9 @@ class _MediaShelfSkeleton extends StatelessWidget {
               scrollDirection: Axis.horizontal,
               physics: const NeverScrollableScrollPhysics(),
               itemCount: 8,
-              separatorBuilder: (_, _) =>
-                  SizedBox(width: 10 * preferences.contentDensity.spacingScale),
+              separatorBuilder: (_, _) => SizedBox(
+                width: 10 * preferences.effectiveContentDensityScale,
+              ),
               itemBuilder: (_, _) => SizedBox(
                 width: width,
                 child: Column(
@@ -1866,7 +2260,7 @@ class _MediaShelfSkeleton extends StatelessWidget {
                     ),
                     const SizedBox(height: 8),
                     const SizedBox(
-                      height: 24,
+                      height: defaultPosterTitleHeight,
                       child: Align(
                         alignment: Alignment.topLeft,
                         child: _SkeletonLine(widthFactor: .88),
@@ -1892,31 +2286,66 @@ class _MediaShelfNotice extends StatelessWidget {
     required this.title,
     required this.message,
     required this.preferences,
+    this.onRetry,
+    this.actionLabel = 'Retry',
+    this.retryFocusNode,
+    this.onKeyEvent,
+    this.onFocusChanged,
+    this.headerAction,
   });
 
   final String title;
   final String message;
   final SettingsPreferences preferences;
+  final VoidCallback? onRetry;
+  final String actionLabel;
+  final FocusNode? retryFocusNode;
+  final FocusOnKeyEventCallback? onKeyEvent;
+  final ValueChanged<bool>? onFocusChanged;
+  final Widget? headerAction;
 
   @override
   Widget build(BuildContext context) {
-    final dense = preferences.homeLayout == HomeLayout.compact;
+    final compactness = preferences.effectiveHomeLayoutCompactness;
     return Padding(
-      padding: EdgeInsets.only(bottom: dense ? 12 : 18),
+      padding: EdgeInsets.only(bottom: _layoutValue(18, 12, compactness)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          LocalizedText(title, style: Theme.of(context).textTheme.titleLarge),
+          _ShelfHeading(title: title, primary: headerAction),
           SizedBox(
             height:
                 (MediaQuery.sizeOf(context).width >= 840 ? 4 : 9) *
-                preferences.contentDensity.spacingScale,
+                preferences.effectiveContentDensityScale,
           ),
-          Text(
-            context.tr(message),
-            key: ValueKey('home-empty-${title.toLowerCase()}'),
-            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-              color: context.appPalette.mutedText,
+          Container(
+            key: ValueKey('home-shelf-notice-$title'),
+            width: double.infinity,
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  context.tr(message),
+                  key: ValueKey('home-empty-${title.toLowerCase()}'),
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: context.appPalette.mutedText,
+                  ),
+                ),
+                if (onRetry != null) ...[
+                  const SizedBox(height: 12),
+                  TetoRetryButton(
+                    onPressed: onRetry!,
+                    label: actionLabel,
+                    icon: actionLabel == 'View all'
+                        ? Icons.chevron_right_rounded
+                        : Icons.refresh_rounded,
+                    focusNode: retryFocusNode,
+                    onKeyEvent: onKeyEvent,
+                    onFocusChanged: onFocusChanged,
+                  ),
+                ],
+              ],
             ),
           ),
         ],
@@ -1944,18 +2373,26 @@ class _SkeletonLine extends StatelessWidget {
   );
 }
 
-String _localizedShelfSubtitle(BuildContext context, String subtitle) {
+String _localizedShelfSubtitle(
+  BuildContext context,
+  String subtitle, {
+  int? durationMinutes,
+}) {
   final episodes = RegExp(
     r'^(\d+) episodes( • Completed)?$',
   ).firstMatch(subtitle);
   if (episodes != null) {
-    final count = context.tr('{value1} episodes', {'value1': episodes[1]!});
+    final count = catalogEpisodeCountLabel(
+      context,
+      episodes: episodes[1]!,
+      durationMinutes: durationMinutes,
+    );
     return episodes[2] == null ? count : '$count • ${context.tr('Completed')}';
   }
   return context.tr(subtitle);
 }
 
-class _PosterCard extends StatelessWidget {
+class _PosterCard extends ConsumerWidget {
   const _PosterCard({
     required this.item,
     required this.width,
@@ -1981,8 +2418,30 @@ class _PosterCard extends StatelessWidget {
   final bool landscape;
 
   @override
-  Widget build(BuildContext context) {
-    if (landscape) return _buildLandscape(context);
+  Widget build(BuildContext context, WidgetRef ref) {
+    if (landscape) return _buildLandscape(context, ref);
+    AnimeSummary? historyAnime;
+    if (item.historyMediaId case final mediaId? when mediaId > 0) {
+      // Check already-loaded Home catalog data first. Only mounted history
+      // cards need a missing lookup, shared with Details and its disk cache;
+      // loading/failure must never block the saved resume position.
+      historyAnime =
+          ref.watch(
+            trendingAnimeProvider.select(
+              (value) => _historyCatalogMatch(value.valueOrNull, mediaId),
+            ),
+          ) ??
+          ref.watch(
+            seasonalAnimeProvider.select(
+              (value) => _historyCatalogMatch(value.valueOrNull, mediaId),
+            ),
+          ) ??
+          ref.watch(animeDetailsProvider(mediaId)).valueOrNull;
+      if (historyAnime?.id != mediaId) historyAnime = null;
+    }
+    final airingStatus = historyAnime?.status ?? item.airingStatus;
+    final score = historyAnime?.score ?? item.score;
+    final releaseYear = historyAnime?.seasonYear ?? item.releaseYear;
     return SizedBox(
       key: ValueKey('home-poster-card-${item.animeId ?? item.title}'),
       width: width,
@@ -2023,12 +2482,47 @@ class _PosterCard extends StatelessWidget {
                           url: item.coverImageUrl,
                           cacheWidth: 190,
                         ),
-                      if (animeAiringStatusLabel(item.airingStatus) != null)
+                      if (item.release != null)
+                        Positioned(
+                          left: 6,
+                          top: 6,
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: context.appPalette.accent.withValues(
+                                alpha: .95,
+                              ),
+                              borderRadius: BorderRadius.circular(5),
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 4,
+                              ),
+                              child: Text(
+                                latestReleaseEpisodeLabel(
+                                  context,
+                                  item.release!,
+                                ),
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (item.release == null &&
+                          animeAiringStatusLabel(airingStatus) != null)
                         Positioned(
                           left: 5,
+                          right: 5,
                           top: 5,
-                          child: PosterAiringStatusBadge(
-                            status: item.airingStatus,
+                          child: Align(
+                            alignment: AlignmentDirectional.topStart,
+                            child: PosterAiringStatusBadge(
+                              status: airingStatus,
+                            ),
                           ),
                         ),
                       if (item.sourceUrl != null)
@@ -2057,16 +2551,22 @@ class _PosterCard extends StatelessWidget {
                             ),
                           ),
                         ),
-                      if (preferences.showPosterMetadata &&
-                          item.hasPosterMetadata)
+                      if (preferences.showPosterMetadata && item.isAnime)
                         Positioned(
                           left: 4,
                           right: 4,
                           bottom: 4,
-                          child: PosterMetadataOverlay(
-                            score: item.score,
-                            releaseYear: item.releaseYear,
-                            durationMinutes: item.durationMinutes,
+                          child: PosterAnimeMetadataOverlay(
+                            score: score,
+                            releaseYear: releaseYear,
+                            status: airingStatus,
+                            malId: historyAnime?.idMal ?? item.malMediaId,
+                            hasJapaneseVoiceCast:
+                                historyAnime?.hasJapaneseVoiceCast ??
+                                item.hasJapaneseVoiceCast,
+                            countryOfOrigin:
+                                historyAnime?.countryOfOrigin ??
+                                item.countryOfOrigin,
                           ),
                         ),
                     ],
@@ -2075,7 +2575,7 @@ class _PosterCard extends StatelessWidget {
               ),
               const SizedBox(height: 8),
               SizedBox(
-                height: 24,
+                height: defaultPosterTitleHeight,
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 6),
                   child: LocalizedAnimeTitle(
@@ -2092,13 +2592,17 @@ class _PosterCard extends StatelessWidget {
                   ),
                 ),
               ),
-              if (preferences.showCardSubtitles)
+              if (preferences.showCardSubtitles || item.release != null)
                 SizedBox(
                   height: 14,
                   child: Padding(
                     padding: const EdgeInsets.fromLTRB(6, 3, 6, 0),
                     child: Text(
-                      _localizedShelfSubtitle(context, item.subtitle),
+                      _localizedShelfSubtitle(
+                        context,
+                        item.subtitle,
+                        durationMinutes: item.durationMinutes,
+                      ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
@@ -2125,11 +2629,36 @@ class _PosterCard extends StatelessWidget {
     );
   }
 
-  Widget _buildLandscape(BuildContext context) {
-    final episodeMatch = RegExp(
-      r'Episode\s+(\d+)',
-      caseSensitive: false,
-    ).firstMatch(item.subtitle);
+  Widget _buildLandscape(BuildContext context, WidgetRef ref) {
+    final episode = item.episodeNumber;
+    final mediaId =
+        item.animeId ??
+        (item.trackerProgress != null && item.malMediaId != null
+            ? ref
+                  .watch(trackerWatchingAniListIdProvider(item.malMediaId!))
+                  .valueOrNull
+            : null);
+    final episodeMetadata =
+        mediaId != null && mediaId > 0 && episode != null && episode > 0
+        ? ref.watch(animeEpisodeMetadataProvider(mediaId)).valueOrNull
+        : null;
+    final currentEpisodeMetadata = episodeMetadata?[episode];
+    final episodeArtwork = currentEpisodeMetadata?.episode == episode
+        ? currentEpisodeMetadata?.thumbnailUrl
+        : null;
+    final catalogAnime = mediaId == null
+        ? null
+        : ref.watch(
+                trendingAnimeProvider.select(
+                  (value) => _historyCatalogMatch(value.valueOrNull, mediaId),
+                ),
+              ) ??
+              ref.watch(
+                seasonalAnimeProvider.select(
+                  (value) => _historyCatalogMatch(value.valueOrNull, mediaId),
+                ),
+              );
+    final malId = catalogAnime?.idMal ?? item.malMediaId;
     return SizedBox(
       width: width,
       child: TvFocusable(
@@ -2143,10 +2672,16 @@ class _PosterCard extends StatelessWidget {
         child: ClipRRect(
           borderRadius: BorderRadius.circular(8),
           child: Stack(
-            key: ValueKey('home-continue-card-${item.animeId ?? item.title}'),
+            key: ValueKey(
+              '${item.trackerProgress == null ? 'home-continue' : 'home-tracker-watching'}-card-${item.animeId ?? item.title}',
+            ),
             fit: StackFit.expand,
             children: [
-              NetworkArtwork(url: item.coverImageUrl, cacheWidth: 560),
+              NetworkArtwork(
+                url: episodeArtwork ?? item.coverImageUrl,
+                fallbackUrl: item.coverImageUrl,
+                cacheWidth: 560,
+              ),
               const DecoratedBox(
                 decoration: BoxDecoration(
                   gradient: LinearGradient(
@@ -2174,7 +2709,24 @@ class _PosterCard extends StatelessWidget {
                   ),
                 ),
               ),
-              if (episodeMatch?.group(1) case final episode?)
+              if (preferences.showPosterMetadata && item.isAnime)
+                Positioned(
+                  left: 8,
+                  right: 80,
+                  top: 8,
+                  child: Align(
+                    alignment: AlignmentDirectional.topStart,
+                    child: PosterAudioBadge(
+                      malId: malId,
+                      hasJapaneseVoiceCast:
+                          catalogAnime?.hasJapaneseVoiceCast ??
+                          item.hasJapaneseVoiceCast,
+                      countryOfOrigin:
+                          catalogAnime?.countryOfOrigin ?? item.countryOfOrigin,
+                    ),
+                  ),
+                ),
+              if (episode != null && episode > 0)
                 Positioned(
                   right: 8,
                   top: 8,
@@ -2245,6 +2797,13 @@ class _TvButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final labelStyle = Theme.of(context).textTheme.labelLarge!.copyWith(
+      color: Colors.white,
+      fontSize: 14,
+      fontWeight: FontWeight.w900,
+      height: 1,
+      leadingDistribution: TextLeadingDistribution.even,
+    );
     return TvFocusable(
       autofocus: autofocus,
       focusNode: focusNode,
@@ -2273,13 +2832,9 @@ class _TvButton extends StatelessWidget {
           children: [
             Icon(icon, size: 21, color: Colors.white),
             const SizedBox(width: 7),
-            Text(
-              context.tr(label),
-              style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                color: Colors.white,
-                fontSize: 14,
-                fontWeight: FontWeight.w900,
-              ),
+            Transform.translate(
+              offset: Offset(0, iconLabelVerticalOffset(context, labelStyle)),
+              child: Text(context.tr(label), style: labelStyle),
             ),
           ],
         ),
@@ -2384,6 +2939,11 @@ class _ShelfItem {
     this.malMediaId,
     this.sourceUrl,
     this.trackingItems = const [],
+    this.episodeNumber,
+    this.trackerProgress,
+    this.hasJapaneseVoiceCast = false,
+    this.countryOfOrigin,
+    this.release,
   });
 
   final String title;
@@ -2400,9 +2960,29 @@ class _ShelfItem {
   final int? malMediaId;
   final String? sourceUrl;
   final List<HomeTrackedAnime> trackingItems;
+  final int? episodeNumber;
+  final int? trackerProgress;
+  final bool hasJapaneseVoiceCast;
+  final String? countryOfOrigin;
+  final LatestRelease? release;
 
-  bool get hasPosterMetadata =>
-      score != null || releaseYear != null || durationMinutes != null;
+  bool get isAnime =>
+      animeId != null || malMediaId != null || trackingItems.isNotEmpty;
+
+  TrackingMediaIds get trackingIds {
+    int? valid(int? id) => id != null && id > 0 ? id : null;
+    int? nativeId(TrackingProvider provider) => trackingItems
+        .where((item) => item.provider == provider)
+        .map((item) => valid(item.tracked.mediaId))
+        .whereType<int>()
+        .firstOrNull;
+    return TrackingMediaIds(
+      anilistId: valid(animeId),
+      malId: valid(malMediaId),
+      kitsuId: nativeId(TrackingProvider.kitsu),
+      simklId: nativeId(TrackingProvider.simkl),
+    );
+  }
 
   factory _ShelfItem.fromAnime(
     AnimeSummary anime,
@@ -2418,6 +2998,8 @@ class _ShelfItem {
       releaseYear: anime.seasonYear,
       durationMinutes: anime.durationMinutes,
       airingStatus: anime.status,
+      hasJapaneseVoiceCast: anime.hasJapaneseVoiceCast,
+      countryOfOrigin: anime.countryOfOrigin,
     );
   }
 
@@ -2430,6 +3012,7 @@ class _ShelfItem {
       coverImageUrl: checkpoint.coverImageUrl,
       historyMediaId: checkpoint.anilistMediaId,
       malMediaId: checkpoint.malMediaId,
+      episodeNumber: checkpoint.episode,
     );
   }
 
@@ -2438,6 +3021,7 @@ class _ShelfItem {
     String? subtitle,
     String? sourceUrl,
     List<HomeTrackedAnime>? trackingItems,
+    LatestRelease? release,
   }) => _ShelfItem(
     title ?? this.title,
     subtitle ?? this.subtitle,
@@ -2453,6 +3037,30 @@ class _ShelfItem {
     malMediaId: malMediaId,
     sourceUrl: sourceUrl ?? this.sourceUrl,
     trackingItems: trackingItems ?? this.trackingItems,
+    episodeNumber: episodeNumber,
+    trackerProgress: trackerProgress,
+    hasJapaneseVoiceCast: hasJapaneseVoiceCast,
+    countryOfOrigin: countryOfOrigin,
+    release: release ?? this.release,
+  );
+
+  factory _ShelfItem.fromTrackerWatching(
+    TrackerWatchingEntry entry,
+    TitleLanguagePreference titlePreference,
+  ) => _ShelfItem(
+    entry.primary.tracked.displayTitle(titlePreference),
+    'Episode ${entry.nextEpisode}',
+    animeId: entry.anilistId,
+    malMediaId: entry.malId,
+    coverImageUrl: entry.primary.coverImageUrl,
+    episodeNumber: entry.nextEpisode,
+    trackerProgress: entry.completedEpisodes,
+    progress: entry.totalEpisodes == null
+        ? 0
+        : (entry.completedEpisodes / entry.totalEpisodes!).clamp(0, 1),
+    trackingItems: entry.items,
+    airingStatus: entry.primary.tracked.airingStatus,
+    sourceUrl: entry.primary.effectiveSimklSourceUrl,
   );
 
   factory _ShelfItem.fromTracked(
@@ -2490,86 +3098,12 @@ class _ShelfItem {
       airingStatus: tracked.airingStatus,
       sourceUrl: item.effectiveSimklSourceUrl,
       trackingItems: [item],
+      episodeNumber: tracked.progress > 0 ? tracked.progress : null,
     );
   }
 }
 
 enum _HomeShowAction { open, viewSource, removeLocal }
-
-class _HomeShowActionsDialog extends StatelessWidget {
-  const _HomeShowActionsDialog({required this.item});
-
-  final _ShelfItem item;
-
-  @override
-  Widget build(BuildContext context) {
-    final current = item.trackingItems.isEmpty
-        ? null
-        : item.trackingItems.first.tracked.status;
-    return AlertDialog(
-      backgroundColor: context.appPalette.surface,
-      title: LocalizedAnimeTitle(
-        item.title,
-        aniListId: item.animeId,
-        maxLines: 2,
-        overflow: TextOverflow.ellipsis,
-      ),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 680),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            if (item.animeId != null || item.trackingItems.isNotEmpty) ...[
-              Text(
-                item.trackingItems.isEmpty
-                    ? context.tr(
-                        "Add or update this show on every connected anime tracker.",
-                      )
-                    : context.tr("Update status on {value1}", {
-                        'value1': item.trackingItems
-                            .map((entry) => entry.provider.displayName)
-                            .join(' and '),
-                      }),
-                style: TextStyle(color: context.appPalette.mutedText),
-              ),
-              const SizedBox(height: 14),
-              TrackingStatusOptions(
-                current: current,
-                onSelected: (status) => Navigator.of(context).pop(status),
-              ),
-            ] else
-              Text(
-                context.tr(
-                  "Connect an anime tracker to change this show's list status.",
-                ),
-                style: TextStyle(color: context.appPalette.mutedText),
-              ),
-          ],
-        ),
-      ),
-      actions: [
-        if (item.sourceUrl != null)
-          TextButton(
-            onPressed: () =>
-                Navigator.of(context).pop(_HomeShowAction.viewSource),
-            child: Text(context.tr("View on SIMKL")),
-          ),
-        TextButton(
-          autofocus: item.animeId == null && item.trackingItems.isEmpty,
-          onPressed: () => Navigator.of(context).pop(_HomeShowAction.open),
-          child: Text(context.tr("Open show")),
-        ),
-        if (item.historyMediaId != null)
-          FilledButton.tonal(
-            onPressed: () =>
-                Navigator.of(context).pop(_HomeShowAction.removeLocal),
-            child: Text(context.tr("Remove locally")),
-          ),
-      ],
-    );
-  }
-}
 
 List<_ShelfItem>? _historyShelfItems({
   required List<PlaybackCheckpoint>? localHistory,
@@ -2607,6 +3141,13 @@ _ShelfItem _historyShelfItem({
   return _ShelfItem.fromCheckpoint(
     checkpoint,
   ).copyWith(trackingItems: matches, sourceUrl: simklSourceUrl);
+}
+
+AnimeSummary? _historyCatalogMatch(List<AnimeSummary>? catalog, int mediaId) {
+  for (final anime in catalog ?? const <AnimeSummary>[]) {
+    if (anime.id == mediaId) return anime;
+  }
+  return null;
 }
 
 bool _isTrackedAnime(AnimeSummary anime, List<HomeTrackedAnime> tracked) {

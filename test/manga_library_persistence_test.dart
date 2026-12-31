@@ -57,6 +57,51 @@ void main() {
   tearDown(() async => database.close());
 
   test(
+    'storage usage includes partial pages but only complete chapters are offline',
+    () async {
+      expect(await store.downloadStorageUsage(), (
+        bytes: 0,
+        pages: 0,
+        chapters: 0,
+      ));
+      for (var i = 0; i < 2; i++) {
+        await database.insert('manga_download_jobs', {
+          'id': 'job-$i',
+          'source_id': 'source-a',
+          'entry_id': 'book-a',
+          'chapter_id': 'chapter-$i',
+          'series_title': 'Book',
+          'chapter_label': 'Chapter $i',
+          'status': i == 0 ? 'completed' : 'paused',
+          'relative_dir': 'job-$i',
+          'queue_position': i,
+          'created_at': 1,
+          'updated_at': 1,
+        });
+        await database.insert('manga_download_pages', {
+          'job_id': 'job-$i',
+          'page_index': 0,
+          'relative_path': 'job-$i/0.png',
+          'mime_type': 'image/png',
+          'byte_length': (i + 1) * 100,
+          'sha256': List.filled(64, 'a').join(),
+        });
+      }
+      expect(await store.downloadStorageUsage(), (
+        bytes: 300,
+        pages: 2,
+        chapters: 1,
+      ));
+      await store.deleteDownloadJob('job-1');
+      expect(await store.downloadStorageUsage(), (
+        bytes: 100,
+        pages: 1,
+        chapters: 1,
+      ));
+    },
+  );
+
+  test(
     'v13 migration preserves old latest rows and backfills complete chapter state',
     () async {
       final temporary = await Directory.systemTemp.createTemp(

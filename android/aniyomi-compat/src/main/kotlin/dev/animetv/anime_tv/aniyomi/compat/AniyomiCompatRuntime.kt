@@ -19,6 +19,7 @@ import eu.kanade.tachiyomi.source.CatalogueSource
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.SourceFactory
 import eu.kanade.tachiyomi.source.model.SChapter
+import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.online.HttpSource
 import kotlinx.coroutines.CancellationException
@@ -26,10 +27,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -48,9 +51,12 @@ import uy.kohesive.injekt.api.addSingleton
  * The worker owns the hard deadline/process kill, APK verification and loader lifetime.
  */
 object AniyomiCompatRuntime {
-    const val RUNTIME_REVISION = "aniyomi-39e9a749-tetotv-subset-8"
+    const val RUNTIME_REVISION = "aniyomi-39e9a749-tetotv-subset-16"
+    // A multilingual factory can expose dozens of language-specific sources.
+    const val MAX_SOURCES = 128
     const val MAX_LAZY_HOSTERS_PER_REQUEST = 8
-    const val MAX_HOSTER_LOAD_MS = 2_000L
+    const val MAX_HOSTER_LOAD_MS = 6_000L
+    const val MAX_HOSTER_WORK_MS = 8_000L
 
     @Synchronized
     fun execute(
@@ -60,23 +66,26 @@ object AniyomiCompatRuntime {
         broker: (JSONObject) -> JSONObject,
     ): JSONObject {
         M3u8ServerManager.resetBridgeDiagnostics()
-        val transport = BrokerTransport(broker)
-        val result = try {
-            AniyomiRuntimeFailure.atStage("runtime_setup") {
-                executeChecked(loader, descriptor, request, transport)
+        try {
+            val transport = BrokerTransport(broker)
+            val result = try {
+                AniyomiRuntimeFailure.atStage("runtime_setup") {
+                    executeChecked(loader, descriptor, request, transport)
+                }
+            } catch (failure: AniyomiRuntimeFailure) {
+                // A normal HTTP response can be followed by awaitSuccess/parser
+                // failure. Keep the inner stage and bounded transport context.
+                throw failure.withFallbackBrokerContext(transport.lastResponseContext())
             }
-        } catch (failure: AniyomiRuntimeFailure) {
-            // A normal HTTP response can be followed by awaitSuccess/parser
-            // failure. Preserve its inner operation stage and add only the
-            // transport's fixed, bounded context in that failure case.
-            throw failure.withFallbackBrokerContext(transport.lastResponseContext())
+            transport.lastResponseContext()?.let { context ->
+                result.put("broker_redirect_count", context.redirectCount)
+                    .put("broker_response_size_bucket", context.responseSizeBucket)
+                    .put("broker_status_class", context.statusClass)
+            }
+            return boundedResult(result)
+        } finally {
+            M3u8ServerManager.clearRequest()
         }
-        transport.lastResponseContext()?.let { context ->
-            result.put("broker_redirect_count", context.redirectCount)
-                .put("broker_response_size_bucket", context.responseSizeBucket)
-                .put("broker_status_class", context.statusClass)
-        }
-        return boundedResult(result)
     }
 
     private fun executeChecked(
@@ -87,8 +96,8 @@ object AniyomiCompatRuntime {
     ): JSONObject {
         val kind = descriptor.getString("kind")
         val api = descriptor.getString("apiVersion")
-        require((kind == "anime" && api in setOf("14", "16")) ||
-            (kind == "manga" && api in setOf("1.4", "1.5"))) {
+        require((kind == "anime" && api in setOf("14", "16", "17")) ||
+            (kind == "manga" && api in setOf("1.4", "1.5", "1.6"))) {
             "Unsupported Aniyomi API version"
         }
         patchInjekt()
@@ -138,10 +147,18 @@ object AniyomiCompatRuntime {
                 sources.singleOrNull { sourceId(it) == requestedId }
                     ?: throw IllegalArgumentException("Select a provider source")
             }
+            if (request.getString("operation") == "audioSupport") {
+                // Optional, separately timed metadata inspection. Never put
+                // this in source discovery: a broken/slow getFilterList must
+                // not turn a usable installed source into a failed source.
+                val filters = (source as? AnimeSource)?.getFilterList()
+                    ?: throw UnsupportedOperationException("Anime audio inspection only")
+                return boundedResult(JSONObject().put("audioSupport", AniyomiAudioSupport.fromFilters(filters)))
+            }
             return AniyomiRuntimeFailure.atStage("source_operation") { runBlocking {
                 when (source) {
                     is AnimeSource -> anime(source, api, request)
-                    is Source -> manga(source, request)
+                    is Source -> manga(source, api, request)
                     else -> throw UnsupportedOperationException("Unsupported source type")
                 }
             } }
@@ -162,13 +179,19 @@ object AniyomiCompatRuntime {
         .put("name", resultText(when (source) { is AnimeSource -> source.name; is Source -> source.name; else -> "" }, 160))
         .put("lang", resultText(when (source) { is AnimeSource -> source.lang; is Source -> source.lang; else -> "" }, 24))
         .put("baseUrl", resultText(when (source) { is AnimeHttpSource -> source.baseUrl; is HttpSource -> source.baseUrl; else -> "" }, 4096))
-        .put("supportsLatest", when (source) { is AnimeSource -> source.supportsLatest; is CatalogueSource -> source.supportsLatest; else -> false })
+        .put("supportsLatest", when (source) { is AnimeSource -> source.supportsLatest; is Source -> source.supportsLatest; else -> false })
 
     private suspend fun anime(source: AnimeSource, api: String, request: JSONObject): JSONObject {
-        val input = SAnime.create().apply { url = request.optString("url"); title = request.optString("title") }
+        val input = SAnime.create().apply {
+            url = request.optString("url"); title = request.optString("title")
+            if (request.optString("fetchType") == "seasons") fetch_type = FetchType.Seasons
+        }
         return when (request.getString("operation")) {
             "search" -> atOperationStage("source_search") {
-                val catalogue = source as? AnimeCatalogueSource ?: unsupported()
+                // API 17 moved catalogue methods to AnimeSource itself. Do not
+                // require a removed interface or use the deprecated Rx bridge.
+                val catalogue = if (api == "17") source else
+                    source as? AnimeCatalogueSource ?: unsupported()
                 val resultPage = catalogue.getSearchAnime(
                     page(request),
                     request.optString("query"),
@@ -180,13 +203,20 @@ object AniyomiCompatRuntime {
                     .putResultCounts(selection.originalCount, selection.items.size, selection.truncatedCount)
             }
             "details" -> atOperationStage("source_details") {
-                val detail = source.getAnimeDetails(input)
+                val detail = if (api == "17") {
+                    if (request.optString("fetchType") == "seasons")
+                        source.getAnimeSeasonUpdate(input, emptyList(), true, false).anime
+                    else source.getAnimeEpisodeUpdate(input, emptyList(), true, false).anime
+                } else source.getAnimeDetails(input)
                 if (runCatching { detail.url }.getOrDefault("").isBlank()) detail.url = input.url
                 if (runCatching { detail.title }.getOrDefault("").isBlank()) detail.title = input.title
                 JSONObject().put("item", animeItem(detail, source))
             }
             "seasons" -> atOperationStage("source_seasons") {
-                val selection = selectSeasons(source.getSeasonList(input), request)
+                val seasons = if (api == "17")
+                    source.getAnimeSeasonUpdate(input, emptyList(), false, true).seasons
+                    else source.getSeasonList(input)
+                val selection = selectSeasons(seasons, request)
                 JSONObject().put("seasons", JSONArray(selection.seasons.map { animeItem(it, source) }))
                     .put("originalCount", selection.originalCount)
                     .put("returnedCount", selection.seasons.size)
@@ -194,7 +224,10 @@ object AniyomiCompatRuntime {
                     .put("truncatedCount", selection.truncatedCount)
             }
             "chapters", "episodes" -> atOperationStage("source_episodes") {
-                val selection = selectEpisodes(source.getEpisodeList(input), request)
+                val episodes = if (api == "17")
+                    source.getAnimeEpisodeUpdate(input, emptyList(), false, true).episodes
+                    else source.getEpisodeList(input)
+                val selection = selectEpisodes(episodes, request)
                 JSONObject().put("chapters", JSONArray(selection.episodes.map {
                     JSONObject().put("url", resultText(it.url, 4096)).put("name", resultText(it.name, 512))
                         .put("number", finite(it.episode_number)).put("dateUpload", it.date_upload)
@@ -210,7 +243,7 @@ object AniyomiCompatRuntime {
                 // new hoster surface still use the deprecated episode -> videos
                 // contract. Mirror Aniyomi's EpisodeLoader override detection.
                 val selection = if (api == "14" || !hasHosterFlow(source)) {
-                    resolveLegacyVideos(source, episode)
+                    resolveLegacyVideos(source, episode, request)
                 } else {
                     resolveHosterVideos(source, episode, request)
                 }
@@ -218,6 +251,7 @@ object AniyomiCompatRuntime {
                 var discarded = selection.discardedCount
                 var truncated = selection.truncatedCount
                 var discardedTracks = 0
+                val rowReasons = mutableSetOf<AniyomiVideoRowCapability?>()
                 for (video in selection.videos) {
                     if (result.size >= MAX_VIDEOS) {
                         truncated++
@@ -227,18 +261,28 @@ object AniyomiCompatRuntime {
                         val serialized = videoItem(video)
                         result.add(serialized.item)
                         discardedTracks += serialized.discardedTrackCount
+                    } catch (error: AniyomiVideoRowUnsupported) {
+                        discarded++
+                        rowReasons.add(error.capability)
                     } catch (_: AniyomiResultLimitExceeded) {
                         discarded++
+                        rowReasons.add(null)
                     } catch (_: IllegalArgumentException) {
                         discarded++
+                        rowReasons.add(null)
                     } catch (_: UnsupportedOperationException) {
                         discarded++
+                        rowReasons.add(null)
                     } catch (_: SecurityException) {
                         discarded++
+                        rowReasons.add(null)
                     }
                 }
                 if (result.isEmpty() && discarded > 0) {
-                    throw UnsupportedOperationException("provider_video_rows_unsupported")
+                    selection.resolutionFailure?.let { throw it }
+                    throw AniyomiRuntimeFailure.unsupportedVideoRows(
+                        rowReasons.singleOrNull().takeIf { selection.discardedCount == 0 },
+                    )
                 }
                 JSONObject().put("videos", JSONArray(result))
                     .put("discardedVideoCount", discarded)
@@ -275,6 +319,7 @@ object AniyomiCompatRuntime {
         val attemptedLazyHosterCount: Int = 0,
         val resolvedLazyHosterCount: Int = 0,
         val failedLazyHosterCount: Int = 0,
+        val resolutionFailure: AniyomiRuntimeFailure? = null,
     )
 
     private data class SerializedVideo(
@@ -310,22 +355,31 @@ object AniyomiCompatRuntime {
         return false
     }
 
-    private suspend fun resolveLegacyVideos(source: AnimeSource, episode: SEpisode): VideoSelection {
+    private data class VideoWorkBudget(val deadlineNanos: Long, val loadTimeoutMs: Long)
+
+    private fun videoWorkBudget(request: JSONObject): VideoWorkBudget {
+        val workBudgetMs = request.optLong("hosterWorkBudgetMs", MAX_HOSTER_WORK_MS).also {
+            require(it in 1..MAX_HOSTER_WORK_MS) { "Invalid hoster work budget" }
+        }
+        val loadTimeoutMs = request.optLong("hosterLoadTimeoutMs", MAX_HOSTER_LOAD_MS).also {
+            require(it in 1..MAX_HOSTER_LOAD_MS) { "Invalid hoster load timeout" }
+        }
+        return VideoWorkBudget(System.nanoTime() + workBudgetMs * NANOS_PER_MILLISECOND, loadTimeoutMs)
+    }
+
+    private suspend fun resolveLegacyVideos(source: AnimeSource, episode: SEpisode, request: JSONObject): VideoSelection {
+        val budget = videoWorkBudget(request)
         val originals = source.getVideoList(episode)
         if (originals.size > MAX_ORIGINAL_VIDEOS) throw AniyomiResultLimitExceeded()
         val ordered = if (source is AnimeHttpSource) source.run { originals.sortVideos() } else originals
         val scanned = ordered.take(MAX_VIDEO_SCAN_ITEMS)
-        val resolved = ArrayList<Video>(scanned.size)
-        var discarded = 0
-        for (video in scanned) {
-            val item = resolveLegacyVideo(source, video)
-            if (item == null) discarded++ else resolved.add(item)
-        }
+        val resolved = resolveVideosBounded(source, scanned, budget, legacy = true, availableSlots = MAX_PARALLEL_HOSTERS)
         return VideoSelection(
-            videos = resolved,
+            videos = resolved.videos,
             originalCount = originals.size,
-            discardedCount = discarded,
+            discardedCount = resolved.discarded,
             truncatedCount = originals.size - scanned.size,
+            resolutionFailure = resolved.firstFailure,
         )
     }
 
@@ -335,6 +389,7 @@ object AniyomiCompatRuntime {
         episode: SEpisode,
         request: JSONObject,
     ): VideoSelection {
+        val budget = videoWorkBudget(request)
         val originalHosters = atOperationStage("source_hosters") { source.getHosterList(episode) }
         if (originalHosters.size > MAX_ORIGINAL_HOSTERS) throw AniyomiResultLimitExceeded()
         val orderedHosters = if (source is AnimeHttpSource) source.run { originalHosters.sortHosters() } else originalHosters
@@ -352,38 +407,34 @@ object AniyomiCompatRuntime {
         } else {
             0
         }
-        val hosterLoadTimeoutMs = request.optLong("hosterLoadTimeoutMs", MAX_HOSTER_LOAD_MS).also {
-            require(it in 1..MAX_HOSTER_LOAD_MS) { "Invalid hoster load timeout" }
-        }
         // Classify the entire bounded provider order first. Eager hosters are
         // executed before any opt-in lazy work, but outcomes stay indexed by
         // the provider's sorted order so the flattened result rank is stable.
-        val outcomes = MutableList<HosterLoad>(hosters.size) { HosterLoad.Deferred }
-        val eager = ArrayList<IndexedHoster>(hosters.size)
-        val selectedLazy = ArrayList<IndexedHoster>(lazyHosterLimit)
+        val outcomes = MutableList<BoundedLoad<List<Video>>>(hosters.size) { BoundedLoad.Deferred }
+        val eager = ArrayList<IndexedLoad<eu.kanade.tachiyomi.animesource.model.Hoster>>(hosters.size)
+        val selectedLazy = ArrayList<IndexedLoad<eu.kanade.tachiyomi.animesource.model.Hoster>>(lazyHosterLimit)
         for ((index, hoster) in hosters.withIndex()) {
-            val indexed = IndexedHoster(index, hoster)
+            val indexed = IndexedLoad(index, hoster)
             when {
                 !hoster.lazy -> eager.add(indexed)
                 selectedLazy.size < lazyHosterLimit -> selectedLazy.add(indexed)
             }
         }
-        val schedule = loadHostersBounded(
-            source,
+        val schedule = loadBounded(
             eager + selectedLazy,
-            hosterLoadTimeoutMs,
-        )
+            budget,
+            MAX_PARALLEL_HOSTERS,
+        ) { loadHosterVideos(source, it) }
         schedule.outcomes.forEach { (index, outcome) -> outcomes[index] = outcome }
         // Three hostile eager calls can occupy every hard-bounded slot until
         // worker teardown. Eager rows that could not safely be started are
         // failures; unstarted opt-in lazy rows retain Deferred semantics.
         eager.filterNot { it.index in schedule.launchedIndexes }.forEach { indexed ->
-            outcomes[indexed.index] = HosterLoad.Failed(hosterTimeoutFailure())
+            outcomes[indexed.index] = BoundedLoad.Failed(hosterTimeoutFailure())
         }
 
-        val result = ArrayList<Video>()
+        val scanned = ArrayList<Video>()
         var originalCount = 0
-        var discarded = 0
         var truncated = 0
         var discardedHosters = 0
         var deferredHosters = 0
@@ -393,36 +444,35 @@ object AniyomiCompatRuntime {
         for ((index, outcome) in outcomes.withIndex()) {
             val hoster = hosters[index]
             when (outcome) {
-                HosterLoad.Deferred -> deferredHosters++
-                is HosterLoad.Failed -> {
+                BoundedLoad.Deferred -> deferredHosters++
+                is BoundedLoad.Failed -> {
+                    if (!isRecoverableMirrorFailure(outcome.failure)) throw outcome.failure
                     discardedHosters++
                     if (hoster.lazy) failedLazyHosters++
                     if (firstHosterFailure == null) firstHosterFailure = outcome.failure
                 }
-                is HosterLoad.Ready -> {
+                is BoundedLoad.Ready -> {
                     if (hoster.lazy) resolvedLazyHosters++
-                    val originalVideos = outcome.videos
+                    val originalVideos = outcome.value
                     originalCount += originalVideos.size
-                    val remainingScan = (MAX_VIDEO_SCAN_ITEMS - result.size - discarded).coerceAtLeast(0)
+                    val remainingScan = (MAX_VIDEO_SCAN_ITEMS - scanned.size).coerceAtLeast(0)
                     val unresolved = originalVideos.take(remainingScan)
                     truncated += originalVideos.size - unresolved.size
-                    for (video in unresolved) {
-                        try {
-                            val resolved = resolveCurrentVideo(source, video)
-                            if (resolved == null) discarded++ else result.add(resolved)
-                        } catch (error: Throwable) {
-                            rethrowFatal(error)
-                            discarded++
-                        }
-                    }
+                    scanned.addAll(unresolved)
                 }
             }
         }
-        if (result.isEmpty() && originalCount == 0 && firstHosterFailure != null) throw firstHosterFailure
+        if (scanned.isEmpty() && originalCount == 0 && firstHosterFailure != null) throw firstHosterFailure
+        // The hoster phase can leave stubborn timed-out calls alive until the
+        // disposable process exits. Carry those occupied slots forward instead
+        // of starting another full pool, and keep already-ready videos without
+        // additional provider calls even if no work budget remains.
+        val resolved = resolveVideosBounded(source, scanned, budget, legacy = false,
+            availableSlots = (MAX_PARALLEL_HOSTERS - schedule.unsettledCalls).coerceAtLeast(0))
         return VideoSelection(
-            videos = result,
+            videos = resolved.videos,
             originalCount = originalCount,
-            discardedCount = discarded,
+            discardedCount = resolved.discarded,
             truncatedCount = truncated,
             truncatedHosterCount = originalHosters.size - hosters.size,
             discardedHosterCount = discardedHosters,
@@ -433,17 +483,19 @@ object AniyomiCompatRuntime {
             attemptedLazyHosterCount = selectedLazy.count { it.index in schedule.launchedIndexes },
             resolvedLazyHosterCount = resolvedLazyHosters,
             failedLazyHosterCount = failedLazyHosters,
+            resolutionFailure = resolved.firstFailure ?: firstHosterFailure,
         )
     }
 
-    private data class IndexedHoster(
+    private data class IndexedLoad<T>(
         val index: Int,
-        val hoster: eu.kanade.tachiyomi.animesource.model.Hoster,
+        val argument: T,
     )
 
-    private data class FinishedHosterLoad(
+    private data class FinishedLoad<T>(
         val index: Int,
-        val outcome: HosterLoad?,
+        val outcome: BoundedLoad<T>?,
+        val cancellation: CancellationException? = null,
     )
 
     private data class ActiveHosterLoad(
@@ -452,9 +504,10 @@ object AniyomiCompatRuntime {
         var timedOut: Boolean = false,
     )
 
-    private data class HosterSchedule(
-        val outcomes: Map<Int, HosterLoad>,
+    private data class LoadSchedule<T>(
+        val outcomes: Map<Int, BoundedLoad<T>>,
         val launchedIndexes: Set<Int>,
+        val unsettledCalls: Int,
     )
 
     /**
@@ -465,21 +518,24 @@ object AniyomiCompatRuntime {
      * safe slot can advance, the disposable worker's existing process teardown
      * remains the final containment boundary.
      */
-    private suspend fun loadHostersBounded(
-        source: AnimeSource,
-        hosters: List<IndexedHoster>,
-        timeoutMs: Long,
-    ): HosterSchedule {
-        if (hosters.isEmpty()) return HosterSchedule(emptyMap(), emptySet())
-        val pending = java.util.ArrayDeque(hosters)
-        val completions = Channel<FinishedHosterLoad>(Channel.UNLIMITED)
+    private suspend fun <T, R> loadBounded(
+        items: List<IndexedLoad<T>>,
+        budget: VideoWorkBudget,
+        capacity: Int,
+        action: suspend (T) -> BoundedLoad<R>,
+    ): LoadSchedule<R> {
+        require(capacity in 0..MAX_PARALLEL_HOSTERS)
+        if (items.isEmpty() || capacity == 0) return LoadSchedule(emptyMap(), emptySet(), 0)
+        val pending = java.util.ArrayDeque(items)
+        val completions = Channel<FinishedLoad<R>>(items.size)
         val taskScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val active = HashMap<Int, ActiveHosterLoad>(MAX_PARALLEL_HOSTERS)
-        val completed = HashMap<Int, HosterLoad>(hosters.size)
-        val launched = HashSet<Int>(hosters.size)
+        val active = HashMap<Int, ActiveHosterLoad>(capacity)
+        val completed = HashMap<Int, BoundedLoad<R>>(items.size)
+        val launched = HashSet<Int>(items.size)
 
-        fun accept(finished: FinishedHosterLoad) {
+        fun accept(finished: FinishedLoad<R>) {
             val state = active.remove(finished.index) ?: return
+            if (!state.timedOut) finished.cancellation?.let { throw it }
             if (!state.timedOut && finished.outcome != null) {
                 completed[finished.index] = finished.outcome
             }
@@ -487,16 +543,19 @@ object AniyomiCompatRuntime {
 
         try {
             while (pending.isNotEmpty() || active.isNotEmpty()) {
-                while (pending.isNotEmpty() && active.size < MAX_PARALLEL_HOSTERS) {
+                currentCoroutineContext().ensureActive()
+                while (pending.isNotEmpty() && active.size < capacity &&
+                    System.nanoTime() < budget.deadlineNanos) {
                     val indexed = pending.removeFirst()
-                    val deadlineNanos = System.nanoTime() + timeoutMs * NANOS_PER_MILLISECOND
+                    val deadlineNanos = minOf(budget.deadlineNanos,
+                        System.nanoTime() + budget.loadTimeoutMs * NANOS_PER_MILLISECOND)
                     val job = taskScope.launch {
-                        val outcome = try {
-                            loadHosterVideos(source, indexed.hoster)
-                        } catch (_: CancellationException) {
-                            null
+                        val finished: FinishedLoad<R> = try {
+                            FinishedLoad(indexed.index, action(indexed.argument))
+                        } catch (error: CancellationException) {
+                            FinishedLoad(indexed.index, null, error.takeIf { isActive })
                         }
-                        completions.trySend(FinishedHosterLoad(indexed.index, outcome))
+                        completions.trySend(finished)
                     }
                     active[indexed.index] = ActiveHosterLoad(job, deadlineNanos)
                     launched.add(indexed.index)
@@ -511,17 +570,21 @@ object AniyomiCompatRuntime {
                 active.forEach { (index, state) ->
                     if (!state.timedOut && now >= state.deadlineNanos) {
                         state.timedOut = true
-                        completed[index] = HosterLoad.Failed(hosterTimeoutFailure())
+                        completed[index] = BoundedLoad.Failed(hosterTimeoutFailure())
                         state.job.cancel()
                     }
                 }
 
+                // Harvest completed siblings before returning; one slow hoster
+                // must not consume the outer process deadline and erase them.
+                if (now >= budget.deadlineNanos) break
+
                 if (pending.isEmpty() && active.values.all { it.timedOut }) break
-                if (pending.isNotEmpty() && active.size == MAX_PARALLEL_HOSTERS &&
+                if (pending.isNotEmpty() && active.size == capacity &&
                     active.values.all { it.timedOut }
                 ) break
                 if (active.isEmpty() ||
-                    pending.isNotEmpty() && active.size < MAX_PARALLEL_HOSTERS
+                    pending.isNotEmpty() && active.size < capacity
                 ) continue
 
                 val nextDeadline = active.values
@@ -541,7 +604,9 @@ object AniyomiCompatRuntime {
             taskScope.cancel()
             completions.close()
         }
-        return HosterSchedule(completed, launched)
+        // Cancel does not mean a provider's blocking call has exited. Any
+        // outstanding job still occupies a slot in the next extraction phase.
+        return LoadSchedule(completed, launched, active.values.count { !it.job.isCompleted })
     }
 
     private fun hosterTimeoutFailure(): AniyomiRuntimeFailure = AniyomiRuntimeFailure.describe(
@@ -549,34 +614,90 @@ object AniyomiCompatRuntime {
         "source_videos",
     )
 
-    private sealed interface HosterLoad {
-        data class Ready(val videos: List<Video>) : HosterLoad
-        data class Failed(val failure: AniyomiRuntimeFailure) : HosterLoad
-        data object Deferred : HosterLoad
+    private sealed interface BoundedLoad<out T> {
+        data class Ready<T>(val value: T) : BoundedLoad<T>
+        data class Failed(val failure: AniyomiRuntimeFailure) : BoundedLoad<Nothing>
+        data object Deferred : BoundedLoad<Nothing>
     }
 
-    private suspend fun loadHosterVideos(source: AnimeSource, hoster: eu.kanade.tachiyomi.animesource.model.Hoster): HosterLoad = try {
+    private suspend fun loadHosterVideos(source: AnimeSource, hoster: eu.kanade.tachiyomi.animesource.model.Hoster): BoundedLoad<List<Video>> = try {
         val originals = atOperationStage("source_videos") { hoster.videoList ?: source.getVideoList(hoster) }
         if (originals.size > MAX_ORIGINAL_VIDEOS) throw AniyomiResultLimitExceeded()
         val ordered = if (source is AnimeHttpSource) source.run { originals.sortVideos() } else originals
-        HosterLoad.Ready(ordered)
+        BoundedLoad.Ready(ordered)
     } catch (error: Throwable) {
-        if (error is VirtualMachineError || error is ThreadDeath) throw error
-        if (error is CancellationException) {
-            // A scheduler/worker cancellation makes this coroutine inactive and
-            // must propagate to the wrapper's null outcome. A provider-owned
-            // withTimeout throws TimeoutCancellationException while this outer
-            // hoster job remains active; retain it as a real, isolated hoster
-            // failure so successful siblings and lazy-count invariants survive.
-            currentCoroutineContext().ensureActive()
-        }
-        HosterLoad.Failed(
-            error as? AniyomiRuntimeFailure ?: AniyomiRuntimeFailure.describe(error, "source_videos"),
-        )
+        classifyMirrorFailure(error)
     }
 
-    private fun rethrowFatal(error: Throwable) {
-        if (error is VirtualMachineError || error is ThreadDeath || error is CancellationException) throw error
+    private suspend fun classifyMirrorFailure(error: Throwable): BoundedLoad.Failed {
+        if (error is VirtualMachineError || error is ThreadDeath) throw error
+        currentCoroutineContext().ensureActive()
+        // A provider-owned withTimeout can fail one mirror while this job
+        // remains active. Other cancellation must leave the scheduler.
+        if (error is CancellationException && error !is TimeoutCancellationException) throw error
+        return BoundedLoad.Failed(AniyomiRuntimeFailure.describe(error, "source_videos"))
+    }
+
+    private fun isRecoverableMirrorFailure(failure: AniyomiRuntimeFailure): Boolean =
+        failure.brokerFailure !in setOf("policy", "unsupported", "invalid") &&
+            (failure.errorCode == "extension_hoster_timeout" ||
+                failure.errorCode == "extension_execution_failed" && failure.category in setOf("io", "http_access_denied", "invalid_input", "execution") ||
+                // A known optional mirror parser can be missing while a sibling
+                // is already playable. Broker and sandbox failures stay fatal.
+                failure.errorCode == "unsupported_extension_capability" &&
+                failure.category == "unsupported_capability" &&
+                failure.stage == "source_videos" &&
+                failure.capabilityCode in OPTIONAL_MIRROR_PARSER_CAPABILITIES)
+
+    private val OPTIONAL_MIRROR_PARSER_CAPABILITIES = setOf("anime_hoster_video_parse", "anime_video_url_parse")
+
+    private data class ResolvedVideos(val videos: List<Video>, val discarded: Int, val firstFailure: AniyomiRuntimeFailure?)
+
+    private suspend fun resolveVideosBounded(
+        source: AnimeSource,
+        videos: List<Video>,
+        budget: VideoWorkBudget,
+        legacy: Boolean,
+        availableSlots: Int,
+    ): ResolvedVideos {
+        val outcomes = MutableList<BoundedLoad<Video?>>(videos.size) { BoundedLoad.Deferred }
+        val pending = ArrayList<IndexedLoad<Video>>(videos.size)
+        videos.forEachIndexed { index, video ->
+            val requiresResolution = source is AnimeHttpSource &&
+                (video.videoUrl.isBlank() || video.videoUrl == "null" || !legacy && !video.initialized)
+            if (requiresResolution) pending.add(IndexedLoad(index, video))
+            else outcomes[index] = BoundedLoad.Ready(video)
+        }
+        val schedule = loadBounded(pending, budget, availableSlots) { video ->
+            try {
+                BoundedLoad.Ready(if (legacy) resolveLegacyVideo(source, video) else resolveCurrentVideo(source, video))
+            } catch (error: Throwable) {
+                classifyMirrorFailure(error)
+            }
+        }
+        schedule.outcomes.forEach { (index, outcome) -> outcomes[index] = outcome }
+        val result = ArrayList<Video>(videos.size)
+        var discarded = 0
+        var firstFailure: AniyomiRuntimeFailure? = null
+        for (outcome in outcomes) {
+            currentCoroutineContext().ensureActive()
+            when (outcome) {
+                BoundedLoad.Deferred -> {
+                    discarded++
+                    if (firstFailure == null) firstFailure = hosterTimeoutFailure()
+                }
+                is BoundedLoad.Failed -> {
+                    if (!isRecoverableMirrorFailure(outcome.failure)) throw outcome.failure
+                    discarded++
+                    if (firstFailure == null) firstFailure = outcome.failure
+                }
+                is BoundedLoad.Ready -> {
+                    if (outcome.value == null) discarded++ else result.add(outcome.value)
+                }
+            }
+        }
+        if (result.isEmpty() && firstFailure != null) throw firstFailure
+        return ResolvedVideos(result, discarded, firstFailure)
     }
 
     private suspend fun resolveCurrentVideo(source: AnimeSource, video: Video): Video? {
@@ -597,7 +718,8 @@ object AniyomiCompatRuntime {
     private suspend fun resolveLegacyVideo(source: AnimeSource, video: Video): Video? {
         if ((video.videoUrl.isBlank() || video.videoUrl == "null") && source is AnimeHttpSource) {
             @Suppress("DEPRECATION")
-            video.videoUrl = source.getVideoUrl(video)
+            val url = source.getVideoUrl(video)
+            return video.copy(videoUrl = url)
         }
         return video
     }
@@ -688,33 +810,51 @@ object AniyomiCompatRuntime {
         return (prefix ?: ordinal)?.toIntOrNull()
     }
 
-    private suspend fun manga(source: Source, request: JSONObject): JSONObject {
-        val input = SManga.create().apply { url = request.optString("url"); title = request.optString("title") }
+    private suspend fun manga(source: Source, api: String, request: JSONObject): JSONObject {
+        val input = SManga.create().apply {
+            url = request.optString("url"); title = request.optString("title")
+            request.optJSONObject("mangaMemo")?.let { memo = privateMemo(it) }
+        }
         return when (request.getString("operation")) {
             "search" -> atOperationStage("source_search") {
-                val catalogue = source as? CatalogueSource ?: unsupported()
-                val page = catalogue.getSearchManga(page(request), request.optString("query"), catalogue.getFilterList())
+                val catalogue = if (api == "1.6") source else source as? CatalogueSource ?: unsupported()
+                // This screen performs plain title search, not provider-specific
+                // advanced filtering. Published 1.6 APKs bundle an obfuscated
+                // KeiSource whose optional filters read disk caches and launch
+                // GlobalScope jobs; the exact-name parent adapter cannot replace
+                // that class. Do not enter that optional path for a basic search.
+                // Legacy sources retain their established default filters.
+                val filters = if (api == "1.6") FilterList() else catalogue.getFilterList()
+                val page = catalogue.getSearchManga(page(request), request.optString("query"), filters)
                 val selection = boundedPrefix(page.mangas, MAX_SEARCH_ITEMS, MAX_ORIGINAL_SEARCH_ITEMS)
                 JSONObject().put("items", JSONArray(selection.items.map { mangaItem(it, source) }))
                     .put("hasNextPage", page.hasNextPage)
                     .putResultCounts(selection.originalCount, selection.items.size, selection.truncatedCount)
             }
             "details" -> atOperationStage("source_details") {
-                val detail = source.getMangaDetails(input)
+                val detail = if (api == "1.6") {
+                    source.getMangaUpdate(input, emptyList(), fetchDetails = true, fetchChapters = false).manga
+                } else source.getMangaDetails(input)
                 if (runCatching { detail.url }.getOrDefault("").isBlank()) detail.url = input.url
                 if (runCatching { detail.title }.getOrDefault("").isBlank()) detail.title = input.title
                 JSONObject().put("item", mangaItem(detail, source))
             }
             "chapters" -> atOperationStage("source_chapters") {
-                val chapters = bounded(source.getChapterList(input), MAX_CHAPTERS)
+                val chapters = bounded(if (api == "1.6") {
+                    source.getMangaUpdate(input, emptyList(), fetchDetails = false, fetchChapters = true).chapters
+                } else source.getChapterList(input), MAX_CHAPTERS)
                 JSONObject().put("chapters", JSONArray(chapters.map {
                     JSONObject().put("url", resultText(it.url, 4096)).put("name", resultText(it.name, 512))
                         .put("number", finite(it.chapter_number)).put("dateUpload", it.date_upload)
                         .put("scanlator", optionalResultText(it.scanlator, 256))
+                        .put("memo", serializedMemo(it.memo))
                 })).putResultCounts(chapters.size, chapters.size, truncated = 0)
             }
             "pages" -> atOperationStage("source_pages") {
-                val chapter = SChapter.create().apply { url = input.url; name = input.title }
+                val chapter = SChapter.create().apply {
+                    url = input.url; name = input.title
+                    request.optJSONObject("chapterMemo")?.let { memo = privateMemo(it) }
+                }
                 val pages = bounded(source.getPageList(chapter), MAX_PAGES)
                 val mapped = pages.map { page ->
                     val httpSource = source as? HttpSource
@@ -756,15 +896,39 @@ object AniyomiCompatRuntime {
         .put("description", optionalResultText(item.description, 16 * 1024))
         .put("author", optionalResultText(item.author, 512)).put("artist", optionalResultText(item.artist, 512))
         .put("genre", optionalResultText(item.genre, 1024)).put("status", item.status)
+        .put("memo", serializedMemo(item.memo))
+
+    // Memo can contain source-private state. It stays in the worker/native
+    // boundary; result sanitization removes it before Flutter or diagnostics.
+    private fun serializedMemo(memo: kotlinx.serialization.json.JsonObject): JSONObject {
+        val text = memo.toString()
+        require(text.toByteArray(Charsets.UTF_8).size <= 16 * 1024) { "Provider memo exceeds limit" }
+        return JSONObject(text)
+    }
+
+    private fun privateMemo(memo: JSONObject): kotlinx.serialization.json.JsonObject {
+        val text = memo.toString()
+        require(text.toByteArray(Charsets.UTF_8).size <= 16 * 1024) { "Provider memo exceeds limit" }
+        return Json.parseToJsonElement(text) as kotlinx.serialization.json.JsonObject
+    }
 
     private fun videoItem(video: Video): SerializedVideo {
-        if (video.mpvArgs.isNotEmpty() || video.ffmpegStreamArgs.isNotEmpty() || video.ffmpegVideoArgs.isNotEmpty()) {
-            throw UnsupportedOperationException("Provider native player and FFmpeg arguments are forbidden")
+        // Some current providers add this exact demuxer hint to every otherwise
+        // standard HTTPS/HLS row. It is advisory, not a prerequisite to extraction.
+        // Discard it: NEVER forward provider options to MPV/FFmpeg/Media3. All
+        // other native arguments (including combined options) remain forbidden.
+        if (video.mpvArgs.any { it != ("demuxer-lavf-o" to "force_mpegts=1") } ||
+            video.ffmpegStreamArgs.any { it != ("force_mpegts" to "1") } ||
+            video.ffmpegVideoArgs.isNotEmpty()
+        ) {
+            throw AniyomiVideoRowUnsupported(AniyomiVideoRowCapability.NATIVE_ARGUMENTS)
         }
         val subtitles = tracks(video.subtitleTracks)
         val audio = tracks(video.audioTracks)
-        val item = boundedRow(JSONObject().put("url", mediaUrl(video.videoUrl)).put("quality", resultText(video.videoTitle, 160))
-            .put("headers", safeHeaders(video.headers)).put("subtitleTracks", subtitles.items)
+        val url = mediaUrl(video.videoUrl)
+        val playbackHeaders = M3u8ServerManager.playbackHeadersFor(url)
+        val item = boundedRow(JSONObject().put("url", url).put("quality", resultText(video.videoTitle, 160))
+            .put("headers", safeHeaders(video.headers, playbackHeaders)).put("subtitleTracks", subtitles.items)
             .put("audioTracks", audio.items), MAX_VIDEO_ROW_BYTES)
         return SerializedVideo(item, subtitles.discardedCount + audio.discardedCount)
     }
@@ -782,7 +946,10 @@ object AniyomiCompatRuntime {
         return SerializedTracks(JSONArray(items), discarded)
     }
 
-    private fun safeHeaders(headers: Headers?): JSONObject = JSONObject().apply {
+    private fun safeHeaders(
+        headers: Headers?,
+        playbackHeaders: M3u8ServerManager.PlaybackHeaders?,
+    ): JSONObject = JSONObject().apply {
         headers?.names()?.forEach { name ->
             // Only playback headers, never cookies, credentials, Host or proxy controls.
             val values = headers.values(name)
@@ -813,9 +980,15 @@ object AniyomiCompatRuntime {
                     name,
                     safeFetchMetadataValue(values.last(), setOf("cross-site", "none", "same-origin", "same-site")),
                 )
-                else -> throw UnsupportedOperationException("Unsupported provider media header")
+                else -> throw AniyomiVideoRowUnsupported(AniyomiVideoRowCapability.MEDIA_HEADER)
             }
         }
+        // The safe helper already validates these known fields. They belong to
+        // this exact playlist only; explicit Video headers take precedence.
+        playbackHeaders?.referer?.takeIf { headers?.get("Referer") == null }
+            ?.let { put("Referer", resultText(it, 2048)) }
+        playbackHeaders?.userAgent?.takeIf { headers?.get("User-Agent") == null }
+            ?.let { put("User-Agent", resultText(it, 1024)) }
         require(toString().length <= 8192) { "Provider media headers exceed limit" }
     }
 
@@ -910,7 +1083,6 @@ object AniyomiCompatRuntime {
 
     private fun optionalResultText(value: String?, maximum: Int): String? = value?.let { resultText(it, maximum) }
     private fun unsupported(): Nothing = throw UnsupportedOperationException("Operation is outside the experimental compatibility subset")
-    private const val MAX_SOURCES = 32
     private const val MAX_SEARCH_ITEMS = 100
     private const val MAX_ORIGINAL_SEARCH_ITEMS = 10_000
     private const val MAX_CHAPTERS = 2000

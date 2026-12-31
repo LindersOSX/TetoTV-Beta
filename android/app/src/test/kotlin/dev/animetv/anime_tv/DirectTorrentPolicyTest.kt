@@ -9,6 +9,17 @@ import org.junit.Test
 
 class DirectTorrentPolicyTest {
     @Test
+    fun `desktop paths reject Windows devices streams traversal and ambiguity`() {
+        assertTrue(DirectTorrentPolicy.isSafeWindowsRelativePath("Series/episode 03.mkv"))
+        assertTrue(DirectTorrentPolicy.isSafeWindowsRelativePath("漫画/第03話.mkv"))
+        for (path in listOf("", "../ep.mkv", "Series/../ep.mkv", "/ep.mkv", "C:/ep.mkv",
+            "\\\\server\\share\\ep.mkv", "Series/NUL.mkv", "Series/COM1.txt", "Series/LPT9",
+            "Series/file.mkv:secret", "Series/ep.mkv.", "Series/ep.mkv ", "Series//ep.mkv")) {
+            assertFalse(path, DirectTorrentPolicy.isSafeWindowsRelativePath(path))
+        }
+    }
+
+    @Test
     fun `runtime capability accepts arm64 on 16 KiB pages`() {
         assertTrue(
             supportsDirectTorrentRuntime(
@@ -120,6 +131,24 @@ class DirectTorrentPolicyTest {
         )
 
         assertEquals(selected, DirectTorrentPolicy.chooseVideoFile(files, 7, null))
+    }
+
+    @Test
+    fun `compact chapter file matches a corroborated season only`() {
+        val first = candidate(0, "Show [Cap.101].mkv", 2_000)
+        val second = candidate(1, "Show [Cap.201].mkv", 1_000)
+        val batch = candidate(2, "Show [Cap.201-203].mkv", 5_000)
+
+        assertEquals(
+            second,
+            DirectTorrentPolicy.chooseVideoFile(
+                listOf(first, second, batch), 1, first.index, requestedSeason = 2,
+            ),
+        )
+        assertNull(DirectTorrentPolicy.chooseVideoFile(listOf(second), 1, null))
+        assertNull(
+            DirectTorrentPolicy.chooseVideoFile(listOf(batch), 1, null, requestedSeason = 2),
+        )
     }
 
     @Test

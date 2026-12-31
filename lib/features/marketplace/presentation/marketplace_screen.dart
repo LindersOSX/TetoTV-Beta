@@ -1,25 +1,67 @@
+import 'package:anime_tv/core/widgets/teto_dialog.dart';
+import 'package:anime_tv/features/streaming/presentation/stream_source_setup_notice.dart';
+import 'http_stream_addons_panel.dart';
+import 'package:anime_tv/features/streaming/application/http_stream_addons_controller.dart';
+import 'package:anime_tv/core/widgets/teto_confirmation_dialog.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
 import 'package:anime_tv/features/aniyomi/application/aniyomi_controller.dart';
+import 'package:anime_tv/features/aniyomi/data/aniyomi_repository_error.dart';
 import 'package:anime_tv/features/aniyomi/presentation/aniyomi_screen.dart';
+import 'package:anime_tv/features/aniyomi/domain/aniyomi_catalog_filter.dart';
+import 'package:anime_tv/features/aniyomi/domain/aniyomi_repository_models.dart';
+import 'package:anime_tv/features/aniyomi/presentation/aniyomi_extension_filter_dialog.dart';
 import 'dart:async';
 
+import 'package:anime_tv/core/config/feature_availability.dart';
+
 import 'package:anime_tv/core/layout/adaptive_layout.dart';
-import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/widgets/teto_back_button.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/core/widgets/tv_text_input.dart';
+import 'package:anime_tv/core/widgets/teto_switch_indicator.dart';
+import 'package:anime_tv/core/widgets/source_catalog_card.dart';
+import 'package:anime_tv/core/preferences/source_audio_support.dart';
+import 'package:anime_tv/core/widgets/source_audio_badge.dart';
 import 'package:anime_tv/features/manga/application/manga_feature_availability.dart';
 import 'package:anime_tv/features/marketplace/application/marketplace_controller.dart';
+import 'package:anime_tv/features/marketplace/application/setup_extension_selection_controller.dart';
 import 'package:anime_tv/features/marketplace/domain/addon_models.dart';
 import 'package:anime_tv/features/marketplace/presentation/source_pairing_dialog.dart';
+import 'package:anime_tv/features/marketplace/presentation/installed_provider_card.dart';
+import 'package:anime_tv/features/marketplace/presentation/manga_catalog_sources_panel.dart';
+import 'package:anime_tv/features/marketplace/presentation/source_links_dialog.dart';
+import 'package:anime_tv/features/settings/application/settings_preferences_controller.dart';
 import 'package:anime_tv/features/streaming/application/user_torrent_sources_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 
+enum ManageSourcesTab { installed, browse, repositories }
+
 class MarketplaceScreen extends ConsumerStatefulWidget {
-  const MarketplaceScreen({super.key});
+  const MarketplaceScreen({
+    this.initialTab = ManageSourcesTab.installed,
+    this.setupMode = false,
+    this.setupHeader,
+    this.onSetupInstallBusyChanged,
+    this.setupSelectionController,
+    this.setupContinueFocusNode,
+    super.key,
+  });
+  final ManageSourcesTab initialTab;
+
+  /// Reuses the real catalog and approval flow inside onboarding's own chrome.
+  final bool setupMode;
+
+  /// Onboarding guidance shares the catalog viewport so large text and short
+  /// displays can scroll it away while the parent keeps its actions visible.
+  final Widget? setupHeader;
+  final ValueChanged<bool>? onSetupInstallBusyChanged;
+  final SetupExtensionSelectionController? setupSelectionController;
+  final FocusNode? setupContinueFocusNode;
 
   @override
   ConsumerState<MarketplaceScreen> createState() => _MarketplaceScreenState();
@@ -33,6 +75,49 @@ class _MarketplaceFocusTarget {
 }
 
 class _MarketplaceScreenState extends ConsumerState<MarketplaceScreen> {
+  final _hubFocus = FocusNode(
+    debugLabel: 'Manage sources hub',
+    canRequestFocus: false,
+  );
+  final _search = TextEditingController();
+  final _contentScroll = ScrollController();
+  late ManageSourcesTab _tab;
+  bool _httpPanelVisible = false;
+  @override
+  void initState() {
+    super.initState();
+    _tab = widget.setupMode ? ManageSourcesTab.browse : widget.initialTab;
+    _search.addListener(() => setState(() {}));
+    _attachSelectionController();
+  }
+
+  void _attachSelectionController() => widget.setupSelectionController?.attach(
+    owner: this,
+    install: _installSelected,
+    focusCatalog: _returnToCatalog,
+  );
+
+  @override
+  void didUpdateWidget(covariant MarketplaceScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.setupSelectionController != widget.setupSelectionController) {
+      oldWidget.setupSelectionController?.detach(this);
+      _attachSelectionController();
+    }
+  }
+
+  void _publishSelection() => widget.setupSelectionController?.update(
+    count: _selectionCount,
+    installing: _batchBusy,
+    message: _batchStatus,
+  );
+
+  void _selectTab(ManageSourcesTab tab) {
+    if (_tab == tab) return;
+    setState(() => _tab = tab);
+    if (_contentScroll.hasClients) _contentScroll.jumpTo(0);
+  }
+
   final FocusNode _backFocus = FocusNode(debugLabel: 'Marketplace: Settings');
   final FocusNode _refreshFocus = FocusNode(debugLabel: 'Marketplace: Refresh');
   final FocusNode _phoneFocus = FocusNode(
@@ -40,9 +125,6 @@ class _MarketplaceScreenState extends ConsumerState<MarketplaceScreen> {
   );
   final FocusNode _addManifestFocus = FocusNode(
     debugLabel: 'Marketplace: Add Torrent source manifests',
-  );
-  final FocusNode _addRepositoryFocus = FocusNode(
-    debugLabel: 'Marketplace: Add Marketplace repositories',
   );
   final FocusNode _testAllProvidersFocus = FocusNode(
     debugLabel: 'Marketplace: Test all installed providers',
@@ -55,18 +137,250 @@ class _MarketplaceScreenState extends ConsumerState<MarketplaceScreen> {
   );
   final Map<String, FocusNode> _dynamicFocusNodes = {};
   String? _catalogLanguage;
+  bool _catalogLanguageChanged = false;
+  SourceCatalogKind _catalogMediaKind = SourceCatalogKind.all;
   MarketplaceCatalogSort _catalogSort = MarketplaceCatalogSort.name;
+  AniyomiCatalogFilters _extensionFilters = const AniyomiCatalogFilters();
+  SourceAudioFilter _audioFilter = SourceAudioFilter.all;
+  final _selectedWeb = <String, MarketplaceAddon>{};
+  final _selectedNative = <String, AniyomiRepositoryExtension>{};
+  bool _batchBusy = false;
+  String? _batchStatus;
+  bool _navigationScrollPending = false;
+  FocusNode? _lastCatalogFocus;
+
+  int get _selectionCount => _selectedWeb.length + _selectedNative.length;
+
+  Future<bool> _installSelected() async {
+    if (!FeatureAvailability.extensionCatalogs) return true;
+    if (_batchBusy) return false;
+    if (_selectionCount == 0) return true;
+    final web = _selectedWeb.values.toList();
+    final native = _selectedNative.values.toList();
+    final nativeController = native.isEmpty
+        ? null
+        : ref.read(aniyomiControllerProvider.notifier);
+    final access = nativeController?.gateway.generation;
+    final webController = ref.read(marketplaceControllerProvider.notifier);
+    final inspected =
+        <
+          ({
+            AniyomiRepositoryExtension extension,
+            String id,
+            String signer,
+            bool requiresLocalProxy,
+          })
+        >[];
+    final failures = <String>[];
+    final discoveryFailures = <String>[];
+    var installed = 0;
+    setState(() {
+      _batchBusy = true;
+      _batchStatus = null;
+    });
+    _publishSelection();
+    widget.onSetupInstallBusyChanged?.call(true);
+    try {
+      // Verify every APK before the single batch trust review. Never replace
+      // native inspection, signature validation or the approval lease.
+      for (final extension in native) {
+        if (!mounted) return false;
+        setState(() {
+          _batchStatus = context.tr('Checking extensions…');
+        });
+        _publishSelection();
+        try {
+          final result = await nativeController!.inspect(extension);
+          nativeController.gateway.check(access!);
+          inspected.add((
+            extension: extension,
+            id: result['inspectionId'] as String,
+            signer: result['certificateSha256'] as String,
+            requiresLocalProxy: result['requiresLocalProxy'] == true,
+          ));
+        } catch (_) {
+          failures.add(extension.name);
+        }
+      }
+      if (!mounted) return false;
+      if (web.isNotEmpty || inspected.isNotEmpty) {
+        final accepted = await showTetoDialog<bool>(
+          context: context,
+          builder: (dialogContext) => TetoDialogPanel(
+            title: 'Install selected extensions?',
+            icon: Icons.extension_outlined,
+            message:
+                'Extensions are third-party executable code. Install only ones you trust. Signature verification checks identity, not safety.',
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final addon in web)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: Text('${addon.name} • Seanime'),
+                  ),
+                for (final entry in inspected)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text('${entry.extension.name} • Aniyomi'),
+                        Text(entry.extension.packageName),
+                        if (entry.extension.kind == AniyomiMediaKind.anime &&
+                            entry.requiresLocalProxy)
+                          LocalizedText(
+                            'Playback unavailable • this extension includes a local streaming server that TetoTV does not support.',
+                            style: TextStyle(
+                              color: Theme.of(dialogContext).colorScheme.error,
+                            ),
+                          ),
+                        const LocalizedText('Verified signer (SHA-256)'),
+                        SelectableText(entry.signer),
+                      ],
+                    ),
+                  ),
+                if (web.isNotEmpty)
+                  const LocalizedText(
+                    'This third-party provider may access public HTTPS websites. It cannot access TetoTV tokens, device files, or native Android APIs. Only install repositories you trust.',
+                  ),
+                if (failures.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  const LocalizedText(
+                    'These extensions could not be installed. Keep them selected to retry.',
+                  ),
+                  for (final name in failures) Text(name),
+                ],
+              ],
+            ),
+            actions: [
+              TetoPanelAction(
+                label: 'Cancel',
+                icon: Icons.close_rounded,
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+              ),
+              TetoPanelAction(
+                label: 'Install selected',
+                icon: Icons.download_rounded,
+                primary: true,
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+              ),
+            ],
+          ),
+        );
+        if (!mounted || accepted != true) return false;
+        final total = web.length + inspected.length;
+        var completed = 0;
+        void progress() {
+          setState(() {
+            _batchStatus = context.tr('Installing {current} of {total}…', {
+              'current': completed + 1,
+              'total': total,
+            });
+          });
+          _publishSelection();
+        }
+
+        for (final addon in web) {
+          if (!mounted) return false;
+          progress();
+          try {
+            await webController.install(addon);
+            if (!mounted) return false;
+            _selectedWeb.remove(addon.id);
+            installed++;
+          } catch (_) {
+            failures.add(addon.name);
+          }
+          completed++;
+        }
+        for (final entry in inspected) {
+          if (!mounted) return false;
+          progress();
+          try {
+            nativeController!.gateway.check(access!);
+            await nativeController.approve(entry.id);
+            if (!mounted) return false;
+            _selectedNative.remove(entry.extension.identityKey);
+            installed++;
+            if (ref
+                    .read(aniyomiControllerProvider)
+                    .readiness[entry.extension.identityKey]
+                    ?.stage ==
+                AniyomiReadinessStage.failed) {
+              discoveryFailures.add(entry.extension.name);
+            }
+          } catch (_) {
+            failures.add(entry.extension.name);
+          }
+          completed++;
+        }
+      }
+      if (!mounted) return false;
+      setState(() {
+        _batchStatus = context.tr('{count} installed', {'count': installed});
+      });
+      if (failures.isNotEmpty || discoveryFailures.isNotEmpty) {
+        await showTetoDialog<void>(
+          context: context,
+          builder: (dialogContext) => TetoDialogPanel(
+            title: failures.isNotEmpty
+                ? 'Some extensions could not be installed'
+                : 'Some extensions need attention',
+            icon: Icons.error_outline_rounded,
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (failures.isNotEmpty) ...[
+                  const LocalizedText(
+                    'These extensions could not be installed. Keep them selected to retry.',
+                  ),
+                  for (final name in failures) Text(name),
+                ],
+                if (discoveryFailures.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  const LocalizedText(
+                    'Extension installed, but source discovery failed. Retry from Installed extensions.',
+                  ),
+                  for (final name in discoveryFailures) Text(name),
+                ],
+              ],
+            ),
+            actions: [
+              TetoPanelAction(
+                label: 'Close',
+                icon: Icons.close_rounded,
+                onPressed: () => Navigator.of(dialogContext).pop(),
+              ),
+            ],
+          ),
+        );
+      }
+      return failures.isEmpty && discoveryFailures.isEmpty;
+    } finally {
+      if (mounted) {
+        setState(() => _batchBusy = false);
+        _publishSelection();
+      }
+      widget.onSetupInstallBusyChanged?.call(false);
+    }
+  }
 
   FocusNode _dynamicFocus(String key, String debugLabel) => _dynamicFocusNodes
       .putIfAbsent(key, () => FocusNode(debugLabel: debugLabel));
 
   @override
   void dispose() {
+    widget.setupSelectionController?.detach(this);
+    _contentScroll.dispose();
+    _hubFocus.dispose();
+    _search.dispose();
     _backFocus.dispose();
     _refreshFocus.dispose();
     _phoneFocus.dispose();
     _addManifestFocus.dispose();
-    _addRepositoryFocus.dispose();
     _testAllProvidersFocus.dispose();
     _languageFilterFocus.dispose();
     _catalogSortFocus.dispose();
@@ -119,138 +433,62 @@ class _MarketplaceScreenState extends ConsumerState<MarketplaceScreen> {
   }
 
   List<List<_MarketplaceFocusTarget>> _navigationRows() {
-    final marketplace = ref.read(marketplaceControllerProvider);
-    final torrentSources = ref.read(userTorrentSourcesControllerProvider);
-    final mangaReaderEnabled = ref.read(mangaFeatureAvailableProvider);
-    final rows = <List<_MarketplaceFocusTarget>>[];
-
-    final header = [
-      _backFocus,
-      _refreshFocus,
-    ].map(_focusTarget).nonNulls.toList();
-    if (header.isNotEmpty) rows.add(header);
-    rows.addAll(
-      _groupByVisualRow([
-        _phoneFocus,
-        _addManifestFocus,
-        _addRepositoryFocus,
-        if (ref.read(aniyomiEnabledProvider))
-          _dynamicFocus('aniyomi', 'Aniyomi experiments'),
-      ]),
-    );
-
-    for (final url in torrentSources.manifestUrls) {
-      final row = [
-        _dynamicFocus(
-          'torrent:$url:remove',
-          'Marketplace torrent source Remove',
-        ),
-      ].map(_focusTarget).nonNulls.toList();
-      if (row.isNotEmpty) rows.add(row);
-    }
-    for (final repository in marketplace.repositories) {
-      final row = [
-        _dynamicFocus(
-          'repository:${repository.url}:toggle',
-          'Marketplace repository Enabled',
-        ),
-        _dynamicFocus(
-          'repository:${repository.url}:remove',
-          'Marketplace repository Remove',
-        ),
-      ].map(_focusTarget).nonNulls.toList();
-      if (row.isNotEmpty) rows.add(row);
-    }
-    final installedStreamProviders = marketplace.installed
-        .where((addon) => addon.manifest.isOnlineStreamProvider)
-        .toList(growable: false);
-    final installedMangaProviders = mangaReaderEnabled
-        ? marketplace.installed
-              .where((addon) => addon.manifest.isMangaProvider)
-              .toList(growable: false)
-        : const <InstalledStreamingAddon>[];
-    final testAll = _focusTarget(_testAllProvidersFocus);
-    if (testAll != null && installedStreamProviders.isNotEmpty) {
-      rows.add([testAll]);
-    }
-
-    rows.addAll(
-      _groupByVisualRow(
-        [...installedStreamProviders, ...installedMangaProviders].expand((
-          addon,
-        ) {
-          final id = addon.manifest.id;
-          if (addon.manifest.isMangaProvider && !mangaReaderEnabled) {
-            return [
-              _dynamicFocus(
-                'installed:$id:uninstall',
-                'Marketplace installed addon Uninstall',
-              ),
-            ];
-          }
-          return [
-            if (addon.manifest.isOnlineStreamProvider)
-              _dynamicFocus(
-                'installed:$id:test',
-                'Marketplace installed addon Test',
-              ),
-            _dynamicFocus(
-              'installed:$id:toggle',
-              'Marketplace installed addon Toggle',
-            ),
-            if (addon.manifest.isOnlineStreamProvider)
-              _dynamicFocus(
-                'installed:$id:reset',
-                'Marketplace installed addon Reset',
-              ),
-            _dynamicFocus(
-              'installed:$id:uninstall',
-              'Marketplace installed addon Uninstall',
-            ),
-          ];
-        }),
-      ),
-    );
-    final catalogControls = [
-      _languageFilterFocus,
-      _catalogSortFocus,
-    ].map(_focusTarget).nonNulls.toList();
-    if (catalogControls.isNotEmpty) rows.add(catalogControls);
-    final eligibleCatalog = mangaReaderEnabled
-        ? marketplace.catalog
-        : marketplace.catalog
-              .where((addon) => !addon.isMangaProvider)
-              .toList(growable: false);
-    final visibleCatalog = _visibleCatalog(eligibleCatalog);
-    final visibleStreamCatalog = visibleCatalog
-        .where((addon) => addon.isOnlineStreamProvider)
-        .toList(growable: false);
-    final visibleMangaCatalog = visibleCatalog
-        .where((addon) => addon.isMangaProvider)
-        .toList(growable: false);
-    rows.addAll(
-      _groupByVisualRow(
-        [...visibleStreamCatalog, ...visibleMangaCatalog].map(
-          (addon) => _dynamicFocus(
-            'catalog:${addon.id}:action',
-            'Marketplace catalog addon action',
-          ),
-        ),
-      ),
-    );
-    return rows;
+    // Build the graph from mounted controls, including inline extensions and
+    // search. Detached lazy children are filtered by _focusTarget above.
+    final candidates = _hubFocus.descendants
+        .where((node) => !node.skipTraversal && node is! FocusScopeNode)
+        .toList();
+    // Header and results now share one viewport and visual row order. Revealing
+    // an earlier header control scrolls it back instead of pinning it on screen.
+    return _groupByVisualRow(candidates);
   }
 
-  List<MarketplaceAddon> _visibleCatalog(List<MarketplaceAddon> catalog) {
-    final languages = marketplaceCatalogLanguages(catalog);
-    final effectiveLanguage = languages.contains(_catalogLanguage)
-        ? _catalogLanguage
-        : null;
-    return filterAndSortMarketplaceCatalog(
-      catalog,
-      languageCode: effectiveLanguage,
-      sort: _catalogSort,
-    );
+  bool _returnToCatalog() {
+    if (_navigationScrollPending || _batchBusy) return false;
+    final previous = _lastCatalogFocus;
+    final rows = _navigationRows();
+    final target = previous != null && _focusTarget(previous) != null
+        ? previous
+        : rows.lastOrNull?.last.node;
+    if (target == null) return false;
+    _focusAndReveal(target, LogicalKeyboardKey.arrowUp);
+    return true;
+  }
+
+  Future<void> _revealNextLazyRow(double columnX, double contentY) async {
+    if (_navigationScrollPending || !_contentScroll.hasClients) return;
+    _navigationScrollPending = true;
+    try {
+      final position = _contentScroll.position;
+      await _contentScroll.animateTo(
+        (position.pixels + position.viewportDimension * .55).clamp(
+          position.minScrollExtent,
+          position.maxScrollExtent,
+        ),
+        duration: const Duration(milliseconds: 140),
+        curve: Curves.easeOutCubic,
+      );
+      if (!mounted || !_contentScroll.hasClients) return;
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) return;
+      final rows = _navigationRows().where(
+        (row) =>
+            row.first.rect.center.dy + _contentScroll.offset > contentY + 12,
+      );
+      if (rows.isNotEmpty) {
+        final target = rows.first.reduce(
+          (best, candidate) =>
+              (candidate.rect.center.dx - columnX).abs() <
+                  (best.rect.center.dx - columnX).abs()
+              ? candidate
+              : best,
+        );
+        _lastCatalogFocus = target.node;
+        _focusAndReveal(target.node, LogicalKeyboardKey.arrowDown);
+      }
+    } finally {
+      _navigationScrollPending = false;
+    }
   }
 
   KeyEventResult _handleNavigationKey(FocusNode _, KeyEvent event) {
@@ -265,24 +503,16 @@ class _MarketplaceScreenState extends ConsumerState<MarketplaceScreen> {
         key == LogicalKeyboardKey.arrowUp ||
         key == LogicalKeyboardKey.arrowDown;
     if (!horizontal && !vertical) return KeyEventResult.ignored;
+    if (_navigationScrollPending) return KeyEventResult.handled;
 
     final current = FocusManager.instance.primaryFocus;
     if (current == null) return KeyEventResult.ignored;
-    final repositoryTarget = _focusTarget(_addRepositoryFocus);
-    final manifestTarget = _focusTarget(_addManifestFocus);
-    if (key == LogicalKeyboardKey.arrowUp &&
-        current == _addRepositoryFocus &&
-        repositoryTarget != null &&
-        manifestTarget != null &&
-        repositoryTarget.rect.center.dy - manifestTarget.rect.center.dy > 12) {
-      _focusAndReveal(_addManifestFocus, key);
-      return KeyEventResult.handled;
-    }
     final rows = _navigationRows();
     for (var rowIndex = 0; rowIndex < rows.length; rowIndex++) {
       final row = rows[rowIndex];
       final columnIndex = row.indexWhere((target) => target.node == current);
       if (columnIndex < 0) continue;
+      _lastCatalogFocus = current;
 
       if (horizontal) {
         final nextColumn = key == LogicalKeyboardKey.arrowLeft
@@ -301,8 +531,29 @@ class _MarketplaceScreenState extends ConsumerState<MarketplaceScreen> {
       // Let Flutter's traversal policy scroll a lazy sliver when its next
       // semantic row has not been built yet. The following D-pad event will
       // see that mounted row and resume this explicit graph.
-      if (nextRowIndex < 0 || nextRowIndex >= rows.length) {
-        return KeyEventResult.ignored;
+      if (nextRowIndex < 0) {
+        return widget.setupMode
+            ? KeyEventResult.ignored
+            : KeyEventResult.handled;
+      }
+      if (nextRowIndex >= rows.length) {
+        if (_contentScroll.hasClients &&
+            _contentScroll.position.extentAfter > 1) {
+          unawaited(
+            _revealNextLazyRow(
+              row[columnIndex].rect.center.dx,
+              row[columnIndex].rect.center.dy + _contentScroll.offset,
+            ),
+          );
+          return KeyEventResult.handled;
+        }
+        if (widget.setupMode && widget.setupContinueFocusNode != null) {
+          widget.setupContinueFocusNode!.requestFocus();
+          return KeyEventResult.handled;
+        }
+        return widget.setupMode
+            ? KeyEventResult.ignored
+            : KeyEventResult.handled;
       }
       final currentX = row[columnIndex].rect.center.dx;
       final nextRow = rows[nextRowIndex];
@@ -345,12 +596,140 @@ class _MarketplaceScreenState extends ConsumerState<MarketplaceScreen> {
     );
   }
 
+  Future<void> _addSource(
+    BuildContext context,
+    MarketplaceController marketplace,
+    UserTorrentSourcesController torrents,
+  ) async {
+    final choice = await showTetoDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: TetoBoxStyle.fill(context.appPalette),
+        shape: TetoBoxStyle.shape(context.appPalette),
+        title: Text(context.tr('Add a source')),
+        content: SizedBox(
+          width: 640,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const LocalizedText(
+                  StreamSourceSetupNotice.pluginInstructions,
+                  style: TextStyle(fontSize: 13, height: 1.35),
+                ),
+                const SizedBox(height: 14),
+                for (final type in [
+                  'Torrent manifest',
+                  if (FeatureAvailability.webStreams) 'HTTP stream add-on',
+                  if (FeatureAvailability.seanimeSources) 'Seanime repository',
+                  if (ref.read(aniyomiEnabledProvider)) 'Aniyomi repository',
+                ])
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: _MarketplaceButton(
+                      icon: Icons.add_link_rounded,
+                      label: context.tr(type),
+                      onPressed: () => Navigator.pop(dialogContext, type),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: Text(context.tr('Cancel')),
+          ),
+        ],
+      ),
+    );
+    if (!context.mounted || choice == null) return;
+    if (choice == 'Torrent manifest') {
+      await _addTorrentSource(context, torrents);
+      return;
+    }
+    if (choice == 'HTTP stream add-on') {
+      _httpPanelVisible = true;
+      _selectTab(ManageSourcesTab.installed);
+      await showHttpStreamAddonDialog(context, ref);
+      return;
+    }
+    if (choice == 'Seanime repository') {
+      await _addRepository(context, marketplace);
+      return;
+    }
+    try {
+      final input = await showSourceLinksDialog(
+        context,
+        title: 'Aniyomi repository',
+        instructions:
+            'Paste a public HTTPS repository catalog URL. Extensions are installed only after you approve them in Browse.',
+        inputLabel: 'Repository URL',
+        keyboardTitle: 'Repository URL',
+        actionLabel: 'Add repository',
+        chooseAniyomiKind: true,
+        mangaEnabled: ref.read(aniyomiMangaEnabledProvider),
+      );
+      if (input == null || !mounted) return;
+      await ref.read(aniyomiControllerProvider.notifier).initialize();
+      if (!mounted) return;
+      await ref
+          .read(aniyomiControllerProvider.notifier)
+          .addRepository(input.text.trim(), input.kind);
+      if (!mounted || !context.mounted) return;
+      final repository = ref
+          .read(aniyomiControllerProvider)
+          .repositories
+          .where((entry) => entry.uri == Uri.tryParse(input.text.trim()))
+          .firstOrNull;
+      final actualKind = repository?.kind ?? input.kind;
+      setState(
+        () => _catalogMediaKind = actualKind == AniyomiMediaKind.manga
+            ? SourceCatalogKind.manga
+            : SourceCatalogKind.webStreams,
+      );
+      _selectTab(ManageSourcesTab.browse);
+      if (actualKind != input.kind) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              context.tr(
+                actualKind == AniyomiMediaKind.anime
+                    ? 'This catalog contains anime extensions, so it was added to Web Streams. Manga needs a manga repository.'
+                    : 'This catalog contains manga extensions, so it was added to Manga.',
+              ),
+            ),
+          ),
+        );
+      }
+    } catch (error) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(context.tr(aniyomiRepositoryErrorMessage(error))),
+          ),
+        );
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (!FeatureAvailability.extensionCatalogs) {
+      return _configuredSources(context);
+    }
     final state = ref.watch(marketplaceControllerProvider);
     final mangaReaderEnabled = ref.watch(mangaFeatureAvailableProvider);
     final controller = ref.read(marketplaceControllerProvider.notifier);
     final torrentSources = ref.watch(userTorrentSourcesControllerProvider);
+    final httpAddons = ref.watch(httpStreamAddonsProvider);
+    if (httpAddons.addons.isNotEmpty ||
+        httpAddons.busy ||
+        httpAddons.message != null) {
+      _httpPanelVisible = true;
+    }
     final torrentSourceController = ref.read(
       userTorrentSourcesControllerProvider.notifier,
     );
@@ -359,577 +738,1012 @@ class _MarketplaceScreenState extends ConsumerState<MarketplaceScreen> {
         : state.catalog
               .where((addon) => !addon.isMangaProvider)
               .toList(growable: false);
-    final catalogLanguages = marketplaceCatalogLanguages(eligibleCatalog);
-    final effectiveCatalogLanguage = catalogLanguages.contains(_catalogLanguage)
-        ? _catalogLanguage
+    final aniyomiState = ref.watch(aniyomiEnabledProvider)
+        ? ref.watch(aniyomiControllerProvider)
         : null;
+    // Onboarding follows the language chosen on its first screen, including
+    // a later restore/import. A manual selection (including All) wins until
+    // this catalog closes; repository refreshes never reset that choice.
+    final selectedCatalogLanguage = widget.setupMode && !_catalogLanguageChanged
+        ? ref.watch(
+            settingsPreferencesProvider.select(
+              (preferences) => preferences.interfaceLanguage.code,
+            ),
+          )
+        : _catalogLanguage;
+    final catalogLanguages = <String>{
+      ...marketplaceCatalogLanguages(eligibleCatalog),
+      if (aniyomiState != null)
+        ...aniyomiCatalogLanguages(
+          aniyomiState.catalog,
+          mangaEnabled: ref.watch(aniyomiMangaEnabledProvider),
+        ),
+      if (widget.setupMode && selectedCatalogLanguage != null)
+        selectedCatalogLanguage,
+    }.toList()..sort();
+    final effectiveCatalogLanguage =
+        catalogLanguages.contains(selectedCatalogLanguage)
+        ? selectedCatalogLanguage
+        : null;
+    final effectiveMediaKind =
+        !mangaReaderEnabled && _catalogMediaKind == SourceCatalogKind.manga
+        ? SourceCatalogKind.all
+        : _catalogMediaKind;
     final visibleCatalog = filterAndSortMarketplaceCatalog(
       eligibleCatalog,
       languageCode: effectiveCatalogLanguage,
       sort: _catalogSort,
+      audioFilter: _audioFilter,
     );
+    final searchedCatalog = visibleCatalog
+        .where(
+          (addon) => '${addon.name} ${addon.id}'.toLowerCase().contains(
+            _search.text.toLowerCase(),
+          ),
+        )
+        .where(
+          (addon) => switch (effectiveMediaKind) {
+            SourceCatalogKind.all => true,
+            SourceCatalogKind.webStreams => addon.isOnlineStreamProvider,
+            SourceCatalogKind.manga => addon.isMangaProvider,
+          },
+        )
+        .toList();
     final installedStreamProviders = state.installed
         .where((addon) => addon.manifest.isOnlineStreamProvider)
+        .where(
+          (addon) => '${addon.manifest.name} ${addon.manifest.id}'
+              .toLowerCase()
+              .contains(_search.text.toLowerCase()),
+        )
         .toList(growable: false);
     final installedMangaProviders = mangaReaderEnabled
         ? state.installed
               .where((addon) => addon.manifest.isMangaProvider)
+              .where(
+                (addon) => '${addon.manifest.name} ${addon.manifest.id}'
+                    .toLowerCase()
+                    .contains(_search.text.toLowerCase()),
+              )
               .toList(growable: false)
         : const <InstalledStreamingAddon>[];
-    final visibleStreamCatalog = visibleCatalog
+    final visibleStreamCatalog = searchedCatalog
         .where((addon) => addon.isOnlineStreamProvider)
         .toList(growable: false);
     final visibleMangaCatalog = mangaReaderEnabled
-        ? visibleCatalog
+        ? searchedCatalog
               .where((addon) => addon.isMangaProvider)
               .toList(growable: false)
         : const <MarketplaceAddon>[];
-    final compatibleCatalog = eligibleCatalog.where(
-      (addon) => addon.isCompatible,
-    );
-    final visibleCompatibleCatalog = visibleCatalog.where(
-      (addon) => addon.isCompatible,
-    );
-    final compatibleStreamCount = visibleCompatibleCatalog
-        .where((addon) => addon.isOnlineStreamProvider)
+    final compatibleCount = searchedCatalog
+        .where((addon) => addon.isCompatible)
         .length;
-    final compatibleMangaCount = visibleCompatibleCatalog
-        .where((addon) => addon.isMangaProvider)
-        .length;
+    final aniyomiSection =
+        aniyomiState == null ||
+            (widget.setupMode &&
+                aniyomiState.repositories.isEmpty &&
+                aniyomiState.catalog.isEmpty &&
+                aniyomiState.approved.isEmpty)
+        ? null
+        : SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.only(top: 8, bottom: 12),
+              child: AniyomiScreen(
+                key: ValueKey('aniyomi-inline-${_tab.name}'),
+                section: AniyomiSourcesSection.values[_tab.index],
+                query: _search.text,
+                language: effectiveCatalogLanguage,
+                sortByLanguage: _catalogSort == MarketplaceCatalogSort.language,
+                filters: _extensionFilters,
+                audioFilter: _audioFilter,
+                mediaKind: effectiveMediaKind,
+                selectedExtensions: widget.setupMode
+                    ? _selectedNative.keys.toSet()
+                    : null,
+                selectionBusy: _batchBusy,
+                onToggleSelection: (extension) {
+                  if (_batchBusy) return;
+                  setState(() {
+                    if (_selectedNative.remove(extension.identityKey) == null) {
+                      _selectedNative[extension.identityKey] = extension;
+                    }
+                    _batchStatus = null;
+                  });
+                  _publishSelection();
+                },
+              ),
+            ),
+          );
     return Focus(
+      focusNode: _hubFocus,
       canRequestFocus: false,
       onKeyEvent: _handleNavigationKey,
-      child: Scaffold(
-        backgroundColor: context.appPalette == AppThemePalette.defaults
-            ? Colors.black
-            : context.appPalette.background,
-        body: SafeArea(
-          minimum: context.responsiveScreenPadding,
-          child: Column(
-            children: [
-              Row(
-                children: [
-                  _MarketplaceButton(
-                    icon: Icons.arrow_back_rounded,
-                    label: context.isCompactWidth
-                        ? null
-                        : context.tr("Settings"),
-                    autofocus: true,
-                    focusNode: _backFocus,
-                    onPressed: context.pop,
-                  ),
-                  const SizedBox(width: 14),
-                  Expanded(
+      child: _MarketplaceSurface(
+        embedded: widget.setupMode,
+        child: Column(
+          children: [
+            Expanded(
+              child: CustomScrollView(
+                controller: _contentScroll,
+                slivers: [
+                  if (widget.setupMode && widget.setupHeader != null)
+                    SliverToBoxAdapter(child: widget.setupHeader),
+                  SliverToBoxAdapter(
                     child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          context.tr("Sources"),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.headlineMedium,
-                        ),
-                        if (!context.isCompactWidth)
-                          Text(
-                            context.tr(
-                              "Add Marketplace repositories and Torrent source manifests you trust.",
-                            ),
-                            style: Theme.of(context).textTheme.bodyMedium,
+                        if (!widget.setupMode) ...[
+                          Row(
+                            children: [
+                              TetoBackButton(
+                                autofocus: true,
+                                focusNode: _backFocus,
+                                onPressed: context.pop,
+                              ),
+                              const SizedBox(width: 14),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      context.tr("Manage sources"),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: Theme.of(
+                                        context,
+                                      ).textTheme.headlineMedium,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              _MarketplaceButton(
+                                icon: Icons.refresh_rounded,
+                                label: context.isCompactWidth
+                                    ? null
+                                    : context.tr("Refresh"),
+                                focusNode: _refreshFocus,
+                                onPressed: state.loading
+                                    ? null
+                                    : () async {
+                                        await controller.refresh();
+                                        if (!mounted) return;
+                                        if (ref.read(aniyomiEnabledProvider)) {
+                                          await ref
+                                              .read(
+                                                aniyomiControllerProvider
+                                                    .notifier,
+                                              )
+                                              .refreshCatalog();
+                                        }
+                                      },
+                              ),
+                            ],
                           ),
+                          const SizedBox(height: 10),
+                          const StreamSourceSetupNotice(
+                            key: ValueKey('manage-stream-source-notice'),
+                          ),
+                          const SizedBox(height: 12),
+                          Wrap(
+                            spacing: 10,
+                            runSpacing: 10,
+                            children: [
+                              for (final tab in ManageSourcesTab.values)
+                                _MarketplaceButton(
+                                  key: ValueKey('source-tab-${tab.name}'),
+                                  active: _tab == tab,
+                                  focusNode: _dynamicFocus(
+                                    'tab:${tab.name}',
+                                    'Sources: ${tab.name}',
+                                  ),
+                                  icon: _tab == tab
+                                      ? Icons.check_rounded
+                                      : switch (tab) {
+                                          ManageSourcesTab.installed =>
+                                            Icons.extension_outlined,
+                                          ManageSourcesTab.browse =>
+                                            Icons.explore_outlined,
+                                          ManageSourcesTab.repositories =>
+                                            Icons.hub_outlined,
+                                        },
+                                  label: context.tr(switch (tab) {
+                                    ManageSourcesTab.installed => 'Installed',
+                                    ManageSourcesTab.browse => 'Browse',
+                                    ManageSourcesTab.repositories =>
+                                      'Repositories',
+                                  }),
+                                  onPressed: () => _selectTab(tab),
+                                ),
+                              _MarketplaceButton(
+                                focusNode: _phoneFocus,
+                                icon: Icons.qr_code_rounded,
+                                label: context.tr('Add sources with phone'),
+                                onPressed: () =>
+                                    showSourcePairingDialog(context),
+                              ),
+                              _MarketplaceButton(
+                                focusNode: _addManifestFocus,
+                                icon: Icons.add_rounded,
+                                label: context.tr('Add manually'),
+                                onPressed: () => _addSource(
+                                  context,
+                                  controller,
+                                  torrentSourceController,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                        if (_tab != ManageSourcesTab.repositories &&
+                            !widget.setupMode) ...[
+                          const SizedBox(height: 12),
+                          TvTextInput(
+                            controller: _search,
+                            variant: TvTextInputVariant.headerSearch,
+                            compactHeader: true,
+                            labelText: context.tr('Search sources'),
+                            hintText: context.tr('Search sources'),
+                            keyboardTitle: context.tr('Search sources'),
+                          ),
+                        ],
+                        if (!widget.setupMode) const SizedBox(height: 12),
                       ],
                     ),
                   ),
-                  _MarketplaceButton(
-                    icon: Icons.refresh_rounded,
-                    label: context.isCompactWidth
-                        ? null
-                        : context.tr("Refresh"),
-                    focusNode: _refreshFocus,
-                    onPressed: state.loading
-                        ? null
-                        : () => controller.refresh(),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 18),
-              Expanded(
-                child: state.loading && state.repositories.isEmpty
-                    ? Center(
+                  if (_tab == ManageSourcesTab.installed && _httpPanelVisible)
+                    SliverToBoxAdapter(
+                      child: HttpStreamAddonsPanel(focusFor: _dynamicFocus),
+                    ),
+                  if (state.loading && state.repositories.isEmpty)
+                    SliverToBoxAdapter(
+                      child: Center(
                         child: CircularProgressIndicator(
                           color: context.appPalette.accentBright,
                         ),
-                      )
-                    : CustomScrollView(
-                        slivers: [
-                          _section(
-                            context,
-                            icon: Icons.hub_rounded,
-                            title: context.tr("Sources"),
-                            subtitle: context.tr(
-                              "Enter URLs manually or use one QR code to add both source types from your phone.",
-                            ),
-                          ),
-                          SliverToBoxAdapter(
-                            child: Padding(
-                              padding: const EdgeInsets.only(bottom: 24),
-                              child: Wrap(
-                                spacing: 10,
-                                runSpacing: 10,
-                                children: [
-                                  _MarketplaceButton(
-                                    icon: Icons.phone_android_rounded,
-                                    label: context.tr("Add sources with phone"),
-                                    focusNode: _phoneFocus,
-                                    onPressed: () =>
-                                        showSourcePairingDialog(context),
-                                  ),
-                                  _MarketplaceButton(
-                                    icon: Icons.add_link_rounded,
-                                    label: context.tr(
-                                      "Add Torrent source manifests",
-                                    ),
-                                    focusNode: _addManifestFocus,
-                                    onPressed: () => _addTorrentSource(
-                                      context,
-                                      torrentSourceController,
-                                    ),
-                                  ),
-                                  _MarketplaceButton(
-                                    icon: Icons.playlist_add_rounded,
-                                    label: context.tr(
-                                      "Add Marketplace repositories",
-                                    ),
-                                    focusNode: _addRepositoryFocus,
-                                    onPressed: () =>
-                                        _addRepository(context, controller),
-                                  ),
-                                  if (ref.watch(aniyomiEnabledProvider))
-                                    _MarketplaceButton(
-                                      icon: Icons.science_outlined,
-                                      label: context.tr(
-                                        'Aniyomi • Experimental',
-                                      ),
-                                      focusNode: _dynamicFocus(
-                                        'aniyomi',
-                                        'Aniyomi experiments',
-                                      ),
-                                      onPressed: () =>
-                                          context.push(AniyomiScreen.routePath),
-                                    ),
-                                ],
+                      ),
+                    )
+                  else ...[
+                    if (_tab == ManageSourcesTab.repositories) ...[
+                      _section(
+                        context,
+                        icon: Icons.cloud_download_outlined,
+                        title: context.tr("Torrent source manifests"),
+                        subtitle: context.tr(
+                          "Optional Stremio-compatible manifests you add yourself. TetoTV does not include or recommend a torrent catalog.",
+                        ),
+                      ),
+                      if (torrentSources.manifestUrls.isEmpty)
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: const EdgeInsets.only(bottom: 10),
+                            child: Text(
+                              context.tr(
+                                "No torrent manifests yet. Your existing debrid library is still available in Downloads.",
+                              ),
+                              style: TextStyle(
+                                color: context.appPalette.mutedText,
                               ),
                             ),
                           ),
-                          _section(
-                            context,
-                            icon: Icons.cloud_download_outlined,
-                            title: context.tr("Torrent source manifests"),
-                            subtitle: context.tr(
-                              "Optional Stremio-compatible manifests you add yourself. TetoTV does not include or recommend a torrent catalog.",
-                            ),
-                          ),
-                          if (torrentSources.manifestUrls.isEmpty)
-                            SliverToBoxAdapter(
-                              child: Padding(
-                                padding: const EdgeInsets.only(bottom: 10),
-                                child: Text(
-                                  context.tr(
-                                    "No torrent sources added. Debrid searches stay unavailable until you explicitly add one.",
-                                  ),
-                                  style: TextStyle(
-                                    color: context.appPalette.mutedText,
-                                  ),
+                        )
+                      else
+                        SliverList.builder(
+                          itemCount: torrentSources.manifestUrls.length,
+                          itemBuilder: (context, index) {
+                            final url = torrentSources.manifestUrls[index];
+                            return Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: _TorrentSourceTile(
+                                url: url,
+                                removeFocusNode: _dynamicFocus(
+                                  'torrent:$url:remove',
+                                  'Marketplace torrent source Remove',
                                 ),
+                                onRemove: () =>
+                                    torrentSourceController.remove(url),
                               ),
-                            )
-                          else
-                            SliverList.builder(
-                              itemCount: torrentSources.manifestUrls.length,
-                              itemBuilder: (context, index) {
-                                final url = torrentSources.manifestUrls[index];
-                                return Padding(
-                                  padding: const EdgeInsets.only(bottom: 8),
-                                  child: _TorrentSourceTile(
-                                    url: url,
-                                    removeFocusNode: _dynamicFocus(
-                                      'torrent:$url:remove',
-                                      'Marketplace torrent source Remove',
-                                    ),
-                                    onRemove: () =>
-                                        torrentSourceController.remove(url),
-                                  ),
-                                );
-                              },
+                            );
+                          },
+                        ),
+                      _section(
+                        context,
+                        icon: Icons.hub_outlined,
+                        title: context.tr('Seanime Repositories'),
+                        subtitle: context.tr(
+                          "Catalogs for web sources. Choose individual sources in Browse.",
+                        ),
+                      ),
+                      SliverList.builder(
+                        itemCount: state.repositories.length,
+                        itemBuilder: (context, index) {
+                          final repository = state.repositories[index];
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: _RepositoryTile(
+                              repository: repository,
+                              error: state.repositoryErrors[repository.url],
+                              toggleFocusNode: _dynamicFocus(
+                                'repository:${repository.url}:toggle',
+                                'Marketplace repository Enabled',
+                              ),
+                              removeFocusNode: _dynamicFocus(
+                                'repository:${repository.url}:remove',
+                                'Marketplace repository Remove',
+                              ),
+                              onToggle: () => controller.setRepositoryEnabled(
+                                repository,
+                                !repository.enabled,
+                              ),
+                              onRemove: () => _confirmRepositoryRemoval(
+                                context,
+                                repository,
+                                controller,
+                              ),
                             ),
-                          _section(
-                            context,
-                            icon: Icons.hub_outlined,
-                            title: context.tr("Marketplace repositories"),
-                            subtitle: context.tr(
-                              "TetoTV imports compatible Seanime anime-stream and manga providers. Anime providers appear in Web Streams; manga providers appear in Manga. Other plugin types are ignored. Catalogs are cached locally.",
+                          );
+                        },
+                      ),
+                    ],
+                    if (_tab == ManageSourcesTab.installed) ...[
+                      if (installedStreamProviders.isEmpty &&
+                          httpAddons.addons.isEmpty &&
+                          installedMangaProviders.isEmpty &&
+                          (aniyomiState?.approved.isEmpty ?? true))
+                        SliverToBoxAdapter(
+                          child: _EmptyCatalog(
+                            errors: const {},
+                            message: context.tr(
+                              'No web providers installed. Open Browse to choose sources from your repositories.',
                             ),
                           ),
-                          SliverList.builder(
-                            itemCount: state.repositories.length,
-                            itemBuilder: (context, index) {
-                              final repository = state.repositories[index];
-                              return Padding(
-                                padding: const EdgeInsets.only(bottom: 8),
-                                child: _RepositoryTile(
-                                  repository: repository,
-                                  error: state.repositoryErrors[repository.url],
-                                  toggleFocusNode: _dynamicFocus(
-                                    'repository:${repository.url}:toggle',
-                                    'Marketplace repository Enabled',
-                                  ),
-                                  removeFocusNode: _dynamicFocus(
-                                    'repository:${repository.url}:remove',
-                                    'Marketplace repository Remove',
-                                  ),
-                                  onToggle: () =>
-                                      controller.setRepositoryEnabled(
-                                        repository,
-                                        !repository.enabled,
-                                      ),
-                                  onRemove: () => _confirmRepositoryRemoval(
+                        ),
+                      if (installedStreamProviders.isNotEmpty) ...[
+                        _section(
+                          context,
+                          icon: Icons.live_tv_rounded,
+                          title: context.tr("Installed anime stream providers"),
+                          subtitle: context.tr(
+                            "Enabled providers participate in Web Stream searches. Stream compatibility is checked automatically every 24 hours.",
+                          ),
+                          trailing: _MarketplaceButton(
+                            icon: state.testingAllProviders
+                                ? Icons.hourglass_top_rounded
+                                : Icons.fact_check_outlined,
+                            label: state.testingAllProviders
+                                ? context.tr("Testing all…")
+                                : context.tr("Test all"),
+                            focusNode: _testAllProvidersFocus,
+                            onPressed: state.testingAllProviders
+                                ? null
+                                : () => controller.testAllInstalledProviders(),
+                          ),
+                        ),
+                        _sourceGrid(
+                          itemCount: installedStreamProviders.length,
+                          builder: (context, index) {
+                            final addon = installedStreamProviders[index];
+                            return InstalledProviderCard(
+                              key: ValueKey(
+                                'marketplace.addon.${addon.manifest.id}',
+                              ),
+                              flipFocusNode: _dynamicFocus(
+                                'installed:${addon.manifest.id}:details',
+                                'Marketplace installed addon Details',
+                              ),
+                              addon: addon,
+                              health: state.providerHealth[addon.manifest.id],
+                              message:
+                                  state.providerMessages[addon.manifest.id],
+                              busy: state.busyAddonId == addon.manifest.id,
+                              testFocusNode: _dynamicFocus(
+                                'installed:${addon.manifest.id}:test',
+                                'Marketplace installed addon Test',
+                              ),
+                              toggleFocusNode: _dynamicFocus(
+                                'installed:${addon.manifest.id}:toggle',
+                                'Marketplace installed addon Toggle',
+                              ),
+                              resetFocusNode: _dynamicFocus(
+                                'installed:${addon.manifest.id}:reset',
+                                'Marketplace installed addon Reset',
+                              ),
+                              uninstallFocusNode: _dynamicFocus(
+                                'installed:${addon.manifest.id}:uninstall',
+                                'Marketplace installed addon Uninstall',
+                              ),
+                              onToggle: () => controller.setAddonEnabled(
+                                addon.manifest.id,
+                                !addon.enabled,
+                              ),
+                              onUninstall: () =>
+                                  _confirmUninstall(context, addon, controller),
+                              onTest: () => controller.testAddon(addon),
+                              onReset: () => controller.resetAddonHealth(
+                                addon.manifest.id,
+                              ),
+                            );
+                          },
+                        ),
+                        const SliverToBoxAdapter(child: SizedBox(height: 28)),
+                      ],
+                      if (installedMangaProviders.isNotEmpty) ...[
+                        _section(
+                          context,
+                          icon: Icons.menu_book_rounded,
+                          title: context.tr("Installed manga providers"),
+                          subtitle: context.tr(
+                            mangaReaderEnabled
+                                ? "Enabled manga sources appear in Manga. Stream compatibility tests do not apply to manga providers."
+                                : "Manga reader is disabled. Installed sources are kept and can only be uninstalled here.",
+                          ),
+                        ),
+                        _sourceGrid(
+                          itemCount: installedMangaProviders.length,
+                          builder: (context, index) {
+                            final addon = installedMangaProviders[index];
+                            return InstalledProviderCard(
+                              key: ValueKey(
+                                'marketplace.addon.${addon.manifest.id}',
+                              ),
+                              flipFocusNode: _dynamicFocus(
+                                'installed:${addon.manifest.id}:details',
+                                'Marketplace installed addon Details',
+                              ),
+                              addon: addon,
+                              health: null,
+                              message: null,
+                              busy: state.busyAddonId == addon.manifest.id,
+                              toggleFocusNode: mangaReaderEnabled
+                                  ? _dynamicFocus(
+                                      'installed:${addon.manifest.id}:toggle',
+                                      'Marketplace installed addon Toggle',
+                                    )
+                                  : null,
+                              uninstallFocusNode: _dynamicFocus(
+                                'installed:${addon.manifest.id}:uninstall',
+                                'Marketplace installed addon Uninstall',
+                              ),
+                              onToggle: mangaReaderEnabled
+                                  ? () => controller.setAddonEnabled(
+                                      addon.manifest.id,
+                                      !addon.enabled,
+                                    )
+                                  : null,
+                              onUninstall: () =>
+                                  _confirmUninstall(context, addon, controller),
+                            );
+                          },
+                        ),
+                        const SliverToBoxAdapter(child: SizedBox(height: 28)),
+                      ],
+                    ],
+                    if (_tab == ManageSourcesTab.browse) ...[
+                      if (eligibleCatalog.isNotEmpty && !widget.setupMode)
+                        _section(
+                          context,
+                          icon: Icons.storefront_outlined,
+                          title: context.tr('Seanime Repositories'),
+                          subtitle: context.tr(
+                            '{count} compatible web providers. Install only sources you trust.',
+                            {'count': compatibleCount},
+                          ),
+                        ),
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.only(bottom: 14),
+                          child: _CatalogToolbar(
+                            search: widget.setupMode
+                                ? TvTextInput(
+                                    controller: _search,
+                                    variant: TvTextInputVariant.headerSearch,
+                                    compactHeader: true,
+                                    labelText: context.tr('Search sources'),
+                                    hintText: context.tr('Search sources'),
+                                    keyboardTitle: context.tr('Search sources'),
+                                  )
+                                : null,
+                            refresh: widget.setupMode
+                                ? _MarketplaceButton(
+                                    icon: Icons.refresh_rounded,
+                                    label: null,
+                                    focusNode: _refreshFocus,
+                                    onPressed: state.loading
+                                        ? null
+                                        : () async {
+                                            await controller.refresh();
+                                            if (mounted &&
+                                                ref.read(
+                                                  aniyomiEnabledProvider,
+                                                )) {
+                                              await ref
+                                                  .read(
+                                                    aniyomiControllerProvider
+                                                        .notifier,
+                                                  )
+                                                  .refreshCatalog();
+                                            }
+                                          },
+                                  )
+                                : null,
+                            children: [
+                              _MarketplaceButton(
+                                key: const ValueKey('source-type-filter'),
+                                icon: Icons.category_outlined,
+                                label: context.tr('Type: {value1}', {
+                                  'value1': _catalogKindLabel(
                                     context,
-                                    repository,
-                                    controller,
+                                    effectiveMediaKind,
                                   ),
+                                }),
+                                focusNode: _dynamicFocus(
+                                  'source-type-filter',
+                                  'Sources: Filter source type',
                                 ),
-                              );
-                            },
-                          ),
-                          if (installedStreamProviders.isNotEmpty) ...[
-                            _section(
-                              context,
-                              icon: Icons.live_tv_rounded,
-                              title: context.tr(
-                                "Installed anime stream providers",
+                                onPressed: () async {
+                                  final selected = await _chooseCatalogKind(
+                                    context,
+                                    selected: effectiveMediaKind,
+                                    mangaEnabled: mangaReaderEnabled,
+                                  );
+                                  if (!mounted || selected == null) {
+                                    return;
+                                  }
+                                  setState(() => _catalogMediaKind = selected);
+                                },
                               ),
-                              subtitle: context.tr(
-                                "Enabled providers participate in Web Stream searches. Stream compatibility is checked automatically every 24 hours.",
-                              ),
-                              trailing: _MarketplaceButton(
-                                icon: state.testingAllProviders
-                                    ? Icons.hourglass_top_rounded
-                                    : Icons.fact_check_outlined,
-                                label: state.testingAllProviders
-                                    ? context.tr("Testing all…")
-                                    : context.tr("Test all"),
-                                focusNode: _testAllProvidersFocus,
-                                onPressed: state.testingAllProviders
+                              _MarketplaceButton(
+                                icon: Icons.translate_rounded,
+                                label: effectiveCatalogLanguage == null
+                                    ? context.tr("Language: All")
+                                    : context.tr("Language: {value1}", {
+                                        'value1':
+                                            marketplaceCatalogLanguageLabel(
+                                              effectiveCatalogLanguage,
+                                            ),
+                                      }),
+                                focusNode: _languageFilterFocus,
+                                onPressed: catalogLanguages.isEmpty
                                     ? null
-                                    : () => controller
-                                          .testAllInstalledProviders(),
-                              ),
-                            ),
-                            SliverGrid(
-                              gridDelegate:
-                                  const SliverGridDelegateWithMaxCrossAxisExtent(
-                                    maxCrossAxisExtent: 540,
-                                    mainAxisExtent: 324,
-                                    crossAxisSpacing: 12,
-                                    mainAxisSpacing: 12,
-                                  ),
-                              delegate: SliverChildBuilderDelegate((
-                                context,
-                                index,
-                              ) {
-                                final addon = installedStreamProviders[index];
-                                return _InstalledAddonCard(
-                                  addon: addon,
-                                  health:
-                                      state.providerHealth[addon.manifest.id],
-                                  message:
-                                      state.providerMessages[addon.manifest.id],
-                                  busy: state.busyAddonId == addon.manifest.id,
-                                  testFocusNode: _dynamicFocus(
-                                    'installed:${addon.manifest.id}:test',
-                                    'Marketplace installed addon Test',
-                                  ),
-                                  toggleFocusNode: _dynamicFocus(
-                                    'installed:${addon.manifest.id}:toggle',
-                                    'Marketplace installed addon Toggle',
-                                  ),
-                                  resetFocusNode: _dynamicFocus(
-                                    'installed:${addon.manifest.id}:reset',
-                                    'Marketplace installed addon Reset',
-                                  ),
-                                  uninstallFocusNode: _dynamicFocus(
-                                    'installed:${addon.manifest.id}:uninstall',
-                                    'Marketplace installed addon Uninstall',
-                                  ),
-                                  onToggle: () => controller.setAddonEnabled(
-                                    addon.manifest.id,
-                                    !addon.enabled,
-                                  ),
-                                  onUninstall: () => _confirmUninstall(
-                                    context,
-                                    addon,
-                                    controller,
-                                  ),
-                                  onTest: () => controller.testAddon(addon),
-                                  onReset: () => controller.resetAddonHealth(
-                                    addon.manifest.id,
-                                  ),
-                                );
-                              }, childCount: installedStreamProviders.length),
-                            ),
-                            const SliverToBoxAdapter(
-                              child: SizedBox(height: 28),
-                            ),
-                          ],
-                          if (installedMangaProviders.isNotEmpty) ...[
-                            _section(
-                              context,
-                              icon: Icons.menu_book_rounded,
-                              title: context.tr("Installed manga providers"),
-                              subtitle: context.tr(
-                                mangaReaderEnabled
-                                    ? "Enabled manga sources appear in Manga. Stream compatibility tests do not apply to manga providers."
-                                    : "Manga reader is disabled. Installed sources are kept and can only be uninstalled here.",
-                              ),
-                            ),
-                            SliverGrid(
-                              gridDelegate:
-                                  const SliverGridDelegateWithMaxCrossAxisExtent(
-                                    maxCrossAxisExtent: 540,
-                                    mainAxisExtent: 324,
-                                    crossAxisSpacing: 12,
-                                    mainAxisSpacing: 12,
-                                  ),
-                              delegate: SliverChildBuilderDelegate((
-                                context,
-                                index,
-                              ) {
-                                final addon = installedMangaProviders[index];
-                                return _InstalledAddonCard(
-                                  addon: addon,
-                                  health: null,
-                                  message: null,
-                                  busy: state.busyAddonId == addon.manifest.id,
-                                  toggleFocusNode: mangaReaderEnabled
-                                      ? _dynamicFocus(
-                                          'installed:${addon.manifest.id}:toggle',
-                                          'Marketplace installed addon Toggle',
-                                        )
-                                      : null,
-                                  uninstallFocusNode: _dynamicFocus(
-                                    'installed:${addon.manifest.id}:uninstall',
-                                    'Marketplace installed addon Uninstall',
-                                  ),
-                                  onToggle: mangaReaderEnabled
-                                      ? () => controller.setAddonEnabled(
-                                          addon.manifest.id,
-                                          !addon.enabled,
-                                        )
-                                      : null,
-                                  onUninstall: () => _confirmUninstall(
-                                    context,
-                                    addon,
-                                    controller,
-                                  ),
-                                );
-                              }, childCount: installedMangaProviders.length),
-                            ),
-                            const SliverToBoxAdapter(
-                              child: SizedBox(height: 28),
-                            ),
-                          ],
-                          _section(
-                            context,
-                            icon: Icons.storefront_outlined,
-                            title: context.tr("Available providers"),
-                            subtitle: context.tr(
-                              mangaReaderEnabled
-                                  ? "{value1} of {value2} compatible providers shown: {value3} anime stream and {value4} manga. JavaScript and TypeScript run in TetoTV's restricted provider runtime."
-                                  : "{value1} of {value2} compatible anime stream providers shown. Manga providers are hidden while the Manga reader is disabled. JavaScript and TypeScript run in TetoTV's restricted provider runtime.",
-                              mangaReaderEnabled
-                                  ? {
-                                      'value1': visibleCompatibleCatalog.length,
-                                      'value2': compatibleCatalog.length,
-                                      'value3': compatibleStreamCount,
-                                      'value4': compatibleMangaCount,
-                                    }
-                                  : {
-                                      'value1': compatibleStreamCount,
-                                      'value2': compatibleCatalog.length,
-                                    },
-                            ),
-                          ),
-                          SliverToBoxAdapter(
-                            child: Padding(
-                              padding: const EdgeInsets.only(bottom: 14),
-                              child: Wrap(
-                                spacing: 10,
-                                runSpacing: 10,
-                                children: [
-                                  _MarketplaceButton(
-                                    icon: Icons.translate_rounded,
-                                    label: effectiveCatalogLanguage == null
-                                        ? context.tr("Language: All")
-                                        : context.tr("Language: {value1}", {
-                                            'value1':
-                                                marketplaceCatalogLanguageLabel(
+                                    : () async {
+                                        final selection =
+                                            await _chooseCatalogLanguage(
+                                              context,
+                                              languages: catalogLanguages,
+                                              selected:
                                                   effectiveCatalogLanguage,
-                                                ),
-                                          }),
-                                    focusNode: _languageFilterFocus,
-                                    onPressed: catalogLanguages.isEmpty
-                                        ? null
-                                        : () async {
-                                            final selection =
-                                                await _chooseCatalogLanguage(
-                                                  context,
-                                                  languages: catalogLanguages,
-                                                  selected:
-                                                      effectiveCatalogLanguage,
-                                                );
-                                            if (!mounted || selection == null) {
-                                              return;
-                                            }
-                                            setState(() {
-                                              _catalogLanguage =
-                                                  selection.languageCode;
-                                            });
-                                          },
-                                  ),
-                                  _MarketplaceButton(
-                                    icon: Icons.sort_by_alpha_rounded,
-                                    label:
-                                        _catalogSort ==
-                                            MarketplaceCatalogSort.name
-                                        ? context.tr("Sort: Name")
-                                        : context.tr("Sort: Language"),
-                                    focusNode: _catalogSortFocus,
-                                    onPressed: eligibleCatalog.isEmpty
-                                        ? null
-                                        : () async {
-                                            final selected =
-                                                await _chooseCatalogSort(
-                                                  context,
-                                                  selected: _catalogSort,
-                                                );
-                                            if (!mounted || selected == null) {
-                                              return;
-                                            }
-                                            setState(
-                                              () => _catalogSort = selected,
                                             );
-                                          },
+                                        if (!mounted || selection == null) {
+                                          return;
+                                        }
+                                        setState(() {
+                                          _catalogLanguageChanged = true;
+                                          _catalogLanguage =
+                                              selection.languageCode;
+                                        });
+                                      },
+                              ),
+                              _MarketplaceButton(
+                                key: const ValueKey('source-audio-filter'),
+                                icon: Icons.record_voice_over_outlined,
+                                label: context.tr('Audio: {value1}', {
+                                  'value1': context.tr(
+                                    sourceAudioFilterLabel(_audioFilter),
                                   ),
-                                ],
+                                }),
+                                focusNode: _dynamicFocus(
+                                  'audio-filter',
+                                  'Sources: Filter audio support',
+                                ),
+                                onPressed: () async {
+                                  final selected =
+                                      await chooseSourceAudioFilter(
+                                        context,
+                                        _audioFilter,
+                                      );
+                                  if (!mounted || selected == null) return;
+                                  setState(() => _audioFilter = selected);
+                                },
                               ),
-                            ),
-                          ),
-                          if (eligibleCatalog.isEmpty)
-                            SliverToBoxAdapter(
-                              child: _EmptyCatalog(
-                                errors: state.repositoryErrors,
-                                message: mangaReaderEnabled
-                                    ? null
-                                    : context.tr(
-                                        "No anime stream providers are available. Manga providers stay hidden while the Manga reader is disabled.",
-                                      ),
-                              ),
-                            )
-                          else if (visibleCatalog.isEmpty)
-                            SliverToBoxAdapter(
-                              child: _EmptyCatalog(
-                                errors: const {},
-                                message: context.tr(
-                                  "No providers declare {value1} support.",
-                                  {
-                                    'value1': marketplaceCatalogLanguageLabel(
-                                      effectiveCatalogLanguage ?? 'unknown',
-                                    ),
+                              if (!widget.setupMode)
+                                _MarketplaceButton(
+                                  icon: Icons.sort_by_alpha_rounded,
+                                  label:
+                                      _catalogSort ==
+                                          MarketplaceCatalogSort.name
+                                      ? context.tr("Sort: Name")
+                                      : context.tr("Sort: Language"),
+                                  focusNode: _catalogSortFocus,
+                                  onPressed:
+                                      eligibleCatalog.isEmpty &&
+                                          (aniyomiState?.catalog.isEmpty ??
+                                              true)
+                                      ? null
+                                      : () async {
+                                          final selected =
+                                              await _chooseCatalogSort(
+                                                context,
+                                                selected: _catalogSort,
+                                              );
+                                          if (!mounted || selected == null) {
+                                            return;
+                                          }
+                                          setState(
+                                            () => _catalogSort = selected,
+                                          );
+                                        },
+                                ),
+                              if (aniyomiState != null && !widget.setupMode)
+                                _MarketplaceButton(
+                                  key: const ValueKey('extension-filters'),
+                                  focusNode: _dynamicFocus(
+                                    'extension-filters',
+                                    'Sources: Extension filters',
+                                  ),
+                                  icon: Icons.filter_alt_outlined,
+                                  label: _extensionFilters.activeCount == 0
+                                      ? context.tr('Extension filters')
+                                      : context.tr(
+                                          'Extension filters ({count})',
+                                          {
+                                            'count':
+                                                _extensionFilters.activeCount,
+                                          },
+                                        ),
+                                  onPressed: () async {
+                                    final selected =
+                                        await showAniyomiExtensionFilters(
+                                          context,
+                                          _extensionFilters,
+                                        );
+                                    if (!mounted || selected == null) {
+                                      return;
+                                    }
+                                    setState(
+                                      () => _extensionFilters = selected,
+                                    );
                                   },
                                 ),
-                              ),
-                            )
-                          else ...[
-                            if (visibleStreamCatalog.isNotEmpty) ...[
-                              _providerKindSection(
-                                context,
-                                icon: Icons.live_tv_rounded,
-                                title: context.tr("Anime stream providers"),
-                                subtitle: context.tr(
-                                  "Install these for anime playback results in Web Streams.",
+                              if (_catalogLanguage != null ||
+                                  _audioFilter != SourceAudioFilter.all ||
+                                  effectiveMediaKind != SourceCatalogKind.all ||
+                                  _search.text.isNotEmpty ||
+                                  _extensionFilters.activeCount > 0)
+                                _MarketplaceButton(
+                                  key: const ValueKey('source-clear-filters'),
+                                  focusNode: _dynamicFocus(
+                                    'clear-filters',
+                                    'Sources: Clear filters',
+                                  ),
+                                  icon: Icons.filter_alt_off_outlined,
+                                  label: context.tr('Clear filters'),
+                                  onPressed: () => setState(() {
+                                    _search.clear();
+                                    _catalogLanguageChanged = true;
+                                    _catalogLanguage = null;
+                                    _catalogMediaKind = SourceCatalogKind.all;
+                                    _extensionFilters =
+                                        const AniyomiCatalogFilters();
+                                    _audioFilter = SourceAudioFilter.all;
+                                  }),
                                 ),
-                              ),
-                              _catalogGrid(
-                                addons: visibleStreamCatalog,
-                                state: state,
-                                controller: controller,
-                              ),
-                              const SliverToBoxAdapter(
-                                child: SizedBox(height: 20),
-                              ),
                             ],
-                            if (visibleMangaCatalog.isNotEmpty) ...[
-                              _providerKindSection(
-                                context,
-                                icon: Icons.menu_book_rounded,
-                                title: context.tr("Manga providers"),
-                                subtitle: context.tr(
-                                  "Install these sources to browse, read, and download titles from Manga.",
-                                ),
-                              ),
-                              _catalogGrid(
-                                addons: visibleMangaCatalog,
-                                state: state,
-                                controller: controller,
-                              ),
-                            ],
-                          ],
-                          const SliverToBoxAdapter(child: SizedBox(height: 28)),
-                        ],
+                          ),
+                        ),
                       ),
+                      // Seanime first, followed by the APK catalog in both setup flows.
+                      if (eligibleCatalog.isEmpty &&
+                          (aniyomiState?.repositories.isEmpty ?? true))
+                        SliverToBoxAdapter(
+                          child: _EmptyCatalog(
+                            errors: state.repositoryErrors,
+                            message: mangaReaderEnabled
+                                ? null
+                                : context.tr(
+                                    "No web providers in your repositories yet. Add a web repository to browse its sources.",
+                                  ),
+                          ),
+                        )
+                      else if (eligibleCatalog.isNotEmpty &&
+                          searchedCatalog.isEmpty)
+                        SliverToBoxAdapter(
+                          child: _EmptyCatalog(
+                            errors: const {},
+                            message: context.tr(
+                              'No sources match these filters.',
+                            ),
+                          ),
+                        )
+                      else ...[
+                        if (visibleStreamCatalog.isNotEmpty) ...[
+                          _providerKindSection(
+                            context,
+                            icon: Icons.live_tv_rounded,
+                            title: context.tr("Anime stream providers"),
+                            subtitle: context.tr(
+                              "Install these for anime playback results in Web Streams.",
+                            ),
+                          ),
+                          _catalogGrid(
+                            addons: visibleStreamCatalog,
+                            state: state,
+                            controller: controller,
+                          ),
+                          const SliverToBoxAdapter(child: SizedBox(height: 20)),
+                        ],
+                        if (visibleMangaCatalog.isNotEmpty) ...[
+                          _providerKindSection(
+                            context,
+                            icon: Icons.menu_book_rounded,
+                            title: context.tr("Manga providers"),
+                            subtitle: context.tr(
+                              "Install these sources to browse, read, and download titles from Manga.",
+                            ),
+                          ),
+                          _catalogGrid(
+                            addons: visibleMangaCatalog,
+                            state: state,
+                            controller: controller,
+                          ),
+                        ],
+                      ],
+                    ],
+                    ?aniyomiSection,
+                    if (ref.watch(mangaFeatureAvailableProvider) &&
+                        _tab == ManageSourcesTab.installed)
+                      SliverToBoxAdapter(
+                        child: MangaCatalogSourcesPanel(
+                          query: _search.text,
+                          focusFor: _dynamicFocus,
+                        ),
+                      ),
+                    const SliverToBoxAdapter(child: SizedBox(height: 28)),
+                  ],
+                ],
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
   }
 
-  SliverGrid _catalogGrid({
+  Widget _configuredSources(BuildContext context) {
+    final sources = ref.watch(userTorrentSourcesControllerProvider);
+    final controller = ref.read(userTorrentSourcesControllerProvider.notifier);
+    return Focus(
+      focusNode: _hubFocus,
+      canRequestFocus: false,
+      onKeyEvent: _handleNavigationKey,
+      child: _MarketplaceSurface(
+        embedded: widget.setupMode,
+        child: CustomScrollView(
+          controller: _contentScroll,
+          slivers: [
+            SliverToBoxAdapter(
+              child: Row(
+                children: [
+                  if (!widget.setupMode) ...[
+                    TetoBackButton(
+                      autofocus: true,
+                      focusNode: _backFocus,
+                      onPressed: context.pop,
+                    ),
+                    const SizedBox(width: 14),
+                  ],
+                  Expanded(
+                    child: Text(
+                      context.tr('Manage sources'),
+                      style: Theme.of(context).textTheme.headlineMedium,
+                    ),
+                  ),
+                  _MarketplaceButton(
+                    focusNode: _addManifestFocus,
+                    icon: Icons.add_link_rounded,
+                    label: context.tr('Torrent manifest'),
+                    onPressed: () => _addTorrentSource(context, controller),
+                  ),
+                ],
+              ),
+            ),
+            if (!widget.setupMode)
+              SliverToBoxAdapter(
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: _MarketplaceButton(
+                    focusNode: _phoneFocus,
+                    icon: Icons.qr_code_rounded,
+                    label: context.tr('Add sources with phone'),
+                    onPressed: () => showSourcePairingDialog(context),
+                  ),
+                ),
+              ),
+            _section(
+              context,
+              icon: Icons.cloud_download_outlined,
+              title: context.tr('Torrent source manifests'),
+              subtitle: context.tr(
+                'Optional Stremio-compatible manifests you add yourself. TetoTV does not include or recommend a torrent catalog.',
+              ),
+            ),
+            if (sources.manifestUrls.isEmpty)
+              SliverToBoxAdapter(
+                child: Text(
+                  context.tr(
+                    'No torrent manifests yet. Your existing debrid library is still available in Downloads.',
+                  ),
+                ),
+              )
+            else
+              SliverList.builder(
+                itemCount: sources.manifestUrls.length,
+                itemBuilder: (context, index) {
+                  final url = sources.manifestUrls[index];
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: _TorrentSourceTile(
+                      url: url,
+                      removeFocusNode: _dynamicFocus(
+                        'torrent:$url:remove',
+                        'Marketplace torrent source Remove',
+                      ),
+                      onRemove: () => controller.remove(url),
+                    ),
+                  );
+                },
+              ),
+            if (FeatureAvailability.webStreams)
+              SliverToBoxAdapter(
+                child: HttpStreamAddonsPanel(focusFor: _dynamicFocus),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _catalogGrid({
     required List<MarketplaceAddon> addons,
     required MarketplaceState state,
     required MarketplaceController controller,
-  }) => SliverGrid(
-    gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-      maxCrossAxisExtent: 540,
-      mainAxisExtent: 270,
-      crossAxisSpacing: 12,
-      mainAxisSpacing: 12,
-    ),
-    delegate: SliverChildBuilderDelegate((context, index) {
-      final addon = addons[index];
-      final installed = state.installedById(addon.id);
-      final busy = state.busyAddonId == addon.id;
-      return _CatalogAddonCard(
-        addon: addon,
-        installed: installed,
-        updateAvailable: state.updateAvailable(addon),
-        busy: busy,
-        actionFocusNode: _dynamicFocus(
-          'catalog:${addon.id}:action',
-          'Marketplace catalog addon action',
-        ),
-        onInstall: addon.isCompatible && !busy
-            ? () => _confirmInstall(
-                context,
-                addon,
-                controller,
-                isMangaReaderAvailable: () =>
-                    ref.read(mangaFeatureAvailableProvider),
-              )
-            : null,
-      );
-    }, childCount: addons.length),
+  }) => _sourceGrid(
+    itemCount: addons.length,
+    builder: (context, index) => _catalogCard(addons[index], state, controller),
   );
+
+  Widget _sourceGrid({
+    required int itemCount,
+    required Widget Function(BuildContext, int) builder,
+  }) => SliverLayoutBuilder(
+    builder: (context, constraints) {
+      final columns = SourceCatalogCard.columnsFor(constraints.crossAxisExtent);
+      // Lazy rows fit their content instead of reserving an empty card footer.
+      // Long translations and scaled text can grow without clipping actions.
+      return SliverList(
+        delegate: SliverChildBuilderDelegate(
+          (context, row) => Padding(
+            padding: const EdgeInsets.only(bottom: SourceCatalogCard.spacing),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (var column = 0; column < columns; column++) ...[
+                  if (column > 0)
+                    const SizedBox(width: SourceCatalogCard.spacing),
+                  Expanded(
+                    child: row * columns + column < itemCount
+                        ? builder(context, row * columns + column)
+                        : const SizedBox.shrink(),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          childCount: (itemCount / columns).ceil(),
+        ),
+      );
+    },
+  );
+
+  Widget _catalogCard(
+    MarketplaceAddon addon,
+    MarketplaceState state,
+    MarketplaceController controller,
+  ) {
+    final installed = state.installedById(addon.id);
+    final busy = state.busyAddonId == addon.id;
+    return _CatalogAddonCard(
+      addon: addon,
+      installed: installed,
+      updateAvailable: state.updateAvailable(addon),
+      busy: busy,
+      selected: widget.setupMode ? _selectedWeb.containsKey(addon.id) : null,
+      selectionBusy: _batchBusy,
+      onToggleSelection: () {
+        if (_batchBusy) return;
+        setState(() {
+          if (_selectedWeb.remove(addon.id) == null) {
+            _selectedWeb[addon.id] = addon;
+          }
+          _batchStatus = null;
+        });
+        _publishSelection();
+      },
+      actionFocusNode: _dynamicFocus(
+        'catalog:${addon.id}:action',
+        'Marketplace catalog addon action',
+      ),
+      onInstall: addon.isCompatible && !busy
+          ? () => _confirmInstall(
+              context,
+              addon,
+              controller,
+              isMangaReaderAvailable: () =>
+                  ref.read(mangaFeatureAvailableProvider),
+            )
+          : null,
+    );
+  }
+}
+
+class _MarketplaceSurface extends StatelessWidget {
+  const _MarketplaceSurface({required this.embedded, required this.child});
+  final bool embedded;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => embedded
+      ? child
+      : Scaffold(
+          backgroundColor: context.appPalette == AppThemePalette.defaults
+              ? Colors.black
+              : context.appPalette.background,
+          body: SafeArea(
+            minimum: context.responsiveScreenPadding,
+            child: child,
+          ),
+        );
+}
+
+/// One compact TV toolbar, with a wrapping phone/large-text fallback.
+class _CatalogToolbar extends StatelessWidget {
+  const _CatalogToolbar({required this.children, this.search, this.refresh});
+  final List<Widget> children;
+  final Widget? search, refresh;
+
+  @override
+  Widget build(BuildContext context) {
+    final filters = Wrap(spacing: 10, runSpacing: 10, children: children);
+    if (search == null) return filters;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth >= 850 &&
+            children.length <= 3 &&
+            MediaQuery.textScalerOf(context).scale(1) <= 1.1) {
+          return Row(
+            children: [
+              Expanded(flex: 2, child: search!),
+              for (final filter in children) ...[
+                const SizedBox(width: 10),
+                Flexible(child: filter),
+              ],
+              if (refresh != null) ...[const SizedBox(width: 10), refresh!],
+            ],
+          );
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(child: search!),
+                if (refresh != null) ...[const SizedBox(width: 10), refresh!],
+              ],
+            ),
+            const SizedBox(height: 10),
+            filters,
+          ],
+        );
+      },
+    );
+  }
 }
 
 SliverToBoxAdapter _section(
@@ -950,8 +1764,20 @@ SliverToBoxAdapter _section(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(title, style: Theme.of(context).textTheme.titleLarge),
-              Text(subtitle, style: Theme.of(context).textTheme.bodySmall),
+              Text(
+                title,
+                style: Theme.of(
+                  context,
+                ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                subtitle,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: context.appPalette.mutedText,
+                  height: 1.35,
+                ),
+              ),
             ],
           ),
         ),
@@ -1009,27 +1835,31 @@ class _RepositoryTile extends StatelessWidget {
   Widget build(BuildContext context) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
-      decoration: BoxDecoration(
-        color: context.appPalette.surface,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white.withValues(alpha: .08)),
-      ),
+      decoration: TetoBoxStyle.decoration(context.appPalette),
       child: Row(
         children: [
           Icon(
             repository.enabled ? Icons.link_rounded : Icons.link_off_rounded,
             color: repository.enabled
                 ? context.appPalette.secondaryAccent
-                : Colors.white38,
+                : context.appPalette.mutedText,
           ),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  context.tr("User repository"),
-                  style: const TextStyle(fontWeight: FontWeight.w800),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      context.tr("User repository"),
+                      style: const TextStyle(fontWeight: FontWeight.w800),
+                    ),
+                    const SourceTechnologyBadge(label: 'Seanime'),
+                  ],
                 ),
                 Text(
                   repository.url,
@@ -1051,9 +1881,8 @@ class _RepositoryTile extends StatelessWidget {
             ),
           ),
           _MarketplaceButton(
-            icon: repository.enabled
-                ? Icons.toggle_on_rounded
-                : Icons.toggle_off_rounded,
+            icon: Icons.link_rounded,
+            toggleValue: repository.enabled,
             label: context.isCompactWidth
                 ? null
                 : repository.enabled
@@ -1089,11 +1918,7 @@ class _TorrentSourceTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Container(
     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
-    decoration: BoxDecoration(
-      color: context.appPalette.surface,
-      borderRadius: BorderRadius.circular(16),
-      border: Border.all(color: Colors.white.withValues(alpha: .08)),
-    ),
+    decoration: TetoBoxStyle.decoration(context.appPalette),
     child: Row(
       children: [
         Icon(
@@ -1129,202 +1954,6 @@ class _TorrentSourceTile extends StatelessWidget {
   );
 }
 
-class _InstalledAddonCard extends StatelessWidget {
-  const _InstalledAddonCard({
-    required this.addon,
-    required this.health,
-    required this.message,
-    required this.busy,
-    this.testFocusNode,
-    this.toggleFocusNode,
-    this.resetFocusNode,
-    required this.uninstallFocusNode,
-    this.onToggle,
-    required this.onUninstall,
-    this.onTest,
-    this.onReset,
-  });
-
-  final InstalledStreamingAddon addon;
-  final ProviderHealth? health;
-  final String? message;
-  final bool busy;
-  final FocusNode? testFocusNode;
-  final FocusNode? toggleFocusNode;
-  final FocusNode? resetFocusNode;
-  final FocusNode uninstallFocusNode;
-  final VoidCallback? onToggle;
-  final VoidCallback onUninstall;
-  final VoidCallback? onTest;
-  final VoidCallback? onReset;
-
-  @override
-  Widget build(BuildContext context) {
-    final isStreamProvider = addon.manifest.isOnlineStreamProvider;
-    final mangaReaderAvailable =
-        !addon.manifest.isMangaProvider || onToggle != null;
-    final badge = addon.manifest.isMangaProvider
-        ? !mangaReaderAvailable
-              ? 'READER DISABLED'
-              : addon.enabled
-              ? 'ENABLED'
-              : 'DISABLED'
-        : !addon.enabled
-        ? 'DISABLED'
-        : health?.lastTestReason == 'runtime_api'
-        ? 'INCOMPATIBLE RUNTIME'
-        : health?.lastFailureReason == 'unsafe_target' ||
-              health?.lastTestReason == 'unsafe_target'
-        ? 'BLOCKED FOR SAFETY'
-        : health?.isQuarantined == true
-        ? 'PAUSED AFTER FAILURES'
-        : health?.lastTestReason == 'test_title_unavailable'
-        ? 'TEST INCONCLUSIVE'
-        : health?.compatibilityScore != null
-        ? context.tr('HEALTH {score}/100', {
-            'score': health!.compatibilityScore!,
-          })
-        : health?.lastSuccessAt != null
-        ? 'HEALTHY • NOT TESTED'
-        : 'NOT TESTED';
-    return _AddonShell(
-      addon: addon.manifest,
-      kindBadge: addon.manifest.isMangaProvider
-          ? mangaReaderAvailable
-                ? 'MANGA SOURCE • APPEARS IN MANGA'
-                : 'MANGA SOURCE • READER DISABLED'
-          : 'ANIME STREAM • WEB STREAMS',
-      badge: badge,
-      footer: Column(
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: [
-          if (isStreamProvider && health?.lastTestedAt != null)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 7),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  Text(
-                    context.tr("Last tested {value1}", {
-                      'value1': _shortTestDate(health!.lastTestedAt!),
-                    }),
-                    style: TextStyle(
-                      color: context.appPalette.mutedText,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  Text(
-                    _providerStageSummary(context, health!),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: context.appPalette.mutedText,
-                      fontSize: 10,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          if (isStreamProvider &&
-              (message != null || health?.lastError != null))
-            Padding(
-              padding: const EdgeInsets.only(bottom: 7),
-              child: Text(
-                message ??
-                    context.tr("{value1} failure(s): {value2}", {
-                      'value1': health!.consecutiveFailures,
-                      'value2': health!.lastError ?? '',
-                    }),
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.right,
-                style: TextStyle(
-                  color: context.appPalette.mutedText,
-                  fontSize: 11,
-                ),
-              ),
-            ),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              if (isStreamProvider && onTest != null)
-                _MarketplaceButton(
-                  icon: busy
-                      ? Icons.hourglass_top_rounded
-                      : Icons.health_and_safety,
-                  label: busy ? context.tr("Testing…") : context.tr("Test"),
-                  focusNode: testFocusNode,
-                  onPressed: busy || !addon.enabled ? null : onTest,
-                ),
-              if (onToggle != null)
-                _MarketplaceButton(
-                  icon: addon.enabled
-                      ? Icons.pause_rounded
-                      : Icons.play_arrow_rounded,
-                  label: addon.enabled
-                      ? context.tr("Disable")
-                      : context.tr("Enable"),
-                  focusNode: toggleFocusNode,
-                  onPressed: onToggle,
-                ),
-              if (isStreamProvider && health != null && onReset != null)
-                _MarketplaceButton(
-                  icon: Icons.restart_alt_rounded,
-                  label: context.tr("Reset"),
-                  focusNode: resetFocusNode,
-                  onPressed: onReset,
-                ),
-              _MarketplaceButton(
-                icon: Icons.delete_outline_rounded,
-                label: context.tr("Uninstall"),
-                focusNode: uninstallFocusNode,
-                onPressed: onUninstall,
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-String _shortTestDate(DateTime value) {
-  final local = value.toLocal();
-  String two(int part) => part.toString().padLeft(2, '0');
-  return '${local.year}-${two(local.month)}-${two(local.day)} '
-      '${two(local.hour)}:${two(local.minute)}';
-}
-
-String _providerStageSummary(BuildContext context, ProviderHealth health) {
-  const stages = [
-    ('search', 'Search'),
-    ('title_matching', 'Title'),
-    ('episode_lookup', 'Episode'),
-    ('server_lookup', 'Server'),
-    ('stream_extraction', 'Stream'),
-  ];
-  final current = stages.indexWhere((item) => item.$1 == health.lastTestStage);
-  final passed = health.lastTestReason == 'compatible';
-  final inconclusive = health.lastTestReason == 'test_title_unavailable';
-  return stages.indexed
-      .map((entry) {
-        final (index, item) = entry;
-        final marker = inconclusive
-            ? index == current
-                  ? '?'
-                  : '—'
-            : passed || index < current
-            ? '✓'
-            : index == current
-            ? '✕'
-            : '—';
-        return '${context.tr(item.$2)} $marker';
-      })
-      .join(' • ');
-}
-
 class _CatalogAddonCard extends StatelessWidget {
   const _CatalogAddonCard({
     required this.addon,
@@ -1333,6 +1962,9 @@ class _CatalogAddonCard extends StatelessWidget {
     required this.busy,
     required this.actionFocusNode,
     required this.onInstall,
+    this.selected,
+    this.selectionBusy = false,
+    this.onToggleSelection,
   });
 
   final MarketplaceAddon addon;
@@ -1341,185 +1973,69 @@ class _CatalogAddonCard extends StatelessWidget {
   final bool busy;
   final FocusNode actionFocusNode;
   final VoidCallback? onInstall;
+  final bool? selected;
+  final bool selectionBusy;
+  final VoidCallback? onToggleSelection;
 
   @override
   Widget build(BuildContext context) {
     final unsupported = !addon.isCompatible;
-    final kindBadge = addon.isMangaProvider
-        ? installed == null
-              ? 'MANGA SOURCE • INSTALL FOR MANGA'
-              : 'MANGA SOURCE • APPEARS IN MANGA'
-        : 'ANIME STREAM • WEB STREAMS';
-    return _AddonShell(
-      addon: addon,
-      kindBadge: kindBadge,
-      badge: unsupported
-          ? context.tr('{language} / UNSUPPORTED', {
-              'language': addon.language.toUpperCase(),
-            })
-          : updateAvailable
-          ? 'UPDATE AVAILABLE'
-          : installed != null
-          ? 'INSTALLED'
-          : addon.isTypescript
-          ? 'TYPESCRIPT'
-          : 'AVAILABLE',
-      footer: _MarketplaceButton(
-        icon: busy
-            ? Icons.hourglass_top_rounded
-            : updateAvailable
-            ? Icons.system_update_alt_rounded
-            : installed == null
-            ? Icons.download_rounded
-            : Icons.check_rounded,
-        label: busy
-            ? context.tr("Installing…")
-            : updateAvailable
-            ? context.tr("Update")
-            : installed == null
-            ? unsupported
-                  ? context.tr("Incompatible runtime")
-                  : context.tr("Install")
-            : context.tr("Installed"),
-        focusNode: actionFocusNode,
-        onPressed: installed != null && !updateAvailable ? null : onInstall,
-      ),
-    );
-  }
-}
-
-class _AddonShell extends StatelessWidget {
-  const _AddonShell({
-    required this.addon,
-    required this.kindBadge,
-    required this.badge,
-    required this.footer,
-  });
-
-  final MarketplaceAddon addon;
-  final String kindBadge;
-  final String badge;
-  final Widget footer;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
+    final card = SourceCatalogCard(
       key: ValueKey('marketplace.addon.${addon.id}'),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: context.appPalette.surface,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: Colors.white.withValues(alpha: .08)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              _AddonIcon(uri: addon.iconUri),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      addon.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    Text(
-                      '${addon.author} • ${addon.locale.toUpperCase()}'
-                      '${addon.version == null ? '' : ' • v${addon.version}'}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                    Text(
-                      addon.manifestUri.host,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: context.appPalette.mutedText,
-                        fontSize: 10,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: [
-              _ProviderBadge(
-                label: context.tr(kindBadge),
-                emphasizesKind: true,
-              ),
-              _ProviderBadge(label: context.tr(badge)),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Expanded(
-            child: Text(
-              addon.description.isEmpty
-                  ? context.tr("No description provided.")
-                  : addon.description,
-              maxLines: 3,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.bodySmall,
+      uniformHeight: true,
+      title: addon.name,
+      subtitle:
+          '${addon.locale.toUpperCase()}'
+          '${addon.version == null ? '' : ' • v${addon.version}'}',
+      technology: 'Seanime',
+      audioSupport: addon.isOnlineStreamProvider ? addon.audioSupport : null,
+      action: selected != null
+          ? SourceCatalogSelectionIndicator(
+              selected: selected!,
+              unavailableLabel: unsupported
+                  ? 'Incompatible runtime'
+                  : installed != null && !updateAvailable
+                  ? 'Installed'
+                  : null,
+            )
+          : _MarketplaceButton(
+              compact: true,
+              icon: busy
+                  ? Icons.hourglass_top_rounded
+                  : updateAvailable
+                  ? Icons.system_update_alt_rounded
+                  : installed == null
+                  ? Icons.download_rounded
+                  : Icons.check_rounded,
+              label: busy
+                  ? context.tr("Installing…")
+                  : updateAvailable
+                  ? context.tr("Update")
+                  : installed == null
+                  ? unsupported
+                        ? context.tr("Incompatible runtime")
+                        : context.tr("Install")
+                  : context.tr("Installed"),
+              focusNode: actionFocusNode,
+              onPressed: installed != null && !updateAvailable
+                  ? null
+                  : onInstall,
             ),
-          ),
-          Align(alignment: Alignment.centerRight, child: footer),
-        ],
-      ),
+    );
+    if (selected == null) return card;
+    return SourceCatalogSelectionTile(
+      key: ValueKey('setup-select-web-${addon.id}'),
+      selected: selected!,
+      enabled:
+          !busy &&
+          !selectionBusy &&
+          !unsupported &&
+          (installed == null || updateAvailable),
+      focusNode: actionFocusNode,
+      onToggle: onToggleSelection ?? () {},
+      child: card,
     );
   }
-}
-
-class _ProviderBadge extends StatelessWidget {
-  const _ProviderBadge({required this.label, this.emphasizesKind = false});
-
-  final String label;
-  final bool emphasizesKind;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-    decoration: BoxDecoration(
-      color: emphasizesKind
-          ? context.appPalette.secondaryAccent.withValues(alpha: .16)
-          : context.appPalette.accent.withValues(alpha: .18),
-      borderRadius: BorderRadius.circular(999),
-    ),
-    child: Text(
-      label,
-      style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w900),
-    ),
-  );
-}
-
-class _AddonIcon extends StatelessWidget {
-  const _AddonIcon({required this.uri});
-
-  final Uri? uri;
-
-  @override
-  Widget build(BuildContext context) => SizedBox(
-    width: 50,
-    height: 50,
-    child: DecoratedBox(
-      decoration: BoxDecoration(
-        color: context.appPalette.accent.withValues(alpha: .16),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Icon(
-        uri == null ? Icons.extension_rounded : Icons.language_rounded,
-      ),
-    ),
-  );
 }
 
 class _MarketplaceButton extends StatelessWidget {
@@ -1527,15 +2043,20 @@ class _MarketplaceButton extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.onPressed,
-    this.autofocus = false,
     this.focusNode,
+    this.toggleValue,
+    this.active = false,
+    this.compact = false,
+    super.key,
   });
 
   final IconData icon;
   final String? label;
   final VoidCallback? onPressed;
-  final bool autofocus;
   final FocusNode? focusNode;
+  final bool? toggleValue;
+  final bool active;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -1547,24 +2068,44 @@ class _MarketplaceButton extends StatelessWidget {
         child: Opacity(
           opacity: disabled ? .42 : 1,
           child: TvFocusable(
-            autofocus: autofocus,
             focusNode: focusNode,
+            enabled: !disabled,
             onPressed: onPressed ?? () {},
-            borderRadius: BorderRadius.circular(12),
-            focusScale: 1.025,
+            borderRadius: BorderRadius.circular(TetoBoxStyle.radius),
+            focusScale: 1,
+            showFocusContrastKeyline: false,
             child: Container(
-              constraints: const BoxConstraints(minHeight: 42),
-              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
-              color: context.appPalette.selectableSurface,
+              constraints: const BoxConstraints(minHeight: 48),
+              padding: EdgeInsets.symmetric(
+                horizontal: compact ? 10 : 13,
+                vertical: 9,
+              ),
+              decoration: TetoBoxStyle.decoration(
+                context.appPalette,
+                color: active
+                    ? context.appPalette.accent.withValues(alpha: .18)
+                    : null,
+              ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(icon, size: 20),
+                  if (toggleValue case final value?)
+                    TetoSwitchIndicator(value: value, compact: true)
+                  else
+                    Icon(icon, size: compact ? 18 : 20),
                   if (label != null) ...[
                     const SizedBox(width: 7),
-                    Text(
-                      label!,
-                      style: const TextStyle(fontWeight: FontWeight.w800),
+                    Flexible(
+                      child: Text(
+                        label!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: compact ? 12 : null,
+                          fontWeight: FontWeight.w600,
+                          height: 1.15,
+                        ),
+                      ),
                     ),
                   ],
                 ],
@@ -1585,16 +2126,30 @@ class _EmptyCatalog extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 42),
-    child: Center(
-      child: Text(
-        message ??
-            (errors.isEmpty
-                ? 'No compatible providers were found.'
-                : 'Repositories could not be loaded. Select Refresh to retry.'),
-        textAlign: TextAlign.center,
-        style: Theme.of(context).textTheme.titleMedium,
-      ),
+    key: const ValueKey('manage-sources-empty-panel'),
+    padding: const EdgeInsets.all(20),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(
+          errors.isEmpty ? Icons.extension_outlined : Icons.refresh_rounded,
+          color: context.appPalette.accentBright,
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Text(
+            message ??
+                (errors.isEmpty
+                    ? 'No compatible providers were found.'
+                    : 'Repositories could not be loaded. Select Refresh to retry.'),
+            textAlign: TextAlign.start,
+            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+              color: context.appPalette.mutedText,
+              height: 1.4,
+            ),
+          ),
+        ),
+      ],
     ),
   );
 }
@@ -1609,7 +2164,7 @@ Future<_CatalogLanguageSelection?> _chooseCatalogLanguage(
   BuildContext context, {
   required List<String> languages,
   required String? selected,
-}) => showDialog<_CatalogLanguageSelection>(
+}) => showTetoDialog<_CatalogLanguageSelection>(
   context: context,
   builder: (dialogContext) => SimpleDialog(
     backgroundColor: dialogContext.appPalette.surface,
@@ -1641,7 +2196,7 @@ Future<_CatalogLanguageSelection?> _chooseCatalogLanguage(
 Future<MarketplaceCatalogSort?> _chooseCatalogSort(
   BuildContext context, {
   required MarketplaceCatalogSort selected,
-}) => showDialog<MarketplaceCatalogSort>(
+}) => showTetoDialog<MarketplaceCatalogSort>(
   context: context,
   builder: (dialogContext) => SimpleDialog(
     backgroundColor: dialogContext.appPalette.surface,
@@ -1673,62 +2228,22 @@ Future<void> _addRepository(
   BuildContext context,
   MarketplaceController controller,
 ) async {
-  final input = TextEditingController();
-  try {
-    final accepted = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: context.appPalette.surface,
-        title: Text(context.tr("Add Marketplace repositories")),
-        content: SizedBox(
-          width: 680,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                context.tr(
-                  "Paste or enter up to 32 public HTTPS catalog links. Separate multiple links with spaces or put one on each line.",
-                ),
-              ),
-              const SizedBox(height: 14),
-              TvTextInput(
-                controller: input,
-                autofocus: true,
-                labelText: context.tr("HTTPS catalog links"),
-                hintText: 'https://example.com/marketplace.json',
-                keyboardTitle: context.tr("Repository links"),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton.icon(
-            onPressed: () => _pasteSourceLinks(input),
-            icon: const Icon(Icons.content_paste_rounded),
-            label: Text(context.tr("PASTE LINKS")),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(context.tr("CANCEL")),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(context.tr("ADD ALL")),
-          ),
-        ],
-      ),
-    );
-    if (accepted != true || !context.mounted) return;
-    final result = await controller.addRepositories(input.text);
-    if (context.mounted) {
-      final detail = result.rejected.isEmpty
-          ? result.summary
-          : '${result.summary} ${result.rejected.first}';
-      _notice(context, detail);
-    }
-  } finally {
-    input.dispose();
+  final input = await showSourceLinksDialog(
+    context,
+    title: 'Add Seanime repositories',
+    instructions:
+        'Paste or enter up to 32 public HTTPS catalog links. Separate multiple links with spaces or put one on each line.',
+    inputLabel: 'HTTPS catalog links',
+    hint: 'https://example.com/marketplace.json',
+    keyboardTitle: 'Repository links',
+  );
+  if (input == null || !context.mounted) return;
+  final result = await controller.addRepositories(input.text);
+  if (context.mounted) {
+    final detail = result.rejected.isEmpty
+        ? result.summary
+        : '${result.summary} ${result.rejected.first}';
+    _notice(context, detail);
   }
 }
 
@@ -1736,74 +2251,56 @@ Future<void> _addTorrentSource(
   BuildContext context,
   UserTorrentSourcesController controller,
 ) async {
-  final input = TextEditingController();
-  try {
-    final accepted = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: context.appPalette.surface,
-        title: Text(context.tr("Add torrent source manifests")),
-        content: SizedBox(
-          width: 680,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                context.tr(
-                  "Paste or enter multiple Torrent source manifests you trust. Separate links with spaces or put one on each line. Only use sources for content you are authorized to access.",
-                ),
-              ),
-              const SizedBox(height: 14),
-              TvTextInput(
-                controller: input,
-                autofocus: true,
-                labelText: context.tr("HTTPS manifest links"),
-                hintText: 'https://example.com/addon/manifest.json',
-                keyboardTitle: context.tr("Torrent manifest links"),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton.icon(
-            onPressed: () => _pasteSourceLinks(input),
-            icon: const Icon(Icons.content_paste_rounded),
-            label: Text(context.tr("PASTE LINKS")),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(context.tr("CANCEL")),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(context.tr("ADD ALL")),
-          ),
-        ],
-      ),
-    );
-    if (accepted != true || !context.mounted) return;
-    final result = await controller.addAll(input.text);
-    if (context.mounted) {
-      final detail = result.rejected.isEmpty
-          ? result.summary
-          : '${result.summary} ${result.rejected.first}';
-      _notice(context, detail);
-    }
-  } finally {
-    input.dispose();
+  final input = await showSourceLinksDialog(
+    context,
+    title: 'Add torrent source manifests',
+    instructions:
+        'Paste or enter multiple Torrent source manifests you trust. Separate links with spaces or put one on each line. Only use sources for content you are authorized to access.',
+    inputLabel: 'HTTPS manifest links',
+    hint: 'https://example.com/addon/manifest.json',
+    keyboardTitle: 'Torrent manifest links',
+  );
+  if (input == null || !context.mounted) return;
+  final result = await controller.addAll(input.text);
+  if (context.mounted) {
+    final detail = result.rejected.isEmpty
+        ? result.summary
+        : '${result.summary} ${result.rejected.first}';
+    _notice(context, detail);
   }
 }
 
-Future<void> _pasteSourceLinks(TextEditingController controller) async {
-  final data = await Clipboard.getData(Clipboard.kTextPlain);
-  final value = data?.text?.trim();
-  if (value == null || value.isEmpty) return;
-  controller.value = TextEditingValue(
-    text: value,
-    selection: TextSelection.collapsed(offset: value.length),
-  );
-}
+String _catalogKindLabel(BuildContext context, SourceCatalogKind kind) =>
+    context.tr(switch (kind) {
+      SourceCatalogKind.all => 'All source types',
+      SourceCatalogKind.webStreams => 'Web Streams',
+      SourceCatalogKind.manga => 'Manga',
+    });
+
+Future<SourceCatalogKind?> _chooseCatalogKind(
+  BuildContext context, {
+  required SourceCatalogKind selected,
+  required bool mangaEnabled,
+}) => showTetoDialog<SourceCatalogKind>(
+  context: context,
+  builder: (dialogContext) => SimpleDialog(
+    backgroundColor: TetoBoxStyle.fill(context.appPalette),
+    shape: TetoBoxStyle.shape(context.appPalette),
+    title: Text(context.tr('Source type')),
+    children: [
+      for (final kind in [
+        SourceCatalogKind.all,
+        SourceCatalogKind.webStreams,
+        if (mangaEnabled) SourceCatalogKind.manga,
+      ])
+        TextButton(
+          autofocus: kind == selected,
+          onPressed: () => Navigator.pop(dialogContext, kind),
+          child: Text(_catalogKindLabel(dialogContext, kind)),
+        ),
+    ],
+  ),
+);
 
 Future<void> _confirmInstall(
   BuildContext context,
@@ -1896,8 +2393,7 @@ Future<bool> _confirm(
 ///
 /// Install and uninstall actions deliberately own initial focus so a TV remote
 /// can confirm them immediately. Left and right are handled explicitly because
-/// some Android TV focus engines do not enter [AlertDialog.actions] until a
-/// second directional key press.
+/// the shared panel preserves the established one-press focus behavior.
 Future<bool> showMarketplaceConfirmationDialog(
   BuildContext context, {
   required String title,
@@ -1905,59 +2401,25 @@ Future<bool> showMarketplaceConfirmationDialog(
   required String action,
   bool autofocusAction = false,
 }) async {
-  final cancelFocus = FocusNode(debugLabel: 'marketplace.confirm.cancel');
-  final actionFocus = FocusNode(debugLabel: 'marketplace.confirm.action');
-  try {
-    return await showDialog<bool>(
-          context: context,
-          builder: (dialogContext) => AlertDialog(
-            backgroundColor: dialogContext.appPalette.surface,
-            title: Text(title),
-            content: SizedBox(width: 620, child: Text(body)),
-            actions: [
-              Focus(
-                canRequestFocus: false,
-                onKeyEvent: (_, event) {
-                  if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
-                    return KeyEventResult.ignored;
-                  }
-                  if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
-                    cancelFocus.requestFocus();
-                    return KeyEventResult.handled;
-                  }
-                  if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
-                    actionFocus.requestFocus();
-                    return KeyEventResult.handled;
-                  }
-                  return KeyEventResult.ignored;
-                },
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    TextButton(
-                      focusNode: cancelFocus,
-                      autofocus: !autofocusAction,
-                      onPressed: () => Navigator.pop(dialogContext, false),
-                      child: Text(context.tr("CANCEL")),
-                    ),
-                    const SizedBox(width: 8),
-                    FilledButton(
-                      focusNode: actionFocus,
-                      autofocus: autofocusAction,
-                      onPressed: () => Navigator.pop(dialogContext, true),
-                      child: Text(action),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ) ??
-        false;
-  } finally {
-    cancelFocus.dispose();
-    actionFocus.dispose();
-  }
+  return await showTetoDialog<bool>(
+        context: context,
+        builder: (_) => TetoConfirmationDialog(
+          title: title,
+          message: body,
+          confirmLabel: action,
+          cancelLabel: 'CANCEL',
+          icon: action == 'INSTALL'
+              ? Icons.extension_rounded
+              : Icons.delete_outline_rounded,
+          confirmIcon: action == 'INSTALL'
+              ? Icons.download_rounded
+              : Icons.delete_outline_rounded,
+          autofocusConfirm: autofocusAction,
+          cancelFocusLabel: 'marketplace.confirm.cancel',
+          confirmFocusLabel: 'marketplace.confirm.action',
+        ),
+      ) ??
+      false;
 }
 
 void _notice(BuildContext context, String message) {

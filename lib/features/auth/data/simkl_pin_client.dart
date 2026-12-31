@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:anime_tv/features/auth/domain/pairing_session.dart';
 import 'package:dio/dio.dart';
+import 'package:anime_tv/core/network/service_health_interceptor.dart';
 
 /// SIMKL's official limited-input PIN flow for TVs and consoles.
 ///
@@ -28,7 +29,9 @@ class SimklPinClient {
                followRedirects: false,
                maxRedirects: 0,
              ),
-           );
+           ) {
+    withServiceHealthMonitoring(_dio, MonitoredService.simkl);
+  }
 
   final Dio _dio;
   final String _clientId;

@@ -151,8 +151,7 @@ android {
         targetSdk = 36
         versionCode = flutter.versionCode
         versionName = flutter.versionName
-        // First-party fixture harness only; not included in production APK contents.
-        testInstrumentationRunner = "dev.animetv.anime_tv.aniyomi.AniyomiIsolationInstrumentation"
+        testInstrumentationRunner = "android.app.Instrumentation"
 
         externalNativeBuild {
             cmake {
@@ -307,7 +306,6 @@ tasks.named("preBuild").configure {
 }
 
 dependencies {
-    implementation(project(":aniyomi-compat"))
     implementation("com.android.tools.build:apksig:9.0.1")
     implementation(files(discordSocialSdkAar))
     implementation("androidx.browser:browser:1.8.0")
@@ -323,10 +321,13 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
     implementation("androidx.media3:media3-exoplayer-dash:$media3Version")
     implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
+    implementation("com.squareup.okhttp3:okhttp:5.4.0")
     implementation("androidx.media3:media3-ui:$media3Version")
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")
     implementation("androidx.tvprovider:tvprovider:1.1.0")
     testImplementation("junit:junit:4.13.2")
+    // JVM tests need a real JSON implementation instead of Android's stub.
+    testImplementation("org.json:json:20240303")
 }
 
 kotlin {

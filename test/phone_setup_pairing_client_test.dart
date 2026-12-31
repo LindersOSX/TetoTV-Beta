@@ -34,6 +34,58 @@ void main() {
 
   group('PhoneSetupPairingClient contract', () {
     test(
+      'negotiates typed Aniyomi setup only with an updated companion',
+      () async {
+        for (final schema in [3, 4]) {
+          late RequestOptions creation;
+          final dio = Dio(BaseOptions(baseUrl: 'https://setup.example/'));
+          addTearDown(() => dio.close(force: true));
+          dio.interceptors.add(
+            InterceptorsWrapper(
+              onRequest: (request, handler) {
+                final health = request.path.endsWith('/health');
+                if (!health) creation = request;
+                handler.resolve(
+                  Response<Map<String, dynamic>>(
+                    requestOptions: request,
+                    statusCode: 200,
+                    data: health
+                        ? {
+                            'status': 'ok',
+                            'setup_pairing': true,
+                            'setup_pairing_version': 1,
+                            'end_to_end_encryption': true,
+                            'setup_bundle_schema': schema,
+                          }
+                        : Map<String, dynamic>.from(_sessionResponse()),
+                  ),
+                );
+              },
+            ),
+          );
+          final client = PhoneSetupPairingClient(
+            baseUrl: 'https://setup.example',
+            dio: dio,
+            aniyomiAnimeEnabled: true,
+            aniyomiMangaEnabled: true,
+          );
+          await client.ensureReady();
+          await client.createSession(_keyMaterial());
+          final data = creation.data as Map<String, Object?>;
+          if (schema == 4) {
+            expect(data['setup_bundle_schema'], 4);
+            expect(data['source_types'], ['aniyomi_anime', 'aniyomi_manga']);
+          } else {
+            expect(
+              data.keys,
+              unorderedEquals(['version', 'device_public_key']),
+            );
+          }
+        }
+      },
+    );
+
+    test(
       'rate-limit scope accepts only one fixed header value on HTTP 429',
       () async {
         for (final (status, values, expected)

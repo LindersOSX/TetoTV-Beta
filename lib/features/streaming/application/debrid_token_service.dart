@@ -30,6 +30,10 @@ class DebridTokenService {
   final DateTime Function() _now;
   Future<String?>? _realDebridRequest;
 
+  /// Saved configuration only, intentionally without refreshing credentials.
+  Future<bool> hasStoredToken(DebridService service) async =>
+      await _readToken(service.tokenStorageKey) != null;
+
   Future<String?> accessToken(DebridService service) {
     if (service != DebridService.realDebrid) {
       return _readToken(service.tokenStorageKey);

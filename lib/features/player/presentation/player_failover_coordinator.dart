@@ -39,7 +39,12 @@ List<PlayerFailoverClass> playerFailoverClassOrder({
 /// the tie-breaker inside each quality tier.
 List<bool> playerFailoverSameQualityTiers({
   required int currentQualityHeight,
-}) => currentQualityHeight > 0 ? const [true, false] : const [false];
+  bool preferCompatibleStream = false,
+}) => currentQualityHeight <= 0
+    ? const [false]
+    : preferCompatibleStream && currentQualityHeight > 1080
+    ? const [false, true]
+    : const [true, false];
 
 List<int> playerFailoverAudioRankTiers(Iterable<int> ranks) {
   final result = ranks.toSet().toList(growable: false)..sort();
@@ -66,17 +71,25 @@ bool playerFailoverClassIsAvailable(
 /// Current normalized quality is a soft rank after authoritative audio and
 /// before provider/source affinity. The incoming order remains the final
 /// tie-breaker, and manual picker ordering is intentionally independent from
-/// this recovery-only policy.
+/// this recovery-only policy. Compatibility/performance recovery may insert a
+/// device-compatibility rank after audio and before resolution preference.
 List<T> rankAutomaticPlayerFailoverCandidates<T>({
   required Iterable<T> candidates,
   required int Function(T candidate) audioRank,
   required int Function(T candidate) qualityRank,
   required int Function(T candidate) affinityRank,
+  int Function(T candidate)? compatibilityRank,
 }) {
   final indexed = candidates.indexed.toList(growable: false);
   indexed.sort((left, right) {
     final audio = audioRank(left.$2).compareTo(audioRank(right.$2));
     if (audio != 0) return audio;
+    if (compatibilityRank != null) {
+      final compatibility = compatibilityRank(
+        left.$2,
+      ).compareTo(compatibilityRank(right.$2));
+      if (compatibility != 0) return compatibility;
+    }
     final quality = qualityRank(left.$2).compareTo(qualityRank(right.$2));
     if (quality != 0) return quality;
     final affinity = affinityRank(left.$2).compareTo(affinityRank(right.$2));

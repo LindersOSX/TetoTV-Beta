@@ -1,7 +1,13 @@
 import 'package:anime_tv/features/tracking/domain/tracking_repository.dart';
+import 'package:anime_tv/features/tracking/domain/anime_tracking_editor.dart';
 import 'package:dio/dio.dart';
+import 'package:anime_tv/core/network/service_health_interceptor.dart';
 
-class MyAnimeListTrackingRepository implements TrackingRepository {
+class MyAnimeListTrackingRepository
+    implements
+        TrackingRepository,
+        AutomaticCompletionTrackingRepository,
+        AnimeTrackingEditorRepository {
   MyAnimeListTrackingRepository({required String accessToken, Dio? dio})
     : _dio =
           dio ??
@@ -15,9 +21,54 @@ class MyAnimeListTrackingRepository implements TrackingRepository {
               connectTimeout: const Duration(seconds: 12),
               receiveTimeout: const Duration(seconds: 20),
             ),
-          );
+          ) {
+    withServiceHealthMonitoring(_dio, MonitoredService.myAnimeList);
+  }
 
   final Dio _dio;
+
+  int _editorId(TrackingMediaIds ids) {
+    final id = ids.malId;
+    if (id == null || id <= 0) {
+      throw StateError('This show has no MAL catalog ID.');
+    }
+    return id;
+  }
+
+  @override
+  Future<AnimeTrackingEditorState> readAnimeEditor(TrackingMediaIds ids) async {
+    final response = await _dio.get<Map<String, dynamic>>(
+      '/anime/${_editorId(ids)}',
+      queryParameters: const {'fields': 'my_list_status'},
+    );
+    final entry = response.data?['my_list_status'] as Map<String, dynamic>?;
+    final score = (entry?['score'] as num?)?.toDouble();
+    return AnimeTrackingEditorState(
+      scale: AnimeScoreScale.ten,
+      score: score == null || score == 0 ? null : score,
+      status: parseEditorStatus(entry?['status'], const {
+        'watching': TrackingListStatus.watching,
+        'plan_to_watch': TrackingListStatus.planToWatch,
+        'completed': TrackingListStatus.completed,
+        'dropped': TrackingListStatus.dropped,
+        'on_hold': TrackingListStatus.onHold,
+      }),
+    );
+  }
+
+  @override
+  Future<void> updateAnimeScore({
+    required TrackingMediaIds ids,
+    required double? score,
+    required AnimeScoreScale expectedScale,
+  }) async {
+    AnimeScoreScale.ten.validate(score);
+    await _dio.put<void>(
+      '/anime/${_editorId(ids)}/my_list_status',
+      data: {'score': score?.toInt() ?? 0},
+      options: Options(contentType: Headers.formUrlEncodedContentType),
+    );
+  }
 
   @override
   Future<List<TrackedAnime>> list(TrackingListStatus status) async {
@@ -116,6 +167,48 @@ class MyAnimeListTrackingRepository implements TrackingRepository {
     await _dio.put<void>(
       '/anime/$mediaId/my_list_status',
       data: {'num_watched_episodes': completedEpisodes},
+      options: Options(contentType: Headers.formUrlEncodedContentType),
+    );
+  }
+
+  @override
+  Future<void> updateProgressAndCompletion({
+    required TrackingMediaIds ids,
+    required int completedEpisodes,
+  }) async {
+    final mediaId = ids.malId;
+    if (mediaId == null || mediaId <= 0 || completedEpisodes <= 0) {
+      throw ArgumentError('Automatic MAL progress needs a valid catalog ID.');
+    }
+    final response = await _dio.get<Map<String, dynamic>>(
+      '/anime/$mediaId',
+      queryParameters: const {'fields': 'my_list_status,num_episodes,status'},
+    );
+    final anime = response.data;
+    if (anime == null || anime['id'] != mediaId) {
+      throw const FormatException('MAL completion metadata did not match.');
+    }
+    final existing =
+        (anime['my_list_status']
+                as Map<String, dynamic>?)?['num_episodes_watched']
+            as int? ??
+        0;
+    final values = <String, Object?>{
+      if (completedEpisodes > existing)
+        'num_watched_episodes': completedEpisodes,
+      if (trackingSeriesIsComplete(
+        completedEpisodes: completedEpisodes,
+        totalEpisodes: anime['num_episodes'] is int
+            ? anime['num_episodes'] as int
+            : null,
+        finishedAiring: anime['status'] == 'finished_airing',
+      ))
+        'status': 'completed',
+    };
+    if (values.isEmpty) return;
+    await _dio.put<void>(
+      '/anime/$mediaId/my_list_status',
+      data: values,
       options: Options(contentType: Headers.formUrlEncodedContentType),
     );
   }

@@ -20,6 +20,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot "release_version_policy.ps1")
+$reviewRepository = Get-TetoReleaseRepositoryForTag $ReleaseTag
 
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $manifestPath = Join-Path $PSScriptRoot "native_playback_manifest.json"
@@ -151,9 +153,6 @@ $resolvedManifest = Resolve-RequiredFile $manifestPath "Native playback manifest
 $resolvedNotice = Resolve-RequiredFile $noticePath "Native playback notice"
 $resolvedAllowedSigners = Resolve-RequiredFile $allowedSignersPath "Qualified-reviewer allowlist"
 
-if ($ReleaseTag -notmatch '^v(?:1|2)\.\d+\.\d+$') {
-    throw "ReleaseTag must be a canonical Public v1.x.y or Beta v2.x.y tag."
-}
 if ($GitCommit -notmatch '^[0-9a-f]{40}$') {
     throw "GitCommit must be the lowercase full Git commit ID."
 }
@@ -268,8 +267,8 @@ if ($reviewedAt -gt $now.AddMinutes(5) -or $reviewedAt -lt $now.AddDays(-30)) {
 }
 
 $appInventory = $attestation.githubAppInventory
-if ([string]$appInventory.repository -cne "LindersOSX/TetoTV-Beta") {
-    throw "GitHub App inventory must cover the exact Beta release repository."
+if ([string]$appInventory.repository -cne $reviewRepository) {
+    throw "GitHub App inventory must cover the exact release repository: $reviewRepository."
 }
 if (
     [string]$appInventory.reviewMethod -cne
@@ -284,7 +283,7 @@ if (
     throw "GitHub App inventory must be explicitly marked complete."
 }
 if (@($appInventory.installations).Count -ne 0) {
-    throw "Publication is blocked while any GitHub App is installed for the Beta repository."
+    throw "Publication is blocked while any GitHub App is installed for $reviewRepository."
 }
 if ($appInventoryCheckedAtText -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$') {
     throw "GitHub App inventory checkedAtUtc must use UTC form YYYY-MM-DDTHH:MM:SSZ."

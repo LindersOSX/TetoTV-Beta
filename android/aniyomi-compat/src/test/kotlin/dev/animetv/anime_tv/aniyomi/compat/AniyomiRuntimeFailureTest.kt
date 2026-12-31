@@ -13,6 +13,132 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AniyomiRuntimeFailureTest {
+    @Test fun legacyHttpServerTypesLinkWithoutProvidingAServer() {
+        val server = object : eu.kanade.tachiyomi.animesource.model.HttpServer() {
+            override fun serve(session: fi.iki.elonen.NanoHTTPD.IHTTPSession): fi.iki.elonen.NanoHTTPD.Response =
+                error("A compatibility type must never dispatch a request")
+        }
+        val portFailure = assertThrows(UnsupportedOperationException::class.java) {
+            server.listeningPort
+        }
+        val responseFailure = assertThrows(UnsupportedOperationException::class.java) {
+            fi.iki.elonen.NanoHTTPD.newFixedLengthResponse(
+                fi.iki.elonen.NanoHTTPD.Response.Status.FORBIDDEN, "text/plain", "",
+            )
+        }
+        for (error in listOf(portFailure, responseFailure)) {
+            val failure = AniyomiRuntimeFailure.describe(error, "source_videos")
+            assertEquals("unsupported_extension_capability", failure.errorCode)
+            assertEquals("local_streaming_proxy", failure.capabilityCode)
+        }
+    }
+
+    @Test fun taggedHttpFailureRetainsOnlyItsOwnBodyAndRedirectMetadata() {
+        val context = AniyomiBrokerDiagnosticContext(2, "64to128k", "4xx", statusCode = 429)
+        val error = eu.kanade.tachiyomi.network.HttpException(429).withBrokerContext(context)
+        val failure = AniyomiRuntimeFailure.describe(error, "source_search")
+            .withFallbackBrokerContext(AniyomiBrokerDiagnosticContext(0, "lt64k", "2xx", statusCode = 200))
+        assertEquals(429, failure.brokerStatusCode)
+        assertEquals(2, failure.brokerRedirectCount)
+        assertEquals("64to128k", failure.brokerResponseSizeBucket)
+        assertNull(failure.brokerFailure)
+        assertNull(eu.kanade.tachiyomi.network.HttpException(429).withBrokerContext(
+            AniyomiBrokerDiagnosticContext(statusClass = "2xx", statusCode = 200),
+        ).brokerDiagnosticContext)
+    }
+
+    @Test fun typedHttpFailuresIdentifyTheirResponseRatherThanAConcurrentSibling() {
+        for (status in listOf(403, 429, 503)) {
+            val failure = AniyomiRuntimeFailure.describe(
+                eu.kanade.tachiyomi.network.HttpException(status), "source_hosters",
+            ).withFallbackBrokerContext(AniyomiBrokerDiagnosticContext(0, "lt64k", "2xx", statusCode = 200))
+            assertEquals(status, failure.brokerStatusCode)
+            assertEquals("${status / 100}xx", failure.brokerStatusClass)
+            assertEquals(if (status == 403) "http_access_denied" else "io", failure.category)
+            assertNull(failure.brokerRedirectCount)
+            assertNull(failure.brokerFailure)
+        }
+        val arbitrary = AniyomiRuntimeFailure.describe(IllegalStateException("HTTP error 429 PRIVATE_TOKEN"), "source_search")
+        assertNull(arbitrary.brokerStatusCode)
+    }
+
+    @Test fun exactStatusAndCapabilityAreClosedAndSurviveFallbackContext() {
+        val tracker = AniyomiRuntimeFailure.describe(
+            UnsupportedOperationException("AniList is a tracker, not a streaming service."), "source_hosters",
+        ).withFallbackBrokerContext(AniyomiBrokerDiagnosticContext(0, "lt64k", "2xx", statusCode = 200))
+        assertEquals("catalog_only", tracker.capabilityCode)
+        assertEquals(200, tracker.brokerStatusCode)
+        assertNull(tracker.brokerFailure)
+        val unknown = AniyomiRuntimeFailure.describe(UnsupportedOperationException("PRIVATE_TOKEN"), "source_hosters")
+        assertNull(unknown.capabilityCode)
+        assertFalse(unknown.toString().contains("PRIVATE_TOKEN"))
+        assertEquals("anime_hoster_video_parse", AniyomiRuntimeFailure.describe(
+            UnsupportedOperationException("Hoster video parsing is unsupported"), "source_videos",
+        ).capabilityCode)
+        for (status in listOf(99, 600, -1)) assertThrows(IllegalArgumentException::class.java) {
+            AniyomiBrokerDiagnosticContext(statusClass = "4xx", statusCode = status)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            AniyomiBrokerDiagnosticContext(statusClass = "2xx", statusCode = 403)
+        }
+        val transport = AniyomiRuntimeFailure.describe(AniyomiBrokerNetworkFailure(
+            AniyomiBrokerDiagnosticContext(reason = "network_tls")), "source_search")
+        assertEquals("network_tls", transport.brokerReason)
+    }
+
+    @Test fun accessDenialHasAFixedCategoryAndNeverCopiesPrivateErrorText() {
+        for (status in listOf(401, 403, 451)) {
+            val failure = AniyomiRuntimeFailure.describe(IOException("HTTP error $status https://private.invalid?token=secret"), "source_search")
+            assertEquals("http_access_denied", failure.category)
+            assertFalse(failure.toString().contains("secret"))
+            assertNull(failure.cause)
+        }
+        for (status in listOf(404, 429, 500)) {
+            val failure = AniyomiRuntimeFailure.describe(IOException("HTTP error $status"), "source_search")
+            assertEquals("io", failure.category)
+        }
+    }
+
+    @Test fun rejectedMediaRowsHaveSpecificCodesOnlyForTypedHostValidation() {
+        val unclassified = AniyomiRuntimeFailure.unsupportedVideoRows()
+            .withFallbackBrokerContext(AniyomiBrokerDiagnosticContext(statusClass = "2xx", statusCode = 200))
+        assertEquals("source_videos", unclassified.stage)
+        assertEquals("unsupported_extension_capability", unclassified.errorCode)
+        assertEquals("media_rows_rejected", unclassified.capabilityCode)
+        assertEquals(200, unclassified.brokerStatusCode)
+        assertTrue(unclassified.capabilityCode in AniyomiRuntimeFailure.CAPABILITY_CODES)
+
+        val cases = listOf(
+            AniyomiVideoRowCapability.MEDIA_HEADER to "media_header",
+            AniyomiVideoRowCapability.NATIVE_ARGUMENTS to "media_native_arguments",
+        )
+        for ((reason, code) in cases) {
+            val typed = InvocationTargetException(AniyomiVideoRowUnsupported(reason))
+            assertNull(AniyomiRuntimeFailure.describe(typed, "source_videos").capabilityCode)
+            assertEquals(code, AniyomiRuntimeFailure.unsupportedVideoRows(reason).capabilityCode)
+            assertTrue(code in AniyomiRuntimeFailure.CAPABILITY_CODES)
+        }
+        for (message in listOf("provider_video_rows_unsupported", "media_rows_rejected",
+            "Unsupported provider media header", "Provider native player and FFmpeg arguments are forbidden")) {
+            val failure = AniyomiRuntimeFailure.describe(UnsupportedOperationException(message), "source_videos")
+            assertNull(failure.capabilityCode)
+            assertFalse(failure.toString().contains(message))
+            assertNull(failure.cause)
+        }
+    }
+    @Test fun brokerReasonsAreClosedAndSurviveWrappedAsyncFailures() {
+        val failure = AniyomiRuntimeFailure.describe(
+            IOException(IOException(AniyomiBrokerUnsupportedCapability(
+                AniyomiBrokerDiagnosticContext(reason = "credential_header"),
+            ))), "source_search",
+        )
+        assertEquals("credential_header", failure.brokerReason)
+        assertThrows(IllegalArgumentException::class.java) {
+            AniyomiBrokerDiagnosticContext(reason = "https://private.example/token")
+        }
+        assertNull(AniyomiRuntimeFailure.describe(AniyomiBrokerUnsupportedCapability(), "source_search").brokerReason)
+    }
+
     @Test fun reflectedConstructorMissingAbiHasFixedCategoryAndStage() {
         val failure = construct(MissingAbiConstructorFixture::class.java)
         assertEquals("source_construct", failure.stage)

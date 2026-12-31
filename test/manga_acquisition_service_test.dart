@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:anime_tv/features/downloads/application/offline_download_keep_alive.dart';
 import 'package:anime_tv/features/manga/application/manga_acquisition_controller.dart';
@@ -17,6 +18,98 @@ import 'package:path/path.dart' as path;
 
 void main() {
   group('MangaAcquisitionService', () {
+    test(
+      'cancelling an opaque download discards late native bytes without writing files',
+      () async {
+        final fixture = await _AcquisitionFixture.create();
+        addTearDown(fixture.dispose);
+        final started = Completer<void>();
+        final bytes = Completer<Uint8List>();
+        final operation = fixture.service.start(
+          _request(
+            acquisition: MangaReadingOrderAcquisition([
+              MangaReadingOrderPage.opaque(
+                resource: MangaOpaquePageResource(
+                  cacheIdentity: Object(),
+                  loadImage: () {
+                    started.complete();
+                    return bytes.future;
+                  },
+                ),
+              ),
+            ]),
+          ),
+        );
+        final completed = expectLater(
+          operation.completed,
+          throwsA(isA<MangaAcquisitionException>()),
+        );
+        await started.future;
+        await operation.cancel();
+        await completed;
+        bytes.complete(Uint8List.fromList(_pngBytes));
+        await Future<void>.delayed(Duration.zero);
+        expect(fixture.persistence.pageRows('chapter-job'), isEmpty);
+        expect(fixture.transport.requests, isEmpty);
+        expect(await _partFiles(fixture.roots.downloadedPages), isEmpty);
+      },
+    );
+    test(
+      'downloads opaque native images without HTTP or persisted capabilities',
+      () async {
+        final fixture = await _AcquisitionFixture.create();
+        addTearDown(fixture.dispose);
+        var loads = 0;
+        final page = MangaReadingOrderPage.opaque(
+          resource: MangaOpaquePageResource(
+            cacheIdentity: Object(),
+            loadImage: () async {
+              loads++;
+              return Uint8List.fromList(_pngBytes);
+            },
+          ),
+        );
+        final result = await fixture.service
+            .start(_request(acquisition: MangaReadingOrderAcquisition([page])))
+            .completed;
+        expect(loads, 1);
+        expect(fixture.transport.requests, isEmpty);
+        expect(
+          result.pages.single.resource,
+          isA<MangaTrustedLocalPageResource>(),
+        );
+        expect(fixture.persistence.pageRows('chapter-job'), hasLength(1));
+        expect(
+          fixture.persistence.pageRows('chapter-job').toString(),
+          isNot(contains('MangaOpaquePageResource')),
+        );
+        expect(await _partFiles(fixture.roots.downloadedPages), isEmpty);
+      },
+    );
+    test('opaque native downloads reject malformed image bytes', () async {
+      final fixture = await _AcquisitionFixture.create();
+      addTearDown(fixture.dispose);
+      final operation = fixture.service.start(
+        _request(
+          acquisition: MangaReadingOrderAcquisition([
+            MangaReadingOrderPage.opaque(
+              resource: MangaOpaquePageResource(
+                cacheIdentity: Object(),
+                loadImage: () async => Uint8List.fromList(
+                  _pngHeader(width: maximumMangaImageWidth + 1, height: 1),
+                ),
+              ),
+            ),
+          ]),
+        ),
+      );
+      await expectLater(
+        operation.completed,
+        throwsA(isA<MangaAcquisitionException>()),
+      );
+      expect(fixture.transport.requests, isEmpty);
+      expect(await _partFiles(fixture.roots.downloadedPages), isEmpty);
+    });
     test(
       'downloads a CBZ into app-owned storage and returns a reader request',
       () async {

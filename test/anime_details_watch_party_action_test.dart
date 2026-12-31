@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:anime_tv/core/preferences/title_language_preference.dart';
 import 'package:anime_tv/core/widgets/network_artwork.dart';
+import 'package:anime_tv/core/widgets/teto_back_button.dart';
 import 'package:anime_tv/features/catalog/application/catalog_providers.dart';
 import 'package:anime_tv/core/storage/storage_providers.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
@@ -22,6 +23,105 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 
 void main() {
+  testWidgets(
+    'opening host show details publishes a non-playable catalog preview',
+    (tester) async {
+      final client = _DetailsWatchPartyClient()..media = null;
+      final controller = WatchPartyController(client);
+      expect(await controller.create(), isTrue);
+      await _pumpDetails(tester, client: client, controller: controller);
+      expect(client.previewRequests, hasLength(1));
+      expect(client.previewRequests.single.anilistId, 317);
+      expect(client.previewRequests.single.episode, isNull);
+      expect(controller.state.snapshot!.media, isNull);
+      expect(
+        controller.state.roomDisplayMedia!.title,
+        'Watch Party Details Test',
+      );
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'creating a room from show details also shares the current show',
+    (tester) async {
+      final client = _DetailsWatchPartyClient()..media = null;
+      final controller = WatchPartyController(client);
+      await _pumpDetails(tester, client: client, controller: controller);
+      expect(client.previewRequests, isEmpty);
+      await tester.tap(
+        find.byKey(const ValueKey('episode-action-watch-together')),
+      );
+      await tester.pumpAndSettle();
+      expect(client.previewRequests, hasLength(1));
+      expect(client.previewRequests.single.anilistId, 317);
+      expect(controller.state.snapshot!.media, isNull);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'only visible details share a preview and Back restores the previous show',
+    (tester) async {
+      const steins = AnimeSummary(
+        id: 9253,
+        title: 'Steins;Gate',
+        titleRomaji: 'STEINS;GATE',
+        description: 'A time travel story.',
+        episodes: 24,
+        score: 9,
+        coverImageUrl:
+            'https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx9253.jpg',
+      );
+      final client = _DetailsWatchPartyClient()..media = null;
+      final controller = WatchPartyController(client);
+      expect(await controller.create(), isTrue);
+      final router = GoRouter(
+        initialLocation: '/anime/317',
+        routes: [
+          GoRoute(
+            path: '/anime/:id',
+            builder: (_, state) => AnimeDetailsScreen(
+              animeId: int.parse(state.pathParameters['id']!),
+            ),
+          ),
+        ],
+      );
+      addTearDown(router.dispose);
+      await _pumpDetails(
+        tester,
+        client: client,
+        controller: controller,
+        extraAnime: steins,
+        app: MaterialApp.router(routerConfig: router),
+      );
+      expect(client.previewRequests.map((media) => media.anilistId), [317]);
+      unawaited(router.push('/anime/9253'));
+      await tester.pumpAndSettle();
+      expect(client.previewRequests.map((media) => media.anilistId), [
+        317,
+        9253,
+      ]);
+      expect(client.previewRequests.last.coverUrl, steins.coverImageUrl);
+      expect(controller.state.roomDisplayMedia!.title, 'Steins;Gate');
+      router.pop();
+      await tester.pumpAndSettle();
+      expect(client.previewRequests.map((media) => media.anilistId), [
+        317,
+        9253,
+        317,
+      ]);
+      expect(controller.state.roomDisplayMedia!.anilistId, 317);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    },
+  );
+
   testWidgets(
     'episode actions create a room then replace the button with code and avatars',
     (tester) async {
@@ -170,7 +270,7 @@ void main() {
       );
       expect(
         FocusManager.instance.primaryFocus?.debugLabel,
-        'episode.next',
+        'episode.browse',
         reason:
             'the focused Start action is replaced by a non-action room card',
       );
@@ -202,6 +302,97 @@ void main() {
     await tester.pump();
     expect(tester.takeException(), isNull);
   });
+
+  for (final size in [
+    const Size(960, 540),
+    const Size(1280, 720),
+    const Size(1920, 1080),
+  ]) {
+    testWidgets('Up after party creation follows the visible order at $size', (
+      tester,
+    ) async {
+      final client = _DetailsWatchPartyClient();
+      final controller = WatchPartyController(client);
+      await _pumpDetails(
+        tester,
+        client: client,
+        controller: controller,
+        size: size,
+      );
+      _browseEpisodeDetector(tester).focusNode!.requestFocus();
+      await tester.pumpAndSettle();
+      for (final key in [
+        'episode-action-manage-list',
+        'episode-action-skip-filler',
+        'episode-action-watch-together',
+      ]) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pumpAndSettle();
+        final detector = tester.widget<FocusableActionDetector>(
+          find
+              .descendant(
+                of: find.byKey(ValueKey(key)),
+                matching: find.byType(FocusableActionDetector),
+              )
+              .first,
+        );
+        expect(detector.focusNode?.hasFocus, isTrue, reason: key);
+      }
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await tester.pumpAndSettle();
+      expect(client.createCalls, 1);
+      expect(_browseEpisodeDetector(tester).focusNode?.hasFocus, isTrue);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pumpAndSettle();
+      final start = tester.widget<FocusableActionDetector>(
+        find
+            .descendant(
+              of: find.byKey(const ValueKey('episode-action-resume')),
+              matching: find.byType(FocusableActionDetector),
+            )
+            .first,
+      );
+      expect(start.focusNode?.hasFocus, isTrue);
+      // An active host reaches the final actionable row without wrapping.
+      for (var step = 0; step < 4; step++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pumpAndSettle();
+      }
+      final skip = tester.widget<FocusableActionDetector>(
+        find
+            .descendant(
+              of: find.byKey(const ValueKey('episode-action-skip-filler')),
+              matching: find.byType(FocusableActionDetector),
+            )
+            .first,
+      );
+      expect(skip.focusNode?.hasFocus, isTrue);
+      for (final key in [
+        'episode-action-manage-list',
+        'episode-browser-prompt',
+      ]) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+        await tester.pumpAndSettle();
+        if (key == 'episode-browser-prompt') {
+          expect(_browseEpisodeDetector(tester).focusNode?.hasFocus, isTrue);
+        } else {
+          final previous = tester.widget<FocusableActionDetector>(
+            find
+                .descendant(
+                  of: find.byKey(ValueKey(key)),
+                  matching: find.byType(FocusableActionDetector),
+                )
+                .first,
+          );
+          expect(previous.focusNode?.hasFocus, isTrue);
+        }
+      }
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    });
+  }
 
   testWidgets(
     'an active host room stays inline and does not open room controls',
@@ -246,63 +437,80 @@ void main() {
     },
   );
 
-  testWidgets('an active host room is skipped for the next episode control', (
-    tester,
-  ) async {
-    final client = _DetailsWatchPartyClient();
-    final controller = WatchPartyController(client);
-    expect(await controller.create(), isTrue);
-    await _pumpDetails(tester, client: client, controller: controller);
+  testWidgets(
+    'an active host stops at Skip filler without wrapping to Browse',
+    (tester) async {
+      final client = _DetailsWatchPartyClient();
+      final controller = WatchPartyController(client);
+      expect(await controller.create(), isTrue);
+      await _pumpDetails(tester, client: client, controller: controller);
 
-    final skipFillerDetector = tester.widget<FocusableActionDetector>(
-      find
-          .descendant(
-            of: find.byKey(const ValueKey('episode-action-skip-filler')),
-            matching: find.byType(FocusableActionDetector),
-          )
-          .first,
-    );
-    skipFillerDetector.focusNode!.requestFocus();
-    await tester.pump();
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-    await tester.pump();
+      final skipFillerDetector = tester.widget<FocusableActionDetector>(
+        find
+            .descendant(
+              of: find.byKey(const ValueKey('episode-action-skip-filler')),
+              matching: find.byType(FocusableActionDetector),
+            )
+            .first,
+      );
+      skipFillerDetector.focusNode!.requestFocus();
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
 
-    final nextEpisodeDetector = tester.widget<FocusableActionDetector>(
-      find.descendant(
-        of: find.byKey(const ValueKey('episode-step-next')),
-        matching: find.byType(FocusableActionDetector),
-      ),
-    );
-    expect(nextEpisodeDetector.focusNode?.hasFocus, isTrue);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('episode-browser-page')), findsOneWidget);
-    await tester.binding.handlePopRoute();
-    await tester.pumpAndSettle();
-    expect(nextEpisodeDetector.focusNode?.hasFocus, isTrue);
-    expect(
-      find.descendant(
-        of: find.byKey(const ValueKey('episode-actions-panel')),
-        matching: find.byKey(const ValueKey('anime-details-download-season')),
-      ),
-      findsNothing,
-    );
-    expect(
-      find.descendant(
-        of: find.byKey(const ValueKey('anime-details-information-actions')),
-        matching: find.byKey(const ValueKey('anime-details-download-season')),
-      ),
-      findsOneWidget,
-    );
-    expect(
-      find.descendant(
-        of: find.byKey(const ValueKey('episode-action-watch-together')),
-        matching: find.byType(FocusableActionDetector),
-      ),
-      findsNothing,
-    );
-    expect(tester.takeException(), isNull);
-  });
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowDown);
+      for (var repeat = 0; repeat < 4; repeat++) {
+        await tester.sendKeyRepeatEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pump();
+        expect(skipFillerDetector.focusNode?.hasFocus, isTrue);
+      }
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowDown);
+      final browseDetector = _browseEpisodeDetector(tester);
+      expect(browseDetector.focusNode?.hasFocus, isFalse);
+      browseDetector.focusNode!.requestFocus();
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('episode-browser-page')),
+        findsOneWidget,
+      );
+      final selectorDetector = tester.widget<FocusableActionDetector>(
+        find.descendant(
+          of: find.byKey(const ValueKey('episode-manual-selector')),
+          matching: find.byType(FocusableActionDetector),
+        ),
+      );
+      expect(selectorDetector.focusNode, isNotNull);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(browseDetector.focusNode?.hasFocus, isTrue);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('episode-actions-panel')),
+          matching: find.byKey(const ValueKey('anime-details-download-season')),
+        ),
+        findsNothing,
+      );
+      await tester.tap(find.byKey(const ValueKey('anime-details-more')));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('anime-details-more-menu')),
+          matching: find.byKey(const ValueKey('anime-details-download-season')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('episode-action-watch-together')),
+          matching: find.byType(FocusableActionDetector),
+        ),
+        findsNothing,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets(
     'an active guest sees Title Language media and can leave inline',
@@ -320,7 +528,11 @@ void main() {
       expect(find.text('23456789'), findsOneWidget);
       expect(find.text('Watch Party Romaji Title • Episode 4'), findsOneWidget);
       expect(find.text('Watch Party Details Test • Episode 4'), findsNothing);
-      expect(find.text('4 of 12'), findsOneWidget);
+      expect(find.text('Episode 4 of 12'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('episode-browser-prompt')),
+        findsNothing,
+      );
       expect(find.byKey(const ValueKey('episode-action-resume')), findsNothing);
       expect(
         find.byKey(const ValueKey('episode-action-restart')),
@@ -365,6 +577,53 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  for (final role in WatchPartyRole.values) {
+    for (final input in ['arrow', 'system-back']) {
+      testWidgets(
+        'root details Back by $input keeps the $role room connected',
+        (tester) async {
+          final client = _DetailsWatchPartyClient(role: role);
+          final controller = WatchPartyController(client);
+          expect(await controller.create(), isTrue);
+          final activeSession = controller.state.session;
+          final router = GoRouter(
+            initialLocation: '/anime/317',
+            routes: [
+              GoRoute(
+                path: '/',
+                builder: (_, _) => const Scaffold(body: Text('Catalog home')),
+              ),
+              GoRoute(
+                path: '/anime/:id',
+                builder: (_, _) => const AnimeDetailsScreen(animeId: 317),
+              ),
+            ],
+          );
+          addTearDown(router.dispose);
+          await _pumpDetails(
+            tester,
+            client: client,
+            controller: controller,
+            app: MaterialApp.router(routerConfig: router),
+          );
+          expect(router.canPop(), isFalse);
+          if (input == 'arrow') {
+            await tester.tap(find.byType(TetoBackButton));
+          } else {
+            await tester.binding.handlePopRoute();
+          }
+          await tester.pumpAndSettle();
+          expect(find.text('Catalog home'), findsOneWidget);
+          expect(client.leaveCalls, 0);
+          expect(controller.state.isActive, isTrue);
+          expect(controller.state.session, same(activeSession));
+          expect(controller.state.session?.role, role);
+          expect(tester.takeException(), isNull);
+        },
+      );
+    }
+  }
 
   testWidgets('Watch Party action is absent when the feature is disabled', (
     tester,
@@ -440,6 +699,16 @@ FocusableActionDetector _watchPartyDetector(WidgetTester tester) =>
           .first,
     );
 
+FocusableActionDetector _browseEpisodeDetector(WidgetTester tester) =>
+    tester.widget<FocusableActionDetector>(
+      find
+          .ancestor(
+            of: find.byKey(const ValueKey('episode-browser-prompt')),
+            matching: find.byType(FocusableActionDetector),
+          )
+          .first,
+    );
+
 Semantics _watchPartySemantics(WidgetTester tester) => tester.widget<Semantics>(
   find
       .descendant(
@@ -458,6 +727,7 @@ Future<void> _pumpDetails(
   TitleLanguagePreference titlePreference = TitleLanguagePreference.english,
   Size size = const Size(1280, 720),
   Widget? app,
+  AnimeSummary? extraAnime,
 }) async {
   const anime = AnimeSummary(
     id: 317,
@@ -478,7 +748,9 @@ Future<void> _pumpDetails(
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
-        animeDetailsProvider.overrideWith((_, _) async => anime),
+        animeDetailsProvider.overrideWith(
+          (_, id) async => id == extraAnime?.id ? extraAnime! : anime,
+        ),
         trackingHomeProvider.overrideWith(
           (_) async => const TrackingHomeData(
             watching: [],
@@ -486,9 +758,9 @@ Future<void> _pumpDetails(
             completed: [],
           ),
         ),
-        seriesPlaybackPreferencesProvider(
-          anime.id,
-        ).overrideWith((_) async => const SeriesPlaybackPreferences()),
+        seriesPlaybackPreferencesProvider.overrideWith(
+          (_, _) async => const SeriesPlaybackPreferences(),
+        ),
         settingsPreferencesProvider.overrideWith(
           (_) => _DetailsSettingsController(showWatchParty: showWatchParty),
         ),
@@ -513,6 +785,17 @@ class _DetailsWatchPartyClient extends WatchPartyClient {
   var createCalls = 0;
   var leaveCalls = 0;
   Completer<void>? createGate;
+  WatchPartyMedia? media = const WatchPartyMedia(
+    kind: 'anilist',
+    title: 'Watch Party Details Test',
+    titleEnglish: 'Watch Party Details Test',
+    titleRomaji: 'Watch Party Romaji Title',
+    anilistId: 317,
+    episode: 4,
+  );
+  WatchPartyMedia? previewMedia;
+  int previewRevision = 0;
+  final previewRequests = <WatchPartyMedia>[];
   @override
   WatchPartyPublicIdentity? publicIdentity;
   List<WatchPartyParticipant> participants = const [
@@ -574,16 +857,22 @@ class _DetailsWatchPartyClient extends WatchPartyClient {
             .length,
         readyCount: 1,
         participants: participants,
-        media: const WatchPartyMedia(
-          kind: 'anilist',
-          title: 'Watch Party Details Test',
-          titleEnglish: 'Watch Party Details Test',
-          titleRomaji: 'Watch Party Romaji Title',
-          anilistId: 317,
-          episode: 4,
-        ),
+        media: media,
+        previewMedia: previewMedia,
+        previewRevision: previewRevision,
         expiresAt: DateTime.utc(2030),
       );
+
+  @override
+  Future<WatchPartySnapshot> updatePreview({
+    required WatchPartySession session,
+    required WatchPartyMedia media,
+  }) async {
+    previewRequests.add(media);
+    previewMedia = media;
+    previewRevision++;
+    return snapshot(session);
+  }
 
   @override
   Future<void> leave(WatchPartySession session) async {

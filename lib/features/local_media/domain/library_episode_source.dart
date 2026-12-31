@@ -1109,9 +1109,10 @@ bool isSafeLocalVideoDocument(
   }
   if (serializedUri.isEmpty ||
       serializedUri.length > 2048 ||
-      uri.scheme != 'content' ||
-      !uri.hasAuthority ||
-      uri.authority.trim().isEmpty ||
+      !(isDesktopLocalFileUri(uri) ||
+          (uri.scheme == 'content' &&
+              uri.hasAuthority &&
+              uri.authority.trim().isNotEmpty)) ||
       uri.authority.length > 255 ||
       uri.userInfo.isNotEmpty ||
       uri.hasFragment) {

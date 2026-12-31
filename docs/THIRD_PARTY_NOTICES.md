@@ -1,11 +1,92 @@
 # Third-party notices
 
+## Windows embedded trailers
+
+The optional Windows trailer view uses `webview_windows` 0.4.0 (BSD-3-Clause,
+copyright 2021 Niklas Schulze) and Microsoft's WebView2 SDK 1.0.1210.39 loader.
+Microsoft.Windows.ImplementationLibrary 1.0.220914.1 is build-time header code.
+The Windows bundle retains `licenses/webview_windows-LICENSE.txt`,
+`licenses/WebView2-SDK-LICENSE.txt` and `licenses/WIL-LICENSE.txt`. The WebView2
+browser runtime itself is not redistributed or installed automatically by TetoTV.
+The provider pages and runtime remain governed by their own terms.
+
+The pinned upstream plugin uses retired MSVC `/await`; the project CMake removes
+that flag for this target and uses its existing C++20 coroutine setting. It does
+not modify the shared Pub cache or disable compiler signature/integrity checks.
+
+## Windows Aniyomi compatibility runtime
+
+The separate Windows APK runtime reuses the Android compatibility API and
+policy sources with a source-built Cash App QuickJS 0.9.2 Windows JNI wrapper,
+Microsoft OpenJDK 17.0.20, official dex2jar 2.4 (Apache-2.0 with ASM/dx notices),
+apk-parser 2.6.10 (Apache-2.0), and the shared checksum-approved Kotlin, OkHttp,
+Okio, RxJava, Jsoup, Injekt, serialization, apksig, org.json and SLF4J inputs.
+Component notices live in `runtime/aniyomi/licenses/`; complete Java module
+legal files remain in `runtime/aniyomi/java/legal/`. QuickJS engine code retains
+its MIT notice, while the Cash App wrapper is Apache-2.0. See
+`WINDOWS_ANIYOMI_RUNTIME.md` for build provenance, compatibility/security limits
+and the JRE corresponding-source review required before redistribution.
+
+## Windows direct-torrent runtime
+
+The separate Windows torrent helper bundles a reduced Microsoft OpenJDK
+17.0.20+8-LTS runtime (GPLv2 with Classpath Exception), Kotlin stdlib 2.3.20
+(Apache-2.0), the shared libtorrent4j Java API and the official upstream Windows
+JNI artifact 2.1.0-38. The complete Java module legal directory remains under
+`runtime/torrent/java/legal/`; native/component notices are in
+`runtime/torrent/licenses/`. Exact hashes, source references, build instructions
+and redistribution-evidence limits are in `WINDOWS_TORRENT_RUNTIME.md`, shipped
+with the helper. This upstream Windows binary is distinct from Android's
+source-built native artifact. Public redistribution still requires review of
+the exact JNI/JVM corresponding sources; the local test package is not a
+declaration that this review has been completed.
+
+## Windows test installer
+
+The unsigned per-user test installer is built with unmodified NSIS 3.13 using
+its zlib compressor. NSIS is primarily zlib/libpng licensed; its complete license
+and compression-module notices are included as `licenses/NSIS-COPYING.txt`.
+Compiler source/release: https://nsis.sourceforge.io/ and
+https://sourceforge.net/projects/nsis/files/NSIS%203/3.13/.
+The compiler is build-time tooling, not installed into TetoTV's app directory.
+Pinned tool hashes and packaging steps: `docs/BUILD_WINDOWS_DESKTOP.md`.
+
+## Windows desktop controller runtime
+
+Windows controller input uses unmodified SDL 3.4.18 from the official
+`libsdl-org/SDL` Windows Visual C++ development release. SDL is distributed
+under the zlib license; the complete license is included in the Windows bundle
+at `licenses/SDL3-LICENSE.txt`. Only the controller/events subsystem is used;
+Flutter and MPV retain ownership of application windows and video playback.
+Pinned download and runtime hashes are in
+`windows/runner/controller_dependency.cmake`. This Windows component is separate
+from the Android native playback inventory described below.
+
+## General anime language badges — MyDubList
+
+Dub data © MyDubList — https://mydublist.com — CC BY 4.0
+(https://creativecommons.org/licenses/by/4.0/).
+
+Public source: https://github.com/Joelis57/MyDubList. TetoTV reads the
+English normal-confidence and source-count JSON files, matches by MAL ID,
+and caches them on the device. It derives compact labels and suppresses
+single-source/partial/unknown entries; it does not modify the upstream files.
+Japanese cast evidence comes from AniList. "Sub" denotes the listed original
+Japanese version; "Dub" denotes a listed English dub. The labels describe
+general catalog versions, not the tracks of a specific stream, a guarantee of
+subtitles in your language, or availability of every dubbed episode. A missing
+entry is not proof that no dub exists. Unknown and unaired entries are hidden.
+
+Report inaccurate dub metadata:
+https://github.com/Joelis57/MyDubList/issues/new/choose
+
 TetoTV's built-in Android players and supporting application components use
 the following third-party components:
 
 | Component | Use in TetoTV | Upstream license |
 | --- | --- | --- |
-| Aniyomi source API v0.18.1.2, adapted from commit `39e9a749590b89b432f04b83725aaa12591371b2` | Experimental Developer Mode anime/manga APK compatibility subset, executed only by the isolated Android worker | Apache License 2.0; complete terms and TetoTV adaptation notice in `assets/legal/aniyomi/` |
+| Aniyomi source API v0.18.1.2, adapted from commit `39e9a749590b89b432f04b83725aaa12591371b2` | Optional anime/manga APK compatibility subset in Manage Sources, executed only by the isolated Android worker; the Manga reader retains its existing access setting | Apache License 2.0; complete terms and TetoTV adaptation notice in `assets/legal/aniyomi/` |
+| Keiyoushi manga API 1.6 contracts (`42255ee5fa96d9425697b7c143587483207308d1`) and host-owned KeiSource adapter (`63ac848765afc2ac2eb8d4f8f1d65203b2f13022`) | Current manga source API compatibility through the existing isolated worker and broker; no providers or repositories are bundled | Apache License 2.0; full terms, adaptation notice and immutable provenance in `assets/legal/aniyomi/` and `third_party/aniyomi_compat/PROVENANCE.json` |
 | Injekt core/API 1.16.1 and Mihon registry patch `91edab2317f605afcee2df94f59a49883fd5cdd0` | Compatibility dependency registry with restricted host bindings | MIT License; original copyright Jayson Minard and Collokia |
 | RxJava 1.3.8 | Legacy reactive source ABI and execution | Apache License 2.0; the pinned upstream license includes Copyright 2012 Netflix, Inc. This version is not LGPL. |
 | Jsoup 1.19.1 | Compatibility HTML parsing | MIT License; copyright Jonathan Hedley |
@@ -28,6 +109,7 @@ the following third-party components:
 | Sucrase 3.35.0 and its bundled dependencies | Offline TypeScript transformation for installed add-ons | MIT License for Sucrase; bundled dependencies retain their MIT, Apache-2.0, and other notices |
 | Dart `xml` 6.6.1 | Bounded parsing of Plex Media Server XML responses and previously saved OPDS 1.x feeds in the optional manga reader | MIT License |
 | Dart `archive` 4.2.0 | Bounded CBZ/ZIP decoding for the optional manga reader | MIT License; copyright 2013-2021 Brendan Duncan. Compression implementations bundled by the package retain their separate notices. |
+| Dart `pointycastle` 4.0.0 | Standard SRP-6a authentication for camera-free nearby settings transfer | MIT License; copyright 2000-2019 The Legion of the Bouncy Castle Inc. Package license is included in the app's open-source licenses. |
 | Noto Sans Regular | Bundled subtitle font used by the MPV/libass compatibility player | SIL Open Font License 1.1; copyright 2018 The Noto Project Authors |
 | Noto Sans Devanagari | Hindi UI fallback font; original unmodified variable font from google/fonts commit `8b0a1d0f5983c89bc2b93f1b5fb55f9e252744b5` | SIL Open Font License 1.1; copyright 2022 The Noto Project Authors. License: `assets/fonts/NotoSansDevanagari-OFL.txt` |
 
@@ -40,7 +122,7 @@ downloads remain supported through the existing parsers/decoder. User-installed
 extension code and upstream services can have their own license/terms; this
 component list does not license their media or establish their compatibility.
 
-The separate experimental Aniyomi runtime contains adapted implementations,
+The isolated Aniyomi runtime contains adapted implementations,
 not a bundled Aniyomi application or compile-only extension stubs. TetoTV's
 changes replace privileged application/network helpers with a constrained
 broker, retain the historical manga ABI, adapt the pinned source to OkHttp 5.4,

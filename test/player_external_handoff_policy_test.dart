@@ -49,6 +49,15 @@ void main() {
     );
   });
 
+  test('keeps private add-on playback inside TetoTV', () {
+    final source = StreamReady(
+      uri: Uri.parse('https://media.example/episode.m3u8'),
+      displayName: 'Episode',
+      providerId: 'http-addon:fixture',
+    );
+    expect(externalPlayerTargetForStream(source), isNull);
+  });
+
   test('allows only completed app-private offline download paths', () {
     final target = externalPlayerTargetForStream(
       stream(

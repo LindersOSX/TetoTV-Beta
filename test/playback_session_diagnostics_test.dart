@@ -1,3 +1,4 @@
+import 'package:anime_tv/core/diagnostics/diagnostic_incident_bus.dart';
 import 'package:anime_tv/core/diagnostics/playback_diagnostic_recorder.dart';
 import 'package:anime_tv/core/diagnostics/playback_session_diagnostics.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
@@ -8,7 +9,50 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 void main() {
   setUpAll(sqfliteFfiInit);
 
+  test(
+    'only an exhausted failover reports a blocked playback session',
+    () async {
+      final database = await databaseFactoryFfi.openDatabase(
+        inMemoryDatabasePath,
+      );
+      addTearDown(database.close);
+      await _createDiagnosticTables(database);
+      final store = TetoTvDatabase.forTesting(database);
+      final recorder = PlaybackDiagnosticSessionRecorder(database: store);
+      final incidents = <DiagnosticIncident>[];
+      diagnosticIncidentListener = incidents.add;
+      addTearDown(() => diagnosticIncidentListener = null);
+
+      await recorder.finalOutcome(
+        outcome: PlaybackDiagnosticOutcome.working,
+        reasonCode: 'source_fallback',
+      );
+      expect(incidents, isEmpty);
+      await store.recordDiagnosticEvent(
+        category: 'player-media3',
+        message: 'Every compatible stream failed.',
+        reportIncident: false,
+      );
+      await recorder.finalOutcome(
+        outcome: PlaybackDiagnosticOutcome.failed,
+        reasonCode: 'all_fallbacks_failed',
+      );
+      expect(incidents.single.component, playbackSessionDiagnosticComponent);
+      expect(incidents.single.severity, 'error');
+      expect(
+        (incidents.single.context as Map)['reason_code'],
+        'all_fallbacks_failed',
+      );
+    },
+  );
+
   test('codec and frame-drop errors map to fixed correlation codes', () {
+    expect(
+      playbackDiagnosticFailureReasonCode(
+        'Media3 could not play this stream (ERROR_CODE_FIRE_TV_HEVC_2160_UNSUPPORTED).',
+      ),
+      'codec_compatibility',
+    );
     expect(
       playbackDiagnosticFailureReasonCode('Could not open codec.'),
       'codec_open_failed',

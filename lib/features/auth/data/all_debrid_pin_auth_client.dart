@@ -2,6 +2,7 @@ import 'dart:io' show HttpDate;
 
 import 'package:anime_tv/features/streaming/data/all_debrid_client.dart';
 import 'package:dio/dio.dart';
+import 'package:anime_tv/core/network/service_health_interceptor.dart';
 
 /// A privacy-safe failure from AllDebrid's PIN authorization endpoints.
 ///
@@ -57,7 +58,9 @@ class AllDebridPinAuthClient {
                 'User-Agent': 'TetoTV Android',
               },
             ),
-          );
+          ) {
+    withServiceHealthMonitoring(_dio, MonitoredService.allDebrid);
+  }
 
   final Dio _dio;
 

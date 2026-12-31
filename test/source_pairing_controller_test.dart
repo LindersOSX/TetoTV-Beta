@@ -10,6 +10,33 @@ import 'package:anime_tv/features/streaming/application/user_torrent_sources_con
 
 void main() {
   test(
+    'paired HTTP links use verification and never appear in failure summaries',
+    () async {
+      final saved = <String>[];
+      final summary = await importPairedSourcesWithOperations(
+        const SourcePairingPayload(
+          httpAddonUrls: [
+            'https://addon.example/config/manifest.json?token=fixture',
+            'https://other.example/manifest.json?token=not-for-logs',
+          ],
+        ),
+        addRepository: (_, {refreshAfterAdd = true}) async => null,
+        refreshRepositories: () async {},
+        addManifest: (_) async => null,
+        addHttpAddon: (url) async {
+          saved.add(url);
+          if (saved.length == 2) throw StateError(url);
+          return null;
+        },
+      );
+      expect(summary.httpAddonsAdded, 1);
+      expect(summary.totalAdded, 1);
+      expect(summary.errors, hasLength(1));
+      expect(summary.errors.join(), isNot(contains('not-for-logs')));
+      expect(summary.message, contains('1 HTTP add-on'));
+    },
+  );
+  test(
     'bulk import batches repository refresh and reports a URL-safe partial result',
     () async {
       final repositoryRefreshFlags = <bool>[];

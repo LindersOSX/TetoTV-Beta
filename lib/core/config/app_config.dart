@@ -3,41 +3,41 @@ abstract final class AppConfig {
   ///
   /// This is intentionally not environment-configurable: anonymous presence
   /// must never be redirected to an unrelated host by a build flag.
-  static const anonymousPresenceBaseUrl = 'https://tetotv-bot.wisp.uno';
+  static const anonymousPresenceBaseUrl = 'https://tetotv.wisp.uno';
 
   /// Fixed first-party, read-only feed written exclusively by Discord
   /// administrators. Release build flags must not be able to replace the
   /// authority which supplies messages shown inside TetoTV.
-  static const appAnnouncementBaseUrl = 'https://tetotv-bot.wisp.uno';
+  static const appAnnouncementBaseUrl = 'https://tetotv.wisp.uno';
 
   static const authBrokerBaseUrl = String.fromEnvironment(
     'AUTH_BROKER_BASE_URL',
-    defaultValue: 'https://tetotv-bot.wisp.uno',
+    defaultValue: 'https://tetotv.wisp.uno',
   );
 
   static const sourcePairingBrokerBaseUrl = String.fromEnvironment(
     'SOURCE_PAIRING_BROKER_BASE_URL',
-    defaultValue: 'https://tetotv-bot.wisp.uno',
+    defaultValue: 'https://tetotv.wisp.uno',
   );
 
   static const setupPairingBrokerBaseUrl = String.fromEnvironment(
     'SETUP_PAIRING_BROKER_BASE_URL',
-    defaultValue: 'https://tetotv-bot.wisp.uno',
+    defaultValue: 'https://tetotv.wisp.uno',
   );
 
   static const crashReportBaseUrl = String.fromEnvironment(
     'CRASH_REPORT_BASE_URL',
-    defaultValue: 'https://tetotv-bot.wisp.uno',
+    defaultValue: 'https://tetotv.wisp.uno',
   );
 
   static const diagnosticReportBaseUrl = String.fromEnvironment(
     'DIAGNOSTIC_REPORT_BASE_URL',
-    defaultValue: 'https://tetotv-bot.wisp.uno',
+    defaultValue: 'https://tetotv.wisp.uno',
   );
 
   static const watchTogetherBaseUrl = String.fromEnvironment(
     'WATCH_TOGETHER_BASE_URL',
-    defaultValue: 'https://tetotv-bot.wisp.uno',
+    defaultValue: 'https://tetotv.wisp.uno',
   );
 
   static const releaseResolverBaseUrl = String.fromEnvironment(

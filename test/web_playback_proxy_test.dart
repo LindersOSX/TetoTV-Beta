@@ -619,6 +619,150 @@ void main() {
       );
     });
 
+    test(
+      'owns static HLS variable rewriting across nested playlists',
+      () async {
+        final root = Uri.parse('https://cdn.example/root.m3u8');
+        final nested = Uri.parse('https://cdn.example/media/720/index.m3u8');
+        final segment = Uri.parse('https://cdn.example/media/720/parts/seg.ts');
+        final initialization = Uri.parse(
+          'https://cdn.example/media/720/parts/init.mp4',
+        );
+        final requests = <Uri>[];
+        final proxy = WebPlaybackProxy(
+          upstream: _fakeUpstream((request) async {
+            requests.add(request.uri);
+            if (request.uri == root) {
+              return _textResponse(
+                request,
+                '#EXTM3U\n'
+                '#EXT-X-DEFINE:NAME="variant",VALUE="media/720"\n'
+                '#EXT-X-STREAM-INF:BANDWIDTH=1000\n'
+                r'{$variant}/index.m3u8'
+                '\n',
+              );
+            }
+            if (request.uri == nested) {
+              return _textResponse(
+                request,
+                '#EXTM3U\n'
+                '#EXT-X-DEFINE:VALUE="parts",NAME="folder"\n'
+                '#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:10\n'
+                r'#EXT-X-MAP:URI="{$folder}/init.mp4"'
+                '\n'
+                '#EXTINF:10,\n'
+                r'{$folder}/seg.ts'
+                '\n#EXT-X-ENDLIST\n',
+              );
+            }
+            expect(request.uri, anyOf(segment, initialization));
+            return _response(
+              request,
+              contentType: 'video/mp2t',
+              bytes: [7, 8, 9],
+            );
+          }),
+        );
+        addTearDown(proxy.close);
+        final session = await proxy.prepare(uri: root);
+        final master = utf8.decode(
+          (await _localRequest(session.playbackUri)).body,
+        );
+        expect(master, isNot(contains('#EXT-X-DEFINE')));
+        expect(master, isNot(contains(r'{$')));
+        final child = Uri.parse(
+          master.split('\n').firstWhere((line) => line.startsWith('http://')),
+        );
+        final media = utf8.decode((await _localRequest(child)).body);
+        expect(media, isNot(contains('#EXT-X-DEFINE')));
+        expect(media, isNot(contains('https://cdn.example')));
+        expect(media, isNot(contains(r'{$')));
+        final init = Uri.parse(
+          RegExp(r'URI="([^"]+)"').firstMatch(media)!.group(1)!,
+        );
+        final part = Uri.parse(
+          media.split('\n').firstWhere((line) => line.startsWith('http://')),
+        );
+        expect(init.host, '127.0.0.1');
+        expect(part.host, '127.0.0.1');
+        expect((await _localRequest(init)).body, [7, 8, 9]);
+        expect((await _localRequest(part)).body, [7, 8, 9]);
+        expect(requests, [root, nested, initialization, segment]);
+        await session.close();
+      },
+    );
+
+    test(
+      'rejects unsafe HLS variable use and ambiguous URI attributes',
+      () async {
+        final prefix = '#EXTM3U\n#EXT-X-TARGETDURATION:10\n';
+        final cases = [
+          ('', r'{$undefined}/segment.ts'),
+          ('#EXT-X-DEFINE:IMPORT="folder"\n', 'segment.ts'),
+          ('#EXT-X-DEFINE:QUERYPARAM="token"\n', 'segment.ts'),
+          ('#EXT-X-DEFINE:NAME="folder",VALUE=".."\n', r'{$folder}/seg.ts'),
+          (
+            '#EXT-X-DEFINE:NAME="folder",VALUE="safe"\n',
+            r'https://{$folder}.example/seg.ts',
+          ),
+          (
+            '#EXT-X-DEFINE:NAME="folder",VALUE="safe"\n',
+            r'seg.ts?param={$folder}',
+          ),
+          (
+            '#EXT-X-DEFINE:NAME="folder",VALUE="safe"\n'
+                r'#EXT-X-MAP:URI="{$folder}/init.mp4",URI="https://127.0.0.1/private.mp4"'
+                '\n',
+            'seg.ts',
+          ),
+          (
+            '#EXT-X-DEFINE:NAME="folder",VALUE="safe"\n'
+                r'#EXT-X-MAP:NOT-URI="{$folder}/init.mp4",URI="init.mp4"'
+                '\n',
+            'seg.ts',
+          ),
+          (
+            '#EXT-X-DEFINE:NAME="folder",VALUE="safe"\n'
+                r'#EXT-X-KEY:METHOD=AES-128,URI="{$folder}/key"'
+                '\n',
+            'seg.ts',
+          ),
+          (
+            '#EXT-X-DEFINE:NAME="folder",VALUE="safe"\n'
+                r'#EXT-X-MAP:URI="init.mp4",BYTERANGE="{$folder}"'
+                '\n',
+            'seg.ts',
+          ),
+          (
+            '#EXT-X-MAP:URI="init.mp4",URI="https://127.0.0.1/private.mp4"\n',
+            'seg.ts',
+          ),
+        ];
+        for (final (declarations, uri) in cases) {
+          var hops = 0;
+          final proxy = WebPlaybackProxy(
+            upstream: _fakeUpstream((request) async {
+              hops++;
+              return _textResponse(
+                request,
+                '$prefix$declarations#EXTINF:10,\n$uri\n#EXT-X-ENDLIST\n',
+              );
+            }),
+          );
+          try {
+            await expectLater(
+              proxy.prepare(uri: Uri.parse('https://cdn.example/root.m3u8')),
+              throwsFormatException,
+            );
+            expect(hops, 1);
+            expect(proxy.activeSessionCount, 0);
+          } finally {
+            await proxy.close();
+          }
+        }
+      },
+    );
+
     test('closes only a media playlist explicitly declared as VOD', () async {
       final root = Uri.parse('https://cdn.example/root.m3u8');
       final segment = Uri.parse('https://cdn.example/segment.ts');

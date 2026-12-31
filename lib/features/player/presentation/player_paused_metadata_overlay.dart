@@ -15,12 +15,16 @@ class PlayerPausedMetadataOverlay extends StatefulWidget {
     required this.visible,
     required this.episodeTitle,
     required this.description,
+    this.episodeNumber,
+    this.descriptionMaxWidth = double.infinity,
     super.key,
   });
 
   final bool visible;
   final String episodeTitle;
   final String description;
+  final int? episodeNumber;
+  final double descriptionMaxWidth;
 
   @override
   State<PlayerPausedMetadataOverlay> createState() =>
@@ -106,6 +110,15 @@ class _PlayerPausedMetadataOverlayState
 
   @override
   Widget build(BuildContext context) {
+    final episode = widget.episodeNumber;
+    final episodeLabel = episode != null && episode > 0
+        ? 'Episode $episode'
+        : null;
+    final title = episodeLabel == null || widget.episodeTitle == episodeLabel
+        ? widget.episodeTitle
+        : widget.episodeTitle.isEmpty
+        ? episodeLabel
+        : '$episodeLabel · ${widget.episodeTitle}';
     final palette = context.appPalette;
     final viewport = MediaQuery.sizeOf(context);
     final compact = viewport.width < 720;
@@ -149,18 +162,18 @@ class _PlayerPausedMetadataOverlayState
             child: Semantics(
               container: true,
               label: [
-                if (widget.episodeTitle.isNotEmpty) widget.episodeTitle,
+                if (title.isNotEmpty) title,
                 if (widget.description.isNotEmpty) widget.description,
               ].join(', '),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (widget.episodeTitle.isNotEmpty)
+                  if (title.isNotEmpty)
                     Text(
-                      widget.episodeTitle,
+                      title,
                       key: const ValueKey('player-paused-episode-title'),
-                      maxLines: 1,
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: titleStyle,
                     ),
@@ -169,6 +182,9 @@ class _PlayerPausedMetadataOverlayState
                     SizedBox(height: compact ? 5 : 8),
                   if (widget.description.isNotEmpty)
                     SizedBox(
+                      width: widget.descriptionMaxWidth.isFinite
+                          ? widget.descriptionMaxWidth
+                          : null,
                       height: descriptionViewportHeight,
                       child: ClipRect(
                         child: ScrollConfiguration(

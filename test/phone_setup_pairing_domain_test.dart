@@ -5,6 +5,49 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   group('PhoneSetupBundle strict parsing', () {
+    test('version four accepts and deduplicates typed Aniyomi catalogs', () {
+      final bundle = _parse({
+        'version': 4,
+        'preferences': {},
+        'sources': {
+          'aniyomi_anime_repository_urls': [
+            'https://anime.example/index.min.json',
+            'https://anime.example/index.min.json',
+          ],
+          'aniyomi_manga_repository_urls': ['https://manga.example/index.pb'],
+        },
+        'credentials': {},
+      });
+      expect(bundle.protocolVersion, 4);
+      expect(bundle.aniyomiAnimeRepositoryUrls, [
+        'https://anime.example/index.min.json',
+      ]);
+      expect(bundle.aniyomiMangaRepositoryUrls, [
+        'https://manga.example/index.pb',
+      ]);
+      for (final version in [1, 2, 3]) {
+        expect(
+          () => _parse({
+            'version': version,
+            'sources': {'aniyomi_manga_repository_urls': []},
+          }),
+          throwsFormatException,
+        );
+      }
+      expect(
+        () => _parse({
+          'version': 4,
+          'sources': {
+            'aniyomi_manga_repository_urls': List.filled(
+              9,
+              'https://manga.example/index.pb',
+            ),
+          },
+        }),
+        throwsFormatException,
+      );
+    });
+
     test(
       'accepts only the documented version-one bundle and deduplicates sources',
       () {
@@ -424,7 +467,7 @@ void main() {
         () => PhoneSetupBundle.parse(const [0xff, 0xfe]),
         throwsFormatException,
       );
-      expect(() => _parse({'version': 4}), throwsFormatException);
+      expect(() => _parse({'version': 5}), throwsFormatException);
       expect(
         () => PhoneSetupBundle.parse(List<int>.filled(64 * 1024 + 1, 0x20)),
         throwsFormatException,

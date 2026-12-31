@@ -14,7 +14,7 @@ void main() {
 
   for (final builtInKeyboard in const [true, false]) {
     testWidgets(
-      'Home header submits through the ${builtInKeyboard ? 'Teto' : 'device'} keyboard',
+      'Home removes header Search but keeps navigation Search with the ${builtInKeyboard ? 'Teto' : 'device'} keyboard',
       (tester) async {
         FlutterSecureStorage.setMockInitialValues({
           initialSetupCompletedStorageKey: 'true',
@@ -68,27 +68,15 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        await tester.tap(find.byKey(const ValueKey('home-header-search')));
-        await tester.pumpAndSettle();
-        if (builtInKeyboard) {
-          for (final letter in const ['f', 'r', 'i', 'e', 'r', 'e', 'n']) {
-            await tester.tap(find.text(letter));
-          }
-          await tester.tap(
-            find.byKey(const ValueKey('tv-keyboard-key-submit')),
-          );
-        } else {
-          final field = find.byType(TextField);
-          expect(field, findsOneWidget);
-          await tester.enterText(field, 'Frieren & Fern');
-          await tester.testTextInput.receiveAction(TextInputAction.done);
-        }
-        await tester.pumpAndSettle();
-
+        expect(find.byKey(const ValueKey('home-header-search')), findsNothing);
         expect(
-          find.text(builtInKeyboard ? 'query:frieren' : 'query:Frieren & Fern'),
+          find.byKey(const ValueKey('home-notification-bell')),
           findsOneWidget,
         );
+        await tester.tap(find.byKey(const ValueKey('main-nav-search')));
+        await tester.pumpAndSettle();
+
+        expect(find.text('query:null'), findsOneWidget);
         expect(FocusManager.instance.primaryFocus, same(destinationFocus));
         expect(tester.takeException(), isNull);
       },

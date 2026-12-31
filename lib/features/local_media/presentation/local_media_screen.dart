@@ -1,10 +1,14 @@
+import 'package:anime_tv/core/widgets/teto_dialog.dart';
+import 'package:anime_tv/core/widgets/teto_confirmation_dialog.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
 import 'dart:async';
 
 import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
+import 'package:anime_tv/core/platform/platform_capabilities.dart';
 import 'package:anime_tv/core/preferences/playback_audio_preference.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/widgets/teto_back_button.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/core/tv/tv_shelf_focus.dart';
 import 'package:anime_tv/core/widgets/teto_top_level_shell.dart';
@@ -867,9 +871,7 @@ class _LocalMediaScreenState extends ConsumerState<LocalMediaScreen> {
               Row(
                 children: [
                   if (!layout.usesSideNavigation) ...[
-                    _ActionButton(
-                      label: context.tr("Back"),
-                      icon: Icons.arrow_back_rounded,
+                    TetoBackButton(
                       focusNode: _backFocus,
                       onPressed: context.pop,
                     ),
@@ -917,7 +919,11 @@ class _LocalMediaScreenState extends ConsumerState<LocalMediaScreen> {
                     ],
                     _SectionCard(
                       title: context.tr("LOCAL FILES"),
-                      subtitle: widget.managementOnly
+                      subtitle: PlatformCapabilities.windows
+                          ? context.tr(
+                              'Choose videos from this PC. Matching episodes appear in the normal source picker. Only files you select are added.',
+                            )
+                          : widget.managementOnly
                           ? context.tr(
                               "Add videos with Android’s secure file picker. Matching episodes appear in the normal source picker.",
                             )
@@ -1169,26 +1175,15 @@ class _LocalMediaScreenState extends ConsumerState<LocalMediaScreen> {
     try {
       final address = normalizeJellyfinServerUri(_addressController.text);
       if (address?.scheme == 'http') {
-        final approved = await showDialog<bool>(
+        final approved = await showTetoDialog<bool>(
           context: context,
-          builder: (dialogContext) => AlertDialog(
-            title: Text(context.tr("Use an unencrypted local connection?")),
-            content: Text(
-              context.tr(
-                "HTTP is limited to a numeric private-network address, but your Jellyfin password and video traffic are not encrypted. Use HTTPS when your server supports it.",
-              ),
-            ),
-            actions: [
-              TextButton(
-                autofocus: true,
-                onPressed: () => Navigator.of(dialogContext).pop(false),
-                child: Text(context.tr("Cancel")),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.of(dialogContext).pop(true),
-                child: Text(context.tr("Connect on private network")),
-              ),
-            ],
+          builder: (_) => const TetoConfirmationDialog(
+            title: 'Use an unencrypted local connection?',
+            message:
+                'HTTP is limited to a numeric private-network address, but your Jellyfin password and video traffic are not encrypted. Use HTTPS when your server supports it.',
+            confirmLabel: 'Connect on private network',
+            icon: Icons.lock_open_rounded,
+            confirmIcon: Icons.lan_rounded,
           ),
         );
         if (approved != true || !mounted) return;
@@ -1393,26 +1388,15 @@ class _LocalMediaScreenState extends ConsumerState<LocalMediaScreen> {
     try {
       final address = normalizePlexServerUri(_plexAddressController.text);
       if (address?.scheme == 'http') {
-        final approved = await showDialog<bool>(
+        final approved = await showTetoDialog<bool>(
           context: context,
-          builder: (dialogContext) => AlertDialog(
-            title: Text(context.tr("Use an unencrypted local connection?")),
-            content: Text(
-              context.tr(
-                "HTTP is limited to a numeric private-network address, but your Plex access token and video traffic are not encrypted. Use HTTPS when your server supports it.",
-              ),
-            ),
-            actions: [
-              TextButton(
-                autofocus: true,
-                onPressed: () => Navigator.of(dialogContext).pop(false),
-                child: Text(context.tr("Cancel")),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.of(dialogContext).pop(true),
-                child: Text(context.tr("Connect on private network")),
-              ),
-            ],
+          builder: (_) => const TetoConfirmationDialog(
+            title: 'Use an unencrypted local connection?',
+            message:
+                'HTTP is limited to a numeric private-network address, but your Plex access token and video traffic are not encrypted. Use HTTPS when your server supports it.',
+            confirmLabel: 'Connect on private network',
+            icon: Icons.lock_open_rounded,
+            confirmIcon: Icons.lan_rounded,
           ),
         );
         if (approved != true || !mounted) return;

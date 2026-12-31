@@ -1,5 +1,8 @@
 import 'package:anime_tv/core/localization/teto_localizations.dart';
+import 'package:anime_tv/core/platform/platform_capabilities.dart';
+import 'package:anime_tv/features/auth/presentation/account_pairing_widgets.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/widgets/teto_back_button.dart';
 import 'package:anime_tv/core/widgets/copyable_code_interaction.dart';
 import 'package:anime_tv/core/widgets/copyable_qr_interaction.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
@@ -84,6 +87,7 @@ class _TrackingPairingScreenState extends ConsumerState<TrackingPairingScreen> {
           previousStatus != PairingStatus.authorized) {
         ref.invalidate(trackingAccountsControllerProvider);
         ref.invalidate(trackingHomeProvider);
+        ref.invalidate(pendingTrackingSyncProvider);
         ref.invalidate(trackingOutboxFlushProvider);
       }
     });
@@ -243,6 +247,7 @@ class _SimklPairingScreenState extends ConsumerState<SimklPairingScreen> {
         ref.invalidate(simklAccountControllerProvider);
         ref.invalidate(trackingAccountsControllerProvider);
         ref.invalidate(trackingHomeProvider);
+        ref.invalidate(pendingTrackingSyncProvider);
         ref.invalidate(trackingOutboxFlushProvider);
       }
     });
@@ -389,7 +394,11 @@ class _PairingPanel extends StatelessWidget {
       return _StatusPanel(
         icon: Icons.check_circle_rounded,
         title: context.tr("{value1} connected", {'value1': providerName}),
-        body: context.tr("Your token is encrypted in the Android Keystore."),
+        body: context.tr(
+          PlatformCapabilities.windows
+              ? 'Your token is protected by Windows on this device.'
+              : "Your token is encrypted in the Android Keystore.",
+        ),
         color: const Color(0xFF67D49B),
       );
     }
@@ -442,12 +451,30 @@ class _PairingPanel extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               const _WaitingPill(),
+              if (session.connectionIssue != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  context.tr(
+                    session.connectionIssue == PairingConnectionIssue.dns
+                        ? 'Reconnecting… Check your network or Private DNS. This code stays valid until it expires.'
+                        : 'Connection interrupted. Retrying automatically while this code is valid.',
+                  ),
+                  style: TextStyle(color: context.appPalette.mutedText),
+                ),
+              ],
               const SizedBox(height: 18),
               Text(
-                context.tr("Scan with your phone"),
+                context.tr(
+                  PlatformCapabilities.windows
+                      ? 'Approve in your browser'
+                      : "Scan with your phone",
+                ),
                 style: Theme.of(context).textTheme.displaySmall,
               ),
               const SizedBox(height: 12),
+              DesktopPairingBrowserAction(
+                uri: Uri.parse(session.verificationUriComplete),
+              ),
               Text(
                 context.tr("Open {value1} and confirm the code:", {
                   'value1': session.verificationUri,
@@ -759,18 +786,7 @@ class _BackButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return TvFocusable(
-      autofocus: true,
-      onPressed: onPressed,
-      borderRadius: BorderRadius.circular(10),
-      child: ColoredBox(
-        color: context.appPalette.surface,
-        child: const Padding(
-          padding: EdgeInsets.all(10),
-          child: Icon(Icons.arrow_back_rounded, size: 20),
-        ),
-      ),
-    );
+    return TetoBackButton(autofocus: true, onPressed: onPressed);
   }
 }
 

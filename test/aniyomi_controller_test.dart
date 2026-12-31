@@ -4,8 +4,11 @@ import 'dart:io';
 
 import 'package:anime_tv/features/aniyomi/application/aniyomi_controller.dart';
 import 'package:anime_tv/features/aniyomi/data/aniyomi_gateway.dart';
+import 'package:anime_tv/features/aniyomi/data/aniyomi_web_provider.dart';
 import 'package:anime_tv/features/aniyomi/data/aniyomi_repository_client.dart';
 import 'package:anime_tv/features/aniyomi/domain/aniyomi_repository_models.dart';
+import 'package:anime_tv/core/storage/tetotv_database.dart';
+import 'package:anime_tv/core/preferences/source_audio_support.dart';
 import 'package:anime_tv/features/settings/application/app_update_controller.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -169,6 +172,56 @@ void main() {
   });
 
   test(
+    'repository import rollback restores metadata without approving extensions',
+    () async {
+      await gateway.configure(true, revokeApprovals: false);
+      await controller.initialize();
+      await controller.addRepository(
+        'https://existing.example/index.min.json',
+        AniyomiMediaKind.anime,
+      );
+      final snapshot = await controller.snapshotRepositoriesForImport();
+      await controller.addRepository(
+        'https://manga.example/index.pb',
+        AniyomiMediaKind.manga,
+      );
+      expect(controller.snapshot.repositories.length, 2);
+      await controller.restoreRepositoryImportSnapshot(snapshot);
+      expect(controller.snapshot.repositories.map((r) => r.uri.toString()), [
+        'https://existing.example/index.min.json',
+      ]);
+      expect(
+        await _storage.read(key: _storageKey),
+        isNot(contains('manga.example')),
+      );
+      expect(client.inspections, isEmpty);
+      expect(
+        calls.where(
+          (call) => call.method == 'approve' || call.method == 'install',
+        ),
+        isEmpty,
+      );
+    },
+  );
+
+  test(
+    'repository rollback removes newly created storage after a first-time import',
+    () async {
+      await gateway.configure(true, revokeApprovals: false);
+      await controller.initialize();
+      final snapshot = await controller.snapshotRepositoriesForImport();
+      await controller.addRepository(
+        'https://anime.example/index.min.json',
+        AniyomiMediaKind.anime,
+      );
+      await controller.restoreRepositoryImportSnapshot(snapshot);
+      expect(controller.snapshot.repositories, isEmpty);
+      expect(controller.snapshot.catalog, isEmpty);
+      expect(await _storage.read(key: _storageKey), isNull);
+    },
+  );
+
+  test(
     'disabled controller has no native work or repository downloads',
     () async {
       await controller.initialize();
@@ -210,8 +263,14 @@ void main() {
           'isolatedProcess': true,
           'runtime': 'experimental_http_subset',
           'runtimeRevision': 'aniyomi-fixture-2',
-          'animeApiVersions': ['14', '16', '18', 'private-api-token'],
-          'mangaApiVersions': ['1.4', '1.5', 'private-manga-token'],
+          'animeApiVersions': ['14', '16', '17', '18', 'private-api-token'],
+          'mangaApiVersions': [
+            '1.4',
+            '1.5',
+            '1.6',
+            '1.7',
+            'private-manga-token',
+          ],
           'minimumAndroidApi': 26,
           'maxConcurrentRequests': 3,
           'capabilities': {
@@ -280,11 +339,11 @@ void main() {
       expect(diagnosticEvents.single, containsPair('worker_capacity', 3));
       expect(
         diagnosticEvents.single,
-        containsPair('anime_api_versions', ['14', '16']),
+        containsPair('anime_api_versions', ['14', '16', '17']),
       );
       expect(
         diagnosticEvents.single,
-        containsPair('manga_api_versions', ['1.4', '1.5']),
+        containsPair('manga_api_versions', ['1.4', '1.5', '1.6']),
       );
       expect(
         diagnosticEvents.single['capabilities'],
@@ -339,6 +398,105 @@ void main() {
     },
   );
 
+  test('fresh installation does not seed or fetch any repository', () async {
+    await gateway.configure(true);
+    await controller.initialize();
+    expect(controller.snapshot.available, isTrue);
+    expect(controller.snapshot.repositories, isEmpty);
+    expect(controller.snapshot.catalog, isEmpty);
+    await controller.ensureCatalogLoaded();
+    expect(client.catalogs, isEmpty);
+    expect(client.inspections, isEmpty);
+    expect(await _storage.read(key: _storageKey), isNull);
+  });
+
+  test(
+    'Windows multilingual discovery retains sources beyond the 64th',
+    () async {
+      handle = (call) async => switch (call.method) {
+        'status' => _ok({
+          'available': true,
+          'runtime': 'windows_apk_compat',
+          'runtimeRevision': 'windows-appcontainer-2',
+          'resultLimits': {'sources': 128},
+        }),
+        'list' => _ok({
+          'extensions': [
+            {
+              'extensionId': 'aniyomi:manga:fixture',
+              'packageName': 'org.example.manga',
+              'kind': 'manga',
+            },
+          ],
+        }),
+        'request' => _ok({
+          'sources': [
+            for (var index = 1; index <= 80; index++)
+              {'id': '$index', 'name': 'Fixture $index', 'lang': 'en'},
+          ],
+        }),
+        _ => _ok(),
+      };
+      await gateway.configure(true);
+      await controller.initialize();
+      expect(controller.sources, hasLength(80));
+      expect(controller.sources.last.id, '80');
+      expect(
+        diagnosticEvents.first,
+        containsPair('runtime', 'windows_apk_compat'),
+      );
+      expect(
+        diagnosticEvents.first['result_limits'],
+        containsPair('sources', 128),
+      );
+    },
+  );
+
+  test(
+    'Browse loads saved metadata once and retains it across visits',
+    () async {
+      await gateway.configure(true);
+      FlutterSecureStorage.setMockInitialValues({
+        _storageKey: jsonEncode([
+          {'url': '$_repo', 'kind': 'anime'},
+        ]),
+      });
+      await controller.initialize();
+      expect(client.catalogs, isEmpty);
+      await Future.wait([
+        controller.ensureCatalogLoaded(),
+        controller.ensureCatalogLoaded(),
+      ]);
+      expect(controller.snapshot.catalog, isNotEmpty);
+      await controller.ensureCatalogLoaded();
+      expect(client.catalogs.length, 1);
+      expect(client.inspections, isEmpty);
+      expect(calls.where((call) => call.method == 'approve'), isEmpty);
+    },
+  );
+
+  test(
+    'failed automatic catalog load is bounded and Refresh can retry',
+    () async {
+      await gateway.configure(true);
+      FlutterSecureStorage.setMockInitialValues({
+        _storageKey: jsonEncode([
+          {'url': '$_repo', 'kind': 'anime'},
+        ]),
+      });
+      client.onCatalog = (_, _) async =>
+          throw const FormatException('bad catalog');
+      await controller.ensureCatalogLoaded();
+      expect(controller.snapshot.errors, isNotEmpty);
+      await controller.ensureCatalogLoaded();
+      expect(client.catalogs.length, 1);
+      client.onCatalog = null;
+      await controller.refreshCatalog();
+      expect(controller.snapshot.catalog, isNotEmpty);
+      expect(controller.snapshot.errors, isEmpty);
+    },
+  );
+
   test(
     'unavailable native runtime does not enumerate or download extensions',
     () async {
@@ -367,11 +525,59 @@ void main() {
         'aniyomi:manga:org.example.fixture',
       ]);
       expect(jsonDecode((await _storage.read(key: _storageKey))!), [
-        {'url': '$_repo', 'kind': 'anime'},
-        {'url': '$_repo', 'kind': 'manga'},
+        {'url': '$_repo', 'kind': 'anime', 'enabled': true},
+        {'url': '$_repo', 'kind': 'manga', 'enabled': true},
       ]);
       expect(client.inspections, isEmpty);
       expect(calls.map((call) => call.method), ['configure']);
+      final catalogEvents = diagnosticEvents
+          .where((event) => event['event'] == 'repository_catalog')
+          .toList();
+      expect(catalogEvents, hasLength(2));
+      expect(catalogEvents.first, containsPair('status', 'loaded'));
+      expect(catalogEvents.first, containsPair('format', 'legacyIndex'));
+      expect(jsonEncode(catalogEvents), isNot(contains(_repo.host)));
+    },
+  );
+
+  test(
+    'corrects a wrongly selected repository kind before persisting',
+    () async {
+      await gateway.configure(true);
+      client.onCatalog = (uri, _) async =>
+          _catalog(uri, AniyomiMediaKind.anime);
+      await controller.addRepository('$_repo', AniyomiMediaKind.manga);
+      expect(
+        controller.snapshot.repositories.single.kind,
+        AniyomiMediaKind.anime,
+      );
+      expect(controller.snapshot.catalog.single.kind, AniyomiMediaKind.anime);
+      expect(jsonDecode((await _storage.read(key: _storageKey))!), [
+        {'url': '$_repo', 'kind': 'anime', 'enabled': true},
+      ]);
+      expect(client.inspections, isEmpty);
+    },
+  );
+
+  test(
+    'refresh repairs saved repository kinds and merges duplicates',
+    () async {
+      await gateway.configure(true);
+      await controller.addRepository('$_repo', AniyomiMediaKind.manga);
+      await controller.addRepository('$_repo', AniyomiMediaKind.anime);
+      client.onCatalog = (uri, _) async =>
+          _catalog(uri, AniyomiMediaKind.anime);
+      await controller.refreshCatalog();
+      expect(controller.snapshot.repositories, hasLength(1));
+      expect(
+        controller.snapshot.repositories.single.kind,
+        AniyomiMediaKind.anime,
+      );
+      expect(controller.snapshot.catalog, hasLength(1));
+      expect(jsonDecode((await _storage.read(key: _storageKey))!), [
+        {'url': '$_repo', 'kind': 'anime', 'enabled': true},
+      ]);
+      expect(client.inspections, isEmpty);
     },
   );
 
@@ -564,6 +770,36 @@ void main() {
       expect(controller.snapshot.catalog, isEmpty);
       expect(controller.snapshot.busy, isFalse);
       expect(await _storage.readAll(), isEmpty);
+      final event = diagnosticEvents.last;
+      expect(event['event'], 'repository_catalog');
+      expect(event['status'], 'failed');
+      expect(event['reason_code'], 'repository_failed');
+      expect(jsonEncode(event), isNot(contains(_repo.host)));
+    },
+  );
+
+  test(
+    'catalog parse failure category survives diagnostic privacy filtering',
+    () async {
+      await gateway.configure(true);
+      client.onCatalog = (_, _) async =>
+          throw const AniyomiRepositoryParseException(
+            AniyomiRepositoryParseError.invalidDocument,
+            'private exception text',
+          );
+      await expectLater(
+        controller.addRepository('$_repo', AniyomiMediaKind.anime),
+        throwsA(isA<AniyomiRepositoryParseException>()),
+      );
+      final event =
+          sanitizeDiagnosticContext(
+                diagnosticEvents.last,
+                component: 'aniyomi-runtime',
+              )
+              as Map;
+      expect(event['reason_code'], 'invalid_document');
+      expect(jsonEncode(event), isNot(contains('private exception text')));
+      expect(jsonEncode(event), isNot(contains(_repo.host)));
     },
   );
 
@@ -605,6 +841,132 @@ void main() {
       await initialization;
       expect(calls.map((call) => call.method), ['configure', 'status']);
       expect(client.catalogs, isEmpty);
+    },
+  );
+
+  test(
+    'audio inspection is advisory, cached per APK, and discarded on update or revocation',
+    () async {
+      Map<String, dynamic>? approval = {
+        'extensionId': 'aniyomi:anime:org.example.fixture',
+        'kind': 'anime',
+        'apkSha256': 'a' * 64,
+        'certificateSha256': 'b' * 64,
+        'versionCode': 1,
+        'versionName': '14.1',
+        'apiVersion': '14',
+      };
+      var inspections = 0;
+      var updated = false;
+      handle = (call) async {
+        if (call.method == 'status') return _ok({'available': true});
+        if (call.method == 'list') {
+          return _ok({
+            'extensions': [?approval],
+          });
+        }
+        if (call.method == 'request') {
+          final args = call.arguments as Map;
+          if (args['operation'] == 'sources') {
+            return _ok({
+              'sources': [
+                {'id': '1', 'name': 'Generic one', 'lang': 'en'},
+                {'id': '2', 'name': 'Generic two', 'lang': 'en'},
+              ],
+            });
+          }
+          expect(args['operation'], 'audioSupport');
+          expect(args['timeoutMs'], lessThanOrEqualTo(4000));
+          inspections++;
+          return _ok({
+            'audioSupport': updated || args['sourceId'] == '2' ? 'dub' : 'sub',
+          });
+        }
+        return _ok();
+      };
+      await gateway.configure(true);
+      await controller.initialize();
+      expect(
+        inspections,
+        0,
+        reason: 'Startup/source discovery must not run optional inspections.',
+      );
+      await controller.refreshAudioSupport();
+      expect(
+        controller.snapshot.audioSupport[approval['extensionId']],
+        SourceAudioSupport.both,
+      );
+      expect(inspections, 2);
+      await controller.refreshApproved();
+      await controller.refreshAudioSupport();
+      expect(
+        inspections,
+        2,
+        reason: 'Reopening the catalog reuses exact-binary cached results.',
+      );
+      updated = true;
+      approval = {...approval, 'apkSha256': 'c' * 64};
+      await controller.refreshApproved();
+      await controller.refreshAudioSupport();
+      expect(inspections, 4);
+      expect(
+        controller.snapshot.audioSupport[approval['extensionId']],
+        SourceAudioSupport.dub,
+      );
+      expect(
+        controller.snapshot.readiness.values.every(
+          (value) => value.stage == AniyomiReadinessStage.ready,
+        ),
+        isTrue,
+      );
+      approval = null;
+      await controller.refreshApproved();
+      await controller.refreshAudioSupport();
+      expect(inspections, 4);
+      expect(controller.snapshot.audioSupport, isEmpty);
+    },
+  );
+
+  test(
+    'a failed optional audio inspection does not break usable sources',
+    () async {
+      const id = 'aniyomi:anime:org.example.fixture';
+      handle = (call) async {
+        if (call.method == 'status') return _ok({'available': true});
+        if (call.method == 'list') {
+          return _ok({
+            'extensions': [
+              {
+                'extensionId': id,
+                'kind': 'anime',
+                'apkSha256': 'a' * 64,
+                'certificateSha256': 'b' * 64,
+              },
+            ],
+          });
+        }
+        if (call.method == 'request') {
+          if ((call.arguments as Map)['operation'] == 'sources') {
+            return _ok({
+              'sources': [
+                {'id': '1', 'name': 'Generic', 'lang': 'en'},
+              ],
+            });
+          }
+          throw PlatformException(code: 'unsupported_audio_inspection');
+        }
+        return _ok();
+      };
+      await gateway.configure(true);
+      await controller.initialize();
+      await controller.refreshAudioSupport();
+      expect(controller.sources, hasLength(1));
+      expect(
+        controller.snapshot.readiness[id]?.stage,
+        AniyomiReadinessStage.ready,
+      );
+      expect(controller.snapshot.audioSupport, isEmpty);
+      expect(controller.snapshot.errors, isEmpty);
     },
   );
 
@@ -923,7 +1285,74 @@ void main() {
   );
 
   test(
-    'provider gating preserves approvals while loading and revokes only explicit off',
+    'repository switches persist, skip disabled catalogs, and retain approvals',
+    () async {
+      await gateway.configure(true);
+      handle = (call) async => switch (call.method) {
+        'status' => _ok({'available': true}),
+        'list' => _ok({
+          'extensions': [
+            {'extensionId': 'approved-fixture', 'kind': 'anime'},
+          ],
+        }),
+        _ => _ok(),
+      };
+      await controller.initialize();
+      await controller.addRepository('$_repo', AniyomiMediaKind.anime);
+      final approved = controller.snapshot.approved;
+      final repository = controller.snapshot.repositories.single;
+      client.catalogs.clear();
+      calls.clear();
+      await controller.setRepositoryEnabled(repository, false);
+      expect(controller.snapshot.repositories.single.enabled, isFalse);
+      expect(controller.snapshot.catalog, isEmpty);
+      expect(client.catalogs, isEmpty);
+      expect(controller.snapshot.approved, approved);
+      final stored =
+          jsonDecode((await _storage.read(key: _storageKey))!) as List;
+      expect(stored.single['enabled'], false);
+      await controller.refreshCatalog();
+      expect(client.catalogs, isEmpty);
+      await controller.setRepositoryEnabled(
+        controller.snapshot.repositories.single,
+        true,
+      );
+      expect(client.catalogs, [(_repo, AniyomiMediaKind.anime)]);
+      expect(controller.snapshot.catalog, isNotEmpty);
+      expect(controller.snapshot.approved, approved);
+      expect(
+        calls,
+        isEmpty,
+        reason:
+            'Catalog switches never install, revoke, or discover extensions.',
+      );
+    },
+  );
+
+  test(
+    'old saved repositories remain enabled; disabled state survives initialization',
+    () async {
+      await gateway.configure(true);
+      final disabled = Uri.parse('https://other.example/index.json');
+      await _storage.write(
+        key: _storageKey,
+        value: jsonEncode([
+          {'url': '$_repo', 'kind': 'anime'},
+          {'url': '$disabled', 'kind': 'anime', 'enabled': false},
+        ]),
+      );
+      await controller.initialize();
+      expect(controller.snapshot.repositories.map((repo) => repo.enabled), [
+        true,
+        false,
+      ]);
+      await controller.refreshCatalog();
+      expect(client.catalogs, [(_repo, AniyomiMediaKind.anime)]);
+    },
+  );
+
+  test(
+    'Android runtime preserves approvals while Experimental options load or change',
     () async {
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
       final update = _MutableAppUpdateController(
@@ -934,12 +1363,12 @@ void main() {
       );
       addTearDown(container.dispose);
       final productionGateway = container.read(aniyomiGatewayProvider);
-      expect(container.read(aniyomiEnabledProvider), isFalse);
-      expect(productionGateway.enabled, isFalse);
+      expect(container.read(aniyomiEnabledProvider), isTrue);
+      expect(productionGateway.enabled, isTrue);
       await container.pump();
       expect(calls.single.method, 'configure');
       expect(calls.single.arguments, {
-        'enabled': false,
+        'enabled': true,
         'revokeApprovals': false,
       });
       update.replace(const AppUpdateState(loaded: true, developerMode: true));
@@ -948,10 +1377,15 @@ void main() {
       expect(productionGateway.enabled, isTrue);
       expect(calls.last.arguments, {'enabled': true, 'revokeApprovals': false});
       update.replace(const AppUpdateState(loaded: true, developerMode: false));
-      expect(productionGateway.enabled, isFalse);
+      expect(productionGateway.enabled, isTrue);
       await container.pump();
-      expect(container.read(aniyomiEnabledProvider), isFalse);
-      expect(calls.last.arguments, {'enabled': false, 'revokeApprovals': true});
+      expect(container.read(aniyomiEnabledProvider), isTrue);
+      expect(calls.last.arguments, {'enabled': true, 'revokeApprovals': false});
+      expect(
+        calls,
+        hasLength(1),
+        reason: 'Unrelated settings must not reconfigure active extensions.',
+      );
       expect(calls.every((call) => call.method == 'configure'), isTrue);
     },
   );
@@ -1004,7 +1438,11 @@ void main() {
         if (call.method == 'list') {
           return _ok({
             'extensions': [
-              {'extensionId': 'aniyomi:anime:ready', 'kind': 'anime'},
+              {
+                'extensionId': 'aniyomi:anime:ready',
+                'kind': 'anime',
+                'requiresLocalProxy': true,
+              },
               {'extensionId': 'aniyomi:anime:hung', 'kind': 'anime'},
             ],
           });
@@ -1042,8 +1480,26 @@ void main() {
 
       expect(providers, hasLength(1));
       expect(providers.single.id, 'aniyomi:anime:source:42');
+      expect(
+        (providers.single as AniyomiWebProvider).requiresLocalProxy,
+        isTrue,
+      );
       expect(hungSource.isCompleted, isFalse);
-      hungSource.complete(_ok({'sources': []}));
+      final settled = container.read(
+        aniyomiWebProvidersSettledLoaderProvider,
+      )();
+      expect(settled, isNotNull);
+      hungSource.complete(
+        _ok({
+          'sources': [
+            {'id': '43', 'name': 'Late source', 'lang': 'en'},
+          ],
+        }),
+      );
+      expect(
+        (await settled!).map((provider) => provider.id),
+        containsAll(['aniyomi:anime:source:42', 'aniyomi:anime:source:43']),
+      );
       await controller.initialize();
     },
   );

@@ -13,6 +13,7 @@ void main() {
     expect(trailer!.provider, AnimeTrailerProvider.youtube);
     expect(trailer.videoId, 'abcDEF_12-3');
     expect(trailer.thumbnailUrl, 'https://images.example/trailer.jpg');
+    expect(trailer.publicPage.toString(), 'https://www.youtube.com/watch?v=abcDEF_12-3');
   });
 
   test('rejects unknown providers and malformed provider IDs', () {

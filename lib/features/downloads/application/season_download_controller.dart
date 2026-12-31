@@ -2,6 +2,7 @@
 
 import 'dart:async';
 
+import 'package:anime_tv/core/config/feature_availability.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
 import 'package:anime_tv/features/downloads/application/download_manager_controller.dart';
 import 'package:anime_tv/features/downloads/application/offline_catalog_providers.dart';
@@ -264,6 +265,10 @@ class SeasonDownloadController extends StateNotifier<SeasonDownloadState> {
       return;
     }
     if (plan == null || !mounted || state.isRunning) return;
+    if (!FeatureAvailability.webStreams &&
+        plan.sourcePolicy == SeasonDownloadSourcePolicy.web) {
+      return;
+    }
     final generation = ++_generation;
     state = SeasonDownloadState(
       phase: SeasonDownloadPhase.preparing,

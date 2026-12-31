@@ -275,6 +275,9 @@ String? _technicalName(String? value) {
 /// text is never persisted in a playback session timeline.
 String playbackDiagnosticFailureReasonCode(Object? error) {
   final value = error?.toString().trim().toLowerCase() ?? '';
+  if (value.contains('error_code_fire_tv_hevc_2160_unsupported')) {
+    return 'codec_compatibility';
+  }
   if (value.contains('different episode') ||
       value.contains('episode identity')) {
     return 'episode_identity_mismatch';

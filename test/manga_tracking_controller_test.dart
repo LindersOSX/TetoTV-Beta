@@ -39,6 +39,7 @@ class _MemoryStore implements MangaTrackingStateStore {
 }
 
 class _Backend {
+  Future<MangaReadingListPage> Function(int)? onReading;
   String account = '77';
   int progress = 0;
   Object? error;
@@ -55,10 +56,19 @@ class _Backend {
       );
 }
 
-class _Client implements MangaTrackingClient {
+class _Client implements MangaTrackingClient, MangaReadingListClient {
   _Client(this.backend, this.provider);
   final _Backend backend;
   final TrackingProvider provider;
+  @override
+  Future<MangaReadingListPage> readingPage({
+    required int page,
+    required String accountId,
+  }) async {
+    _call();
+    return await backend.onReading?.call(page) ?? MangaReadingListPage([]);
+  }
+
   void _call() {
     backend.calls++;
     if (backend.error case final error?) throw error;
@@ -160,6 +170,72 @@ void main() {
   late _Fixture fixture;
   setUp(() => fixture = _Fixture());
   tearDown(() => fixture.dispose());
+
+  test(
+    'Reading list paginates/deduplicates without writing progress or links',
+    () async {
+      final controller = fixture.create();
+      final pages = <int>[];
+      fixture.backend.onReading = (page) async {
+        pages.add(page);
+        return MangaReadingListPage([
+          MangaTrackerReadingItem(
+            record: fixture.backend.record(TrackingProvider.anilist),
+            completedChapters: 7,
+          ),
+        ], hasMore: page < 3);
+      };
+      final list = await controller.readingList(
+        TrackingProvider.anilist,
+        maximum: 100,
+      );
+      expect(list.items, hasLength(1));
+      expect(list.hasMore, isTrue);
+      expect(pages, [1, 2]);
+      expect(fixture.backend.updates, isEmpty);
+      expect(fixture.store.state.links, isEmpty);
+      expect(fixture.store.state.pending, isEmpty);
+    },
+  );
+  for (final change in ['owner', 'profile', 'token']) {
+    test('Reading list discards response after $change changes', () async {
+      final controller = fixture.create();
+      fixture.backend.onReading = (_) async {
+        if (change == 'owner') fixture.owner = 'owner-2';
+        if (change == 'profile') fixture.profile = 'profile-2';
+        if (change == 'token') fixture.token = 'other-token';
+        return MangaReadingListPage([
+          MangaTrackerReadingItem(
+            record: fixture.backend.record(TrackingProvider.anilist),
+            completedChapters: 7,
+          ),
+        ]);
+      };
+      await expectLater(
+        controller.readingList(TrackingProvider.anilist),
+        throwsA(isA<MangaTrackingException>()),
+      );
+      expect(fixture.backend.updates, isEmpty);
+    });
+  }
+  test(
+    'direct Reading resume requires the confirmed owner/account binding',
+    () async {
+      final controller = fixture.create();
+      final item = MangaTrackerReadingItem(
+        record: fixture.backend.record(TrackingProvider.anilist),
+        completedChapters: 7,
+      );
+      expect(await controller.readingBinding(item), isNull);
+      await fixture.link(controller);
+      expect(
+        (await controller.readingBinding(item))?.publicationId,
+        fixture.title.publicationId,
+      );
+      fixture.backend.account = 'other-account';
+      expect(await controller.readingBinding(item), isNull);
+    },
+  );
 
   for (final switchKind in ['owner', 'profile', 'token']) {
     test(

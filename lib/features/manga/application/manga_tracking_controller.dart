@@ -166,6 +166,81 @@ class MangaTrackingController with WidgetsBindingObserver {
     }
   }
 
+  Future<MangaReadingListPage> readingList(
+    TrackingProvider provider, {
+    int maximum = 100,
+  }) async {
+    if (maximum < 50 || maximum > 1000 || maximum % 50 != 0) {
+      throw ArgumentError.value(maximum);
+    }
+    final access = _requireFeature();
+    final owner = await _ownerKey();
+    _requireFeature(access);
+    final session = await _session(provider);
+    try {
+      final client = session.client;
+      if (client is! MangaReadingListClient) throw _temporaryTrackingFailure;
+      final account = await session.client.accountId();
+      _requireFeature(access);
+      await _requireSession(session, owner);
+      final items = <MangaTrackerReadingItem>[];
+      final seen = <int>{};
+      var hasMore = false;
+      for (var page = 1; page <= maximum ~/ 50; page++) {
+        final result = await (client as MangaReadingListClient).readingPage(
+          page: page,
+          accountId: account,
+        );
+        _requireFeature(access);
+        await _requireSession(session, owner);
+        for (final item in result.items) {
+          if (item.record.provider == provider &&
+              seen.add(item.record.mediaId)) {
+            items.add(item);
+          }
+        }
+        hasMore = result.hasMore;
+        if (!hasMore) break;
+      }
+      return MangaReadingListPage(items, hasMore: hasMore);
+    } on MangaTrackingException {
+      rethrow;
+    } catch (_) {
+      throw _temporaryTrackingFailure;
+    } finally {
+      _closeSession(session);
+    }
+  }
+
+  Future<MangaTrackingTitleKey?> readingBinding(
+    MangaTrackerReadingItem item,
+  ) async {
+    final access = _requireFeature();
+    final owner = await _ownerKey();
+    final session = await _session(item.record.provider);
+    try {
+      final account = await session.client.accountId();
+      _requireFeature(access);
+      await _requireSession(session, owner);
+      final snapshot = await _withState(_store.read);
+      _requireFeature(access);
+      await _requireSession(session, owner);
+      return snapshot.links
+          .where(
+            (link) =>
+                link.titleKey.ownerKey == owner &&
+                link.provider == item.record.provider &&
+                link.record.mediaId == item.record.mediaId &&
+                link.profileId == session.profileId &&
+                link.accountId == account,
+          )
+          .firstOrNull
+          ?.titleKey;
+    } finally {
+      _closeSession(session);
+    }
+  }
+
   Future<MangaTrackingLink> linkManga(
     MangaTrackingTitleKey title,
     MangaTrackingSearchResult selection, {

@@ -1,4 +1,9 @@
+import 'package:anime_tv/core/config/feature_availability.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
+import 'package:anime_tv/core/desktop/desktop_navigation.dart';
+import 'package:anime_tv/core/desktop/desktop_workflow_scope.dart';
+import 'package:anime_tv/features/player/domain/library_playback_request.dart';
+import 'package:anime_tv/features/player/presentation/library_tv_player_screen.dart';
 import 'package:anime_tv/features/aniyomi/presentation/aniyomi_screen.dart';
 import 'package:anime_tv/features/auth/presentation/anilist_pairing_screen.dart';
 import 'package:anime_tv/features/auth/presentation/all_debrid_pairing_screen.dart';
@@ -10,8 +15,10 @@ import 'package:anime_tv/features/catalog/presentation/anime_details_screen.dart
 import 'package:anime_tv/features/catalog/presentation/search_screen.dart';
 import 'package:anime_tv/features/catalog/presentation/discover_screen.dart';
 import 'package:anime_tv/features/catalog/presentation/airing_calendar_screen.dart';
+import 'package:anime_tv/features/catalog/presentation/latest_releases_screen.dart';
 import 'package:anime_tv/features/catalog/presentation/franchise_screen.dart';
 import 'package:anime_tv/features/catalog/presentation/credits_screen.dart';
+import 'package:anime_tv/features/catalog/presentation/character_details_screen.dart';
 import 'package:anime_tv/features/catalog/presentation/catalog_collection_screen.dart';
 import 'package:anime_tv/features/catalog/presentation/trailer_player_screen.dart';
 import 'package:anime_tv/features/discord/presentation/discord_device_pairing_screen.dart';
@@ -27,10 +34,16 @@ import 'package:anime_tv/features/manga/presentation/manga_reader_screen.dart';
 import 'package:anime_tv/features/manga/presentation/manga_screen.dart';
 import 'package:anime_tv/features/player/presentation/tv_player_screen.dart';
 import 'package:anime_tv/features/settings/presentation/accounts_screen.dart';
+import 'package:anime_tv/features/settings/presentation/settings_backup_screen.dart';
+import 'package:anime_tv/features/settings/presentation/test_apk_screen.dart';
 import 'package:anime_tv/features/settings/presentation/device_setup_screen.dart';
+import 'package:anime_tv/features/settings/presentation/display_studio_screen.dart';
+import 'package:anime_tv/features/settings/presentation/keyboard_shortcuts_screen.dart';
+import 'package:anime_tv/features/settings/presentation/caption_studio_screen.dart';
 import 'package:anime_tv/features/settings/presentation/diagnostics_screen.dart';
 import 'package:anime_tv/features/settings/presentation/initial_setup_screen.dart';
 import 'package:anime_tv/features/settings/presentation/phone_setup_screen.dart';
+import 'package:anime_tv/features/settings/presentation/setup_extensions_screen.dart';
 import 'package:anime_tv/features/settings/presentation/privacy_screen.dart';
 import 'package:anime_tv/features/settings/presentation/setup_method_screen.dart';
 import 'package:anime_tv/features/settings/presentation/third_party_notices_screen.dart';
@@ -48,8 +61,28 @@ import 'package:go_router/go_router.dart';
 
 final appRouter = GoRouter(
   errorBuilder: (context, state) => const _InvalidRouteScreen(),
-  routes: [
+  routes: desktopStatefulRoutes([
+    GoRoute(
+      path: SettingsBackupScreen.routePath,
+      builder: (_, state) => SettingsBackupScreen(
+        initialDocument: state.extra is DesktopConfigDrop
+            ? (state.extra as DesktopConfigDrop).document
+            : null,
+      ),
+    ),
+    GoRoute(
+      path: TestApkScreen.routePath,
+      builder: (_, _) => const TestApkScreen(),
+    ),
     GoRoute(path: '/', builder: (context, state) => const HomeScreen()),
+    GoRoute(
+      path: '/desktop/file-player',
+      builder: (_, state) => state.extra is LibraryPlaybackRequest
+          ? LibraryTvPlayerScreen(
+              request: state.extra as LibraryPlaybackRequest,
+            )
+          : const _InvalidRouteScreen(),
+    ),
     GoRoute(
       path: '/setup',
       builder: (context, state) => InitialSetupScreen(
@@ -61,11 +94,18 @@ final appRouter = GoRouter(
       path: SetupMethodScreen.routePath,
       builder: (context, state) => SetupMethodScreen(
         focusPhoneOnReady: state.uri.queryParameters['focus'] == 'phone',
+        startWithLanguage: state.uri.queryParameters['step'] == 'language',
       ),
     ),
     GoRoute(
       path: PhoneSetupScreen.routePath,
       builder: (context, state) => const PhoneSetupScreen(),
+    ),
+    GoRoute(
+      path: SetupExtensionsScreen.routePath,
+      redirect: (_, _) =>
+          FeatureAvailability.extensionCatalogs ? null : '/setup',
+      builder: (_, _) => const SetupExtensionsScreen(),
     ),
     GoRoute(
       path: '/my-list',
@@ -85,6 +125,12 @@ final appRouter = GoRouter(
       builder: (context, state) => const AiringCalendarScreen(),
     ),
     GoRoute(
+      path: LatestReleasesScreen.routePath,
+      builder: (context, state) => LatestReleasesScreen(
+        initialMyList: state.uri.queryParameters['myList'] == 'true',
+      ),
+    ),
+    GoRoute(
       path: TrailerPlayerScreen.routePath,
       builder: (context, state) => state.extra is TrailerPlaybackRequest
           ? TrailerPlayerScreen(request: state.extra! as TrailerPlaybackRequest)
@@ -96,7 +142,16 @@ final appRouter = GoRouter(
         final id = positiveRouteInt(state.pathParameters['id']);
         return id == null
             ? const _InvalidRouteScreen()
-            : AnimeDetailsScreen(animeId: id);
+            : AnimeDetailsScreen(
+                animeId: id,
+                trackerProgress: switch (int.tryParse(
+                  state.uri.queryParameters['trackerProgress'] ?? '',
+                )) {
+                  final int progress when progress >= 0 && progress <= 100000 =>
+                    progress,
+                  _ => null,
+                },
+              );
       },
     ),
     GoRoute(
@@ -115,6 +170,15 @@ final appRouter = GoRouter(
         return id == null
             ? const _InvalidRouteScreen()
             : CreditsScreen(mediaId: id);
+      },
+    ),
+    GoRoute(
+      path: '/character/:id',
+      builder: (context, state) {
+        final id = positiveRouteInt(state.pathParameters['id']);
+        return id == null
+            ? const _InvalidRouteScreen()
+            : CharacterDetailsScreen(characterId: id);
       },
     ),
     GoRoute(
@@ -186,6 +250,7 @@ final appRouter = GoRouter(
       path: '/settings/accounts',
       builder: (context, state) => AccountsScreen(
         openTracking: state.uri.queryParameters['section'] == 'tracking',
+        openAccounts: state.uri.queryParameters['section'] == 'accounts',
       ),
     ),
     GoRoute(
@@ -209,13 +274,25 @@ final appRouter = GoRouter(
       builder: (context, state) => const ThemeStudioScreen(),
     ),
     GoRoute(
+      path: DisplayStudioScreen.routePath,
+      builder: (context, state) => const DisplayStudioScreen(),
+    ),
+    GoRoute(
+      path: KeyboardShortcutsScreen.routePath,
+      builder: (context, state) => const KeyboardShortcutsScreen(),
+    ),
+    GoRoute(
+      path: CaptionStudioScreen.routePath,
+      builder: (context, state) => const CaptionStudioScreen(),
+    ),
+    GoRoute(
       path: '/settings/marketplace',
       builder: (context, state) => const MarketplaceScreen(),
     ),
     GoRoute(
       path: AniyomiScreen.routePath,
       builder: (context, state) =>
-          const AniyomiExperimentalGate(child: AniyomiScreen()),
+          const MarketplaceScreen(initialTab: ManageSourcesTab.browse),
     ),
     GoRoute(
       path: '/downloads',
@@ -223,10 +300,12 @@ final appRouter = GoRouter(
     ),
     GoRoute(
       path: '/manga',
+      redirect: (_, _) => FeatureAvailability.manga ? null : '/',
       builder: (context, state) => const MangaFeatureGate(child: MangaScreen()),
     ),
     GoRoute(
       path: MangaReaderScreen.routePath,
+      redirect: (_, _) => FeatureAvailability.manga ? null : '/',
       builder: (context, state) {
         final request = state.extra;
         if (request is! MangaReaderRequest) {
@@ -284,12 +363,21 @@ final appRouter = GoRouter(
         final source = query['source'];
         final service = DebridService.fromSlug(query['debrid']);
         final resolved = state.extra;
+        if (!FeatureAvailability.webStreams &&
+            resolved is PlaybackLaunch &&
+            resolved.stream.isWebStream) {
+          return const DebridOnlyPlaybackScreen();
+        }
         final validTypedStream = isValidTypedPlayerLaunch(
           source: source,
           service: service,
           resolved: resolved,
         );
-        if (!isAllowedTypedPlayerSource(source) || !validTypedStream) {
+        if (!isAllowedTypedPlayerSource(
+              source,
+              allowWebProxy: FeatureAvailability.webStreams,
+            ) ||
+            !validTypedStream) {
           return const DebridOnlyPlaybackScreen();
         }
         final launch = resolved as PlaybackLaunch;
@@ -306,7 +394,7 @@ final appRouter = GoRouter(
         );
       },
     ),
-  ],
+  ]),
 );
 
 EpisodeReference? resolveEpisodeReferenceFromQuery(Map<String, String> query) {
@@ -356,6 +444,7 @@ PlaybackAudioPreference? _routeAudioPreference(String? value) {
 /// when a caller manages to construct a [PlaybackLaunch].
 bool isAllowedTypedPlayerSource(
   String? source, {
+  bool allowWebProxy = true,
   bool Function(Uri uri)? ownsProxyUri,
   bool Function(Uri uri)? ownsDirectTorrentUri,
   bool Function(Uri uri)? ownsDownloadedUri,
@@ -365,9 +454,10 @@ bool isAllowedTypedPlayerSource(
     return false;
   }
   if (uri.scheme == 'https' && uri.host.isNotEmpty) return true;
-  if ((ownsProxyUri ?? WebPlaybackProxy.instance.isOwnedPlaybackProxyUri)(
-    uri,
-  )) {
+  if (allowWebProxy &&
+      (ownsProxyUri ?? WebPlaybackProxy.instance.isOwnedPlaybackProxyUri)(
+        uri,
+      )) {
     return true;
   }
   if ((ownsDirectTorrentUri ?? DirectTorrentPlaybackRegistry.instance.ownsUri)(

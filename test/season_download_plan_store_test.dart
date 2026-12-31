@@ -55,10 +55,12 @@ void main() {
       quality: SeasonDownloadQuality.p1080,
       sourcePolicy: SeasonDownloadSourcePolicy.automatic,
       preferredAudio: PlaybackAudioPreference.dub,
+      preferredAudioLanguage: 'spa',
     );
 
     await store.save(plan);
     final restored = await store.load();
+    expect(restored?.preferredAudioLanguage, 'spa');
 
     expect(restored?.anime.id, 44);
     expect(restored?.anime.idMal, 144);

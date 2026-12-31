@@ -1,5 +1,9 @@
+import 'package:anime_tv/core/widgets/teto_dialog.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
+import 'package:anime_tv/features/player/application/playback_compatibility_feedback.dart';
 import 'dart:async';
+
+import 'package:anime_tv/core/config/feature_availability.dart';
 import 'dart:io';
 
 import 'package:anime_tv/core/diagnostics/anonymous_crash_reporter.dart';
@@ -8,11 +12,19 @@ import 'package:anime_tv/core/platform/android_tv_bridge.dart';
 import 'package:anime_tv/core/preferences/playback_audio_preference.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_status_style.dart';
+import 'package:anime_tv/core/widgets/teto_back_button.dart';
+import 'package:anime_tv/core/widgets/teto_browse_status.dart';
+import 'package:anime_tv/core/widgets/teto_status_banner.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/core/widgets/tv_text_input.dart';
 import 'package:anime_tv/features/catalog/application/catalog_providers.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
 import 'package:anime_tv/features/downloads/application/download_manager_controller.dart';
+import 'package:anime_tv/features/auth/application/pairing_controller.dart';
+import 'package:anime_tv/features/downloads/application/download_library_service.dart';
+import 'package:anime_tv/features/downloads/presentation/download_library_playback.dart';
 import 'package:anime_tv/features/local_media/application/library_episode_source_service.dart';
 import 'package:anime_tv/features/local_media/domain/library_episode_source.dart';
 import 'package:anime_tv/features/downloads/application/downloaded_episode_source_service.dart';
@@ -29,28 +41,38 @@ import 'package:anime_tv/features/player/domain/library_playback_request.dart';
 import 'package:anime_tv/features/player/presentation/library_tv_player_screen.dart';
 import 'package:anime_tv/features/settings/application/display_preferences_controller.dart';
 import 'package:anime_tv/features/settings/application/settings_preferences_controller.dart';
+import 'package:anime_tv/features/settings/application/local_profiles_controller.dart';
 import 'package:anime_tv/features/streaming/application/debrid_resolver_factory.dart';
 import 'package:anime_tv/features/streaming/application/debrid_token_service.dart';
+import 'package:anime_tv/features/streaming/application/debrid_account_history_provider.dart';
 import 'package:anime_tv/features/streaming/application/episode_release_search_cache.dart';
 import 'package:anime_tv/features/streaming/application/user_torrent_sources_controller.dart';
 import 'package:anime_tv/features/streaming/data/composite_release_source.dart';
 import 'package:anime_tv/features/streaming/data/direct_torrent_stream_resolver.dart';
 import 'package:anime_tv/features/streaming/data/real_debrid_client.dart';
+import 'package:anime_tv/features/streaming/data/debrid_account_history.dart';
 import 'package:anime_tv/features/streaming/domain/debrid_service.dart';
 import 'package:anime_tv/features/streaming/domain/episode_identity_guard.dart';
 import 'package:anime_tv/features/streaming/domain/external_audio_track.dart';
 import 'package:anime_tv/features/streaming/domain/release_audio_preference.dart';
 import 'package:anime_tv/features/streaming/domain/stream_resolver.dart';
 import 'package:anime_tv/features/streaming/domain/stream_ranking_preferences.dart';
+import 'package:anime_tv/features/streaming/presentation/cached_download_file_dialog.dart';
+import 'package:anime_tv/features/streaming/presentation/playback_setup_check.dart';
+import 'package:anime_tv/features/streaming/presentation/stream_source_setup_notice.dart';
+import 'package:anime_tv/features/streaming/presentation/stream_source_setup_panel.dart';
+import 'package:anime_tv/features/streaming/presentation/torrent_storage_guidance.dart';
 import 'package:anime_tv/features/watch_together/application/watch_party_controller.dart';
 import 'package:anime_tv/features/watch_together/domain/watch_party_source_descriptor.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
+import 'package:dio/dio.dart';
 import 'package:go_router/go_router.dart';
 
 export 'package:anime_tv/features/streaming/application/episode_release_search_cache.dart'
     show configuredReleaseSourceProvider;
+export 'package:anime_tv/features/streaming/application/debrid_account_history_provider.dart';
 
 typedef DebridStreamResolverFactory =
     StreamResolver Function({
@@ -100,6 +122,9 @@ String offlineDownloadPreparationMessage(Object error) {
 /// process crash by the anonymous handled-error reporter.
 bool shouldRecordResolveCrashReport(Object error) =>
     error is! EpisodeIdentityMismatchException &&
+    error is! DirectTorrentBusyException &&
+    error is! DirectTorrentMetadataTimeoutException &&
+    error is! DirectTorrentStorageException &&
     error is! DebridProviderFailure &&
     error is! DebridCacheMissException &&
     error is! DebridCleanupFailureException &&
@@ -135,7 +160,11 @@ String offlineDownloadPreparationReasonCode(Object error) {
 }
 
 final webStreamPreflightProvider = Provider<WebStreamPreflight>(
-  (_) => const WebStreamValidator().validate,
+  (_) => FeatureAvailability.webStreams
+      ? const WebStreamValidator().validate
+      : (_, _, {subtitleUri, audioTracks}) async {
+          throw const WebStreamPreflightFailure('feature_unavailable');
+        },
 );
 
 String _opaqueWebStreamIdentity(WebStreamResult stream) =>
@@ -225,7 +254,19 @@ final resolveDeviceProfileReaderProvider = Provider<ResolveDeviceProfileReader>(
 );
 
 final resolveFailureCountsReaderProvider = Provider<ResolveFailureCountsReader>(
-  (_) => TetoTvDatabase.instance.failureCounts,
+  (ref) {
+    final feedback = ref.watch(playbackCompatibilityFeedbackProvider);
+    return (deviceKey) async => {
+      ...await TetoTvDatabase.instance.failureCounts(deviceKey),
+      ...await feedback.failureCounts(
+        deviceKey,
+        ref.read(settingsPreferencesProvider).preferredPlayer ==
+                PreferredPlayer.media3
+            ? 'media3'
+            : 'mpv',
+      ),
+    };
+  },
 );
 
 int tvPlaybackCompatibilityRank(
@@ -277,6 +318,7 @@ int compareStreamReleases(
   String? preferredProvider,
   String? preferredReleaseGroup,
   PlaybackAudioPreference? preferredAudio,
+  String preferredAudioLanguage = 'auto',
   DebridStreamSort? rankingPreference,
 }) {
   return compareAutomaticStreamReleases(
@@ -288,6 +330,7 @@ int compareStreamReleases(
     preferredProvider: preferredProvider,
     preferredReleaseGroup: preferredReleaseGroup,
     preferredAudio: preferredAudio,
+    preferredAudioLanguage: preferredAudioLanguage,
     rankingPreference: rankingPreference,
   );
 }
@@ -461,6 +504,7 @@ int compareAutoplayReleases(
   String? existingPreferredProvider,
   String? existingPreferredReleaseGroup,
   PlaybackAudioPreference? preferredAudio,
+  String preferredAudioLanguage = 'auto',
   DebridStreamSort? rankingPreference,
   int? preferredQualityHeight,
 }) {
@@ -476,6 +520,7 @@ int compareAutoplayReleases(
     existingPreferredProvider: existingPreferredProvider,
     existingPreferredReleaseGroup: existingPreferredReleaseGroup,
     preferredAudio: preferredAudio,
+    preferredAudioLanguage: preferredAudioLanguage,
     rankingPreference: rankingPreference,
     preferredQualityHeight: preferredQualityHeight,
   );
@@ -557,7 +602,57 @@ class ResolveEpisodeScreen extends ConsumerStatefulWidget {
       _ResolveEpisodeScreenState();
 }
 
+// Each input record holds the source snapshots and the settings that actually
+// affect its projection. Web progress alone should never re-rank torrents.
+class _PickerMemo<T extends Object> {
+  Object? _inputs;
+  T? _value;
+
+  T read(Object inputs, T Function() compute) {
+    final value = _value;
+    if (_inputs == inputs && value != null) return value;
+    final next = compute();
+    _inputs = inputs;
+    return _value = next;
+  }
+}
+
+class _PickerRows<T> {
+  _PickerRows(this.items, String Function(T) rowIdentity)
+    : keys = [for (final item in items) ValueKey(rowIdentity(item))] {
+    for (var index = 0; index < keys.length; index++) {
+      _indices.putIfAbsent(keys[index], () => index);
+    }
+  }
+
+  final List<T> items;
+  final List<ValueKey<String>> keys;
+  final Map<Key, int> _indices = {};
+
+  int? indexOf(Key key) => _indices[key];
+}
+
+typedef _TorrentPickerResults = ({
+  _PickerRows<ReleaseCandidate> rows,
+  List<DebridAccountHistoryItem> matchedHistory,
+  List<DebridAccountHistoryItem> visibleHistory,
+  Set<String> accountHashes,
+});
+
+enum _ManualRecoverySource { torrent, web }
+
+enum _PickerFilterChange { audio, quality, size, reset }
+
+typedef _EmptyPickerHint = ({
+  String message,
+  String label,
+  VoidCallback onPressed,
+});
+
 class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
+  final _hasTorrentForEpisode = _PickerMemo<bool>();
+  final _torrentPickerResults = _PickerMemo<_TorrentPickerResults>();
+  final _webPickerRows = _PickerMemo<_PickerRows<WebStreamResult>>();
   final _magnetController = TextEditingController();
   final _streamSearchController = TextEditingController();
   final _streamSearchFocusNode = FocusNode(debugLabel: 'stream-picker.search');
@@ -589,6 +684,15 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
   int _downloadedAssetRefreshGeneration = 0;
   Set<DebridService> _connectedServices = const {};
   DebridService _debridService = DebridService.realDebrid;
+  List<DebridAccountHistoryItem> _accountHistory = const [];
+  bool _accountHistoryLoading = false;
+  bool _accountHistoryFullLoaded = false;
+  String? _accountHistoryError;
+  String? _accountHistoryAccountDigest;
+  bool _cachedMatchMenuOpening = false;
+  bool _showAccountHistory = false;
+  int _accountHistoryGeneration = 0;
+  CancelToken? _accountHistoryCancelToken;
   _StreamLanguageFilter _languageFilter = _StreamLanguageFilter.dub;
   bool _languageFilterSelectedInPicker = false;
   _StreamQualityFilter _qualityFilter = _StreamQualityFilter.any;
@@ -604,7 +708,13 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
   int _resolveAttempt = 0;
   int _libraryResolveAttempt = 0;
   final Set<String> _failedResolveHashes = {};
+  Set<String> _episodeRejectedHashes = const {};
   final Set<String> _failedAutoplayWebStreams = {};
+  final _failedManualTorrents = <String>{};
+  final _failedManualWeb = <String>{};
+  _ManualRecoverySource? _manualRecoverySource;
+  DirectTorrentStorageException? _torrentStorageFailure;
+  int? _smallerTorrentLimit;
   final Set<String> _failedAutoPickLibrarySources = {};
   DateTime? _automaticResolveDeadline;
   bool _autoPlayStarted = false;
@@ -624,15 +734,19 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
   bool _autoplayManualFallback = false;
   bool _returningFromResolver = false;
   bool _watchPartyDifferentSourceNotified = false;
-  bool _directTorrentSupported = false;
+  DirectTorrentCapability _torrentCapability =
+      const DirectTorrentCapability.unsupported();
+  bool get _directTorrentSupported => _torrentCapability.supported;
   bool _preparingDownload = false;
   bool _retryingWebProviders = false;
   Timer? _preferredWebWaitTimer;
   Timer? _autoPickDeadlineTimer;
+  Timer? _webPickerRebuildTimer;
 
   static const _maxAutomaticResolveCandidates = 8;
   static const _automaticResolveTimeBudget = Duration(seconds: 45);
   static const _preferredWebProviderWaitBudget = Duration(seconds: 12);
+  static const _webPickerRebuildInterval = Duration(milliseconds: 120);
 
   bool get _hasDebrid =>
       ref.read(settingsPreferencesProvider).debridStreamsEnabled &&
@@ -788,6 +902,12 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
     seriesPreferenceSet: _seriesPreferences.audioPreferenceSet,
   );
 
+  String get _preferredTorrentLanguage => preferredTorrentAudioLanguage(
+    globalLanguage: _streamPreferences.preferredAudioLanguage,
+    seriesLanguage: _seriesPreferences.audioLanguage,
+    seriesPreferenceSet: _seriesPreferences.audioPreferenceSet,
+  );
+
   bool get _offlineDownloadsEnabled =>
       ref.read(settingsPreferencesProvider).offlineDownloadsEnabled;
 
@@ -802,16 +922,33 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
     if (_languageFilterSelectedInPicker || !_webSearchEnabled) {
       return _languageFilter;
     }
-    final hasTorrentForEpisode = _releases.any(
-      (release) =>
-          releaseCodecIsPlayableOnDevice(release, device: _deviceProfile) &&
-          _releaseMatchesEpisodeIdentity(release),
-    );
     // A Web-only search opens on All regardless of the preferred audio mode.
-    // Sub and Dub are torrent filters; Web providers do not reliably label
-    // every stream's available tracks.
-    if (!_canPlayTorrentReleases ||
-        (_debridSearchFinished && !hasTorrentForEpisode)) {
+    // Keep unreported Web audio visible initially. Once a viewer chooses Sub
+    // or Dub, both torrent and Web results use their actual audio metadata.
+    if (!_canPlayTorrentReleases) {
+      return _StreamLanguageFilter.all;
+    }
+    if (_debridSearchFinished &&
+        !_hasTorrentForEpisode.read(
+          (
+            widget.episode,
+            _releases,
+            _deviceProfile,
+            _accountHistory,
+            _debridService,
+            _episodeRejectedHashes,
+          ),
+          () =>
+              _releases.any(
+                (release) =>
+                    releaseCodecIsPlayableOnDevice(
+                      release,
+                      device: _deviceProfile,
+                    ) &&
+                    _releaseMatchesEpisodeIdentity(release),
+              ) ||
+              _accountHistory.any(_historyItemMatchesEpisode),
+        )) {
       return _StreamLanguageFilter.all;
     }
     return _languageFilter;
@@ -895,7 +1032,7 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
     return asset;
   }
 
-  Future<void> _initialize() async {
+  Future<void> _initialize({bool refreshSources = false}) async {
     await Future.wait([
       ref.read(userTorrentSourcesControllerProvider.notifier).load(),
       ref.read(settingsPreferencesProvider.notifier).load(),
@@ -918,9 +1055,12 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
       readSeriesPreferences(
         widget.episode.anilistMediaId,
       ).catchError((_) => const SeriesPlaybackPreferences()),
-      readDirectTorrentCapability().catchError(
-        (_) => const DirectTorrentCapability.unsupported(),
-      ),
+      if (globalPreferences.directTorrentStreamingEnabled)
+        readDirectTorrentCapability().catchError(
+          (_) => const DirectTorrentCapability.unsupported(),
+        )
+      else
+        Future.value(const DirectTorrentCapability.unsupported()),
     ]);
     final tokens = [
       for (var index = 0; index < services.length; index++)
@@ -954,7 +1094,7 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
       _deviceProfile = profile;
       _failureCounts = failures;
       _seriesPreferences = preferences;
-      _directTorrentSupported = directTorrentCapability.supported;
+      _torrentCapability = directTorrentCapability;
       _autoPickEnabledForOpen = globalPreferences.autoPickSourceEnabled;
       // The global choice is authoritative for automatic next-episode
       // playback. Previously every series started with its own default and a
@@ -981,6 +1121,7 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
       _sortMode = _pickerSortMode(globalPreferences.debridStreamSort);
       _allowBatchStreams = preferences.allowBatchStreams;
     });
+    if (connected.isNotEmpty) unawaited(_loadAccountHistory());
     final downloadedAsset = await _refreshDownloadedAsset();
     if (!mounted) return;
     if (downloadedAsset != null &&
@@ -988,7 +1129,7 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
       await _openDownloadedSource(downloadedAsset);
       return;
     }
-    await _loadConfiguredReleases();
+    await _loadConfiguredReleases(refreshWeb: refreshSources);
   }
 
   Future<String?> _usableToken(
@@ -1008,8 +1149,42 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
     await context.push(route);
     if (!mounted) return;
     setState(() => _loadingAccount = true);
-    await _initialize();
+    // Do not replay the cached empty search after a source was added/enabled.
+    await _initialize(refreshSources: true);
   }
+
+  Future<void> _checkPlaybackSetup() async {
+    final route = await showPlaybackSetupCheck(
+      context,
+      webObservation: !_webSearchEnabled
+          ? null
+          : _webStreams.isNotEmpty
+          ? WebSetupObservation.returnedStreams
+          : _hasFailedWebProviders
+          ? WebSetupObservation.failedProviders
+          : !_webSearchFinished
+          ? null
+          : _webProvidersTotal == 0
+          ? WebSetupObservation.noProviders
+          : WebSetupObservation.noMatch,
+      directSupported: _directTorrentSupported,
+    );
+    if (route != null && mounted) await _openSourceSettings(route);
+  }
+
+  Widget _withSetupCheck(Widget action) => Wrap(
+    alignment: WrapAlignment.center,
+    spacing: 12,
+    runSpacing: 12,
+    children: [
+      action,
+      _ActionButton(
+        label: 'Check my setup',
+        icon: Icons.fact_check_outlined,
+        onPressed: _checkPlaybackSetup,
+      ),
+    ],
+  );
 
   Future<void> _loadConfiguredReleases({bool refreshWeb = false}) async {
     if (_loadingReleases) return;
@@ -1023,8 +1198,32 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
     final librarySourceService = ref.read(libraryEpisodeSourceServiceProvider);
     final shouldSearchDebrid = source != null && _canPlayTorrentReleases;
     final shouldSearchLibrary = librarySourceService.hasConnectedServer;
+    if (widget.watchPartyFollow) {
+      unawaited(
+        TetoTvDatabase.instance.recordDiagnosticEvent(
+          category: 'stream-search',
+          message: 'Watch Party local source readiness',
+          details: <String, Object?>{
+            'phase': 'start',
+            'kind': widget.episode.format?.toUpperCase() == 'MOVIE'
+                ? 'movie'
+                : 'episode',
+            'status': shouldSearchDebrid
+                ? 'torrent_search_started'
+                : 'torrent_search_skipped',
+            'reason_code': source == null
+                ? 'no_torrent_source_configured'
+                : !_canPlayTorrentReleases
+                ? 'no_usable_torrent_playback'
+                : 'ready',
+            'watch_party_active': true,
+          },
+        ),
+      );
+    }
     var debridSearchFinished = !shouldSearchDebrid;
     final generation = ++_releaseSearchGeneration;
+    _cancelWebPickerRebuild();
     setState(() {
       _loadingReleases = true;
       // A full refresh supersedes any selective retry. Its finally block may
@@ -1060,6 +1259,12 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
       _automaticResolveDeadline = null;
       _autoPickNotice = null;
       _failedResolveHashes.clear();
+      _failedManualTorrents.clear();
+      _failedManualWeb.clear();
+      _manualRecoverySource = null;
+      _torrentStorageFailure = null;
+      _smallerTorrentLimit = null;
+      _episodeRejectedHashes = const {};
       _failedAutoplayWebStreams.clear();
       _failedAutoPickLibrarySources.clear();
     });
@@ -1145,6 +1350,22 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
               _debridSearchFinished = true;
             }
           });
+          if (progress.isComplete && widget.watchPartyFollow) {
+            unawaited(
+              TetoTvDatabase.instance.recordDiagnosticEvent(
+                category: 'stream-search',
+                message: 'Watch Party torrent search completed',
+                details: <String, Object?>{
+                  'phase': 'final',
+                  'status': _releases.isEmpty ? 'no_results' : 'results',
+                  'state': <Map<String, Object>>[
+                    {'kind': 'releases', 'count': _releases.length},
+                    {'kind': 'failed_addons', 'count': _releaseFailures.length},
+                  ],
+                },
+              ),
+            );
+          }
           finishVisibleSearchIfReady();
           _tryStartAutoPlay(
             generation: generation,
@@ -1174,18 +1395,7 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
                   refresh: refreshWeb,
                 )) {
           if (!mounted || generation != _releaseSearchGeneration) return;
-          setState(() {
-            _webStreams = progress.aggregation.streams;
-            _webFailures = progress.aggregation.failures;
-            _webProvidersCompleted = progress.completedProviders;
-            _webProvidersTotal = progress.totalProviders;
-            _webDiagnosticSessionId = progress.diagnosticSessionId;
-            _pendingWebProviders = progress.pendingProviderNames;
-            if (progress.isForegroundComplete) {
-              _webForegroundSearchFinished = true;
-            }
-            if (progress.isComplete) _webSearchFinished = true;
-          });
+          _acceptWebSearchProgress(progress, generation: generation);
           if (progress.isComplete) {
             _recordWebProviderVisibilityDiagnostic(phase: 'final');
           }
@@ -1207,8 +1417,12 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
         });
       } finally {
         if (mounted && generation == _releaseSearchGeneration) {
+          final completionChanged = !_webSearchFinished;
           _webSearchFinished = true;
           _webForegroundSearchFinished = true;
+          if (completionChanged || _webPickerRebuildTimer != null) {
+            _scheduleWebPickerRebuild(generation, immediate: true);
+          }
           finishVisibleSearchIfReady();
           _tryStartAutoPlay(
             generation: generation,
@@ -1288,6 +1502,58 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
     }
   }
 
+  void _acceptWebSearchProgress(
+    WebStreamSearchProgress progress, {
+    required int generation,
+    bool isRetry = false,
+  }) {
+    final firstResults =
+        _webStreams.isEmpty && progress.aggregation.streams.isNotEmpty;
+    final foregroundFinished =
+        !isRetry &&
+        !_webForegroundSearchFinished &&
+        progress.isForegroundComplete;
+    // Resolution, diagnostics and autoplay see all results immediately. Only
+    // the redraw can wait, so nearby provider completions share a frame.
+    _webStreams = progress.aggregation.streams;
+    _webFailures = progress.aggregation.failures;
+    _webProvidersCompleted = progress.completedProviders;
+    _webProvidersTotal = progress.totalProviders;
+    _webDiagnosticSessionId = progress.diagnosticSessionId;
+    _pendingWebProviders = progress.pendingProviderNames;
+    if (isRetry) {
+      if (_webStreams.isNotEmpty) _error = null;
+    } else {
+      if (progress.isForegroundComplete) _webForegroundSearchFinished = true;
+      if (progress.isComplete) _webSearchFinished = true;
+    }
+    _scheduleWebPickerRebuild(
+      generation,
+      immediate: firstResults || foregroundFinished || progress.isComplete,
+    );
+  }
+
+  void _cancelWebPickerRebuild() {
+    _webPickerRebuildTimer?.cancel();
+    _webPickerRebuildTimer = null;
+  }
+
+  void _scheduleWebPickerRebuild(int generation, {required bool immediate}) {
+    if (immediate) {
+      _cancelWebPickerRebuild();
+      setState(() {});
+      return;
+    }
+    // A throttle, not a debounce: ongoing discovery cannot postpone progress
+    // indefinitely by repeatedly resetting the timer.
+    _webPickerRebuildTimer ??= Timer(_webPickerRebuildInterval, () {
+      _webPickerRebuildTimer = null;
+      if (mounted && generation == _releaseSearchGeneration) {
+        setState(() {});
+      }
+    });
+  }
+
   Future<void> _retryFailedWebProviders() async {
     if (_retryingWebProviders || !_webSearchFinished) return;
     final providerIds = _retryableWebProviderIds;
@@ -1303,15 +1569,11 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
               .retryProvidersIncrementally(widget.episode, providerIds)) {
         if (!mounted || generation != _releaseSearchGeneration) return;
         receivedProgress = true;
-        setState(() {
-          _webStreams = progress.aggregation.streams;
-          _webFailures = progress.aggregation.failures;
-          _webProvidersCompleted = progress.completedProviders;
-          _webProvidersTotal = progress.totalProviders;
-          _webDiagnosticSessionId = progress.diagnosticSessionId;
-          _pendingWebProviders = progress.pendingProviderNames;
-          if (_webStreams.isNotEmpty) _error = null;
-        });
+        _acceptWebSearchProgress(
+          progress,
+          generation: generation,
+          isRetry: true,
+        );
       }
       if (mounted && generation == _releaseSearchGeneration) {
         _recordWebProviderVisibilityDiagnostic(phase: 'retry_final');
@@ -1321,7 +1583,316 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
       if (!receivedProgress) setState(() => _webFailures = previousFailures);
     } finally {
       if (mounted && generation == _releaseSearchGeneration) {
+        _cancelWebPickerRebuild();
         setState(() => _retryingWebProviders = false);
+      }
+    }
+  }
+
+  Future<void> _loadAccountHistory({bool full = false}) async {
+    final service = _debridService;
+    final generation = ++_accountHistoryGeneration;
+    _accountHistoryCancelToken?.cancel('Account history superseded');
+    final cancelToken = CancelToken();
+    _accountHistoryCancelToken = cancelToken;
+    if (!mounted || !_connectedServices.contains(service)) return;
+    setState(() {
+      _accountHistoryLoading = true;
+      _accountHistoryError = null;
+      if (!full) {
+        _accountHistory = const [];
+        _accountHistoryAccountDigest = null;
+        _accountHistoryFullLoaded = false;
+      }
+    });
+    try {
+      final token = await ref
+          .read(debridTokenServiceProvider)
+          .accessToken(service);
+      if (token == null || token.isEmpty) {
+        throw StateError(
+          'Reconnect $service in Accounts to view your downloads.',
+        );
+      }
+      final history = ref.read(debridAccountHistoryProvider);
+      final accountDigest = await downloadAccountDigest(
+        ref.read(secureStorageProvider),
+        service,
+        token,
+      );
+      final items = full
+          ? await history.listAll(service, token, cancelToken: cancelToken)
+          : await history.list(service, token, cancelToken: cancelToken);
+      if (!mounted || generation != _accountHistoryGeneration) return;
+      setState(() {
+        _accountHistory = items;
+        _accountHistoryAccountDigest = accountDigest;
+        _accountHistoryFullLoaded = full;
+      });
+    } catch (_) {
+      if (!mounted || generation != _accountHistoryGeneration) return;
+      setState(
+        () => _accountHistoryError =
+            'Could not load your ${service.displayName} downloads. Try refreshing.',
+      );
+    } finally {
+      if (mounted && generation == _accountHistoryGeneration) {
+        setState(() => _accountHistoryLoading = false);
+      }
+    }
+  }
+
+  bool _historyItemMatchesEpisode(DebridAccountHistoryItem item) {
+    if (!item.ready || item.service != _debridService) return false;
+    final assessment = assessReleaseEpisodeIdentity(widget.episode, item.name);
+    if (assessment.isMismatch ||
+        _episodeRejectedHashes.contains(item.hash?.toLowerCase())) {
+      return false;
+    }
+    if (item.hash != null &&
+        _releases.any(
+          (release) =>
+              release.infoHash.toLowerCase() == item.hash!.toLowerCase() &&
+              _releaseMatchesEpisodeIdentity(release),
+        )) {
+      return true;
+    }
+    if (assessment.isMatch &&
+        torrentRequestedSeason(widget.episode, item.name) !=
+            catalogSeasonNumber(widget.episode)) {
+      return true; // Compact chapter numbering with a matching series stem.
+    }
+    String normalize(String value) =>
+        value.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), ' ').trim();
+    final name = normalize(item.name);
+    final aliases = <String?>[
+      widget.episode.title,
+      widget.episode.titleEnglish,
+      widget.episode.titleRomaji,
+      widget.episode.titleNative,
+      ...widget.episode.alternativeTitles,
+    ];
+    if (!aliases.any((value) {
+      final alias = normalize(value ?? '');
+      final rawAlias = (value ?? '').trim().toLowerCase();
+      return (alias.length >= 4 && name.contains(alias)) ||
+          (rawAlias.length >= 2 && item.name.toLowerCase().contains(rawAlias));
+    })) {
+      return false;
+    }
+    return true;
+  }
+
+  Future<bool> _openCachedMatchMenu(
+    DebridAccountHistoryItem item, {
+    bool onlyIfSaved = false,
+  }) async {
+    if (_cachedMatchMenuOpening || _resolving) return true;
+    if (!item.ready) {
+      setState(() => _error = 'This download is not ready to watch yet.');
+      return true;
+    }
+    _cachedMatchMenuOpening = true;
+    try {
+      final token = await ref
+          .read(debridTokenServiceProvider)
+          .accessToken(item.service)
+          .timeout(const Duration(seconds: 20));
+      if (!mounted) return true;
+      if (token == null) throw StateError('Account unavailable');
+      final digest = await downloadAccountDigest(
+        ref.read(secureStorageProvider),
+        item.service,
+        token,
+      );
+      if (!mounted) return true;
+      if (digest != _accountHistoryAccountDigest ||
+          item.service != _debridService) {
+        throw StateError('Account changed');
+      }
+      final entry = DebridDownloadEntry(item, digest);
+      if (onlyIfSaved) {
+        final profile =
+            (await ref.read(localProfileServiceProvider).snapshot())
+                .activeProfileId ??
+            'tracker';
+        if (!mounted) return true;
+        if (!await ref
+            .read(downloadMatchStoreProvider)
+            .hasItemChoices(profile, entry.itemKey)) {
+          return false;
+        }
+      }
+      if (!mounted) return true;
+      await openDebridDownload(
+        context,
+        ref,
+        entry,
+        requireDownloadsEnabled: false,
+      );
+      return true;
+    } catch (_) {
+      if (mounted) {
+        setState(
+          () => _error =
+              'Could not open this account file. Refresh your downloads or reconnect the service, then try again.',
+        );
+      }
+      return true;
+    } finally {
+      _cachedMatchMenuOpening = false;
+    }
+  }
+
+  Future<void> _resolveAccountHistoryItem(DebridAccountHistoryItem item) async {
+    if (_resolving || _cachedMatchMenuOpening) return;
+    if (!item.ready) {
+      setState(() => _error = 'This download is not ready to watch yet.');
+      return;
+    }
+    // Explicit choices made here or in Downloads take precedence over the
+    // current show's filename heuristic, including a persisted unmatch.
+    if (await _openCachedMatchMenu(item, onlyIfSaved: true) || !mounted) return;
+    if (!_historyItemMatchesEpisode(item)) {
+      await _openManualAccountDownload(item);
+      return;
+    }
+    final attempt = ++_resolveAttempt;
+    setState(() {
+      _resolving = true;
+      _status = 'Opening your ${item.service.displayName} download…';
+      _error = null;
+    });
+    try {
+      final token = await ref
+          .read(debridTokenServiceProvider)
+          .accessToken(item.service);
+      if (token == null || token.isEmpty) {
+        throw StateError('Reconnect ${item.service.displayName} in Accounts.');
+      }
+      final ready = await ref
+          .read(debridAccountHistoryProvider)
+          .resolve(item, token, widget.episode);
+      if (!mounted || attempt != _resolveAttempt) return;
+      final selected = item.release;
+      _prepareExactWatchPartySourceHandoff(selected);
+      context.pushReplacement(
+        Uri(
+          path: '/player',
+          queryParameters: {
+            'source': ready.uri.toString(),
+            'title': widget.episode.playbackDisplayTitle(
+              ref.read(titleLanguagePreferenceProvider),
+            ),
+            'anilistId': '${widget.episode.anilistMediaId}',
+            if (widget.episode.malMediaId != null)
+              'malId': '${widget.episode.malMediaId}',
+            'episode': '${widget.episode.episode}',
+            'watchPartyTargetSourceKey': ?_hostSourceKey,
+            'debrid': item.service.slug,
+          },
+        ).toString(),
+        extra: PlaybackLaunch(
+          stream: ready,
+          episode: widget.episode,
+          selectedRelease: selected,
+          requestedAudio: _requestedAudioFromFilter,
+        ),
+      );
+    } catch (error) {
+      if (mounted && attempt == _resolveAttempt) {
+        if (error is EpisodeIdentityMismatchException && _showAccountHistory) {
+          await _openManualAccountDownload(item);
+          return;
+        }
+        setState(
+          () => _error = error is EpisodeIdentityMismatchException
+              ? error.toString()
+              : 'Could not open this account download. Try another item or refresh.',
+        );
+      }
+    } finally {
+      if (mounted && attempt == _resolveAttempt) {
+        setState(() => _resolving = false);
+      }
+    }
+  }
+
+  Future<void> _openManualAccountDownload(DebridAccountHistoryItem item) async {
+    final attempt = ++_resolveAttempt;
+    setState(() {
+      _resolving = true;
+      _status = 'Loading video files from your download…';
+      _error = null;
+    });
+    try {
+      final token = await ref
+          .read(debridTokenServiceProvider)
+          .accessToken(item.service);
+      if (token == null || token.isEmpty) {
+        throw StateError('Reconnect the account before opening this download.');
+      }
+      if (!mounted || attempt != _resolveAttempt) return;
+      final files = await ref
+          .read(debridAccountHistoryProvider)
+          .videoFiles(item, token);
+      if (!mounted || attempt != _resolveAttempt) return;
+      if (files.isEmpty) {
+        setState(
+          () => _error =
+              'No ready-to-watch video files were found in this download.',
+        );
+        return;
+      }
+      final selected = await showTetoDialog<DebridAccountVideoFile>(
+        context: context,
+        builder: (_) =>
+            CachedDownloadFileDialog(downloadName: item.name, files: files),
+      );
+      if (selected == null || !mounted || attempt != _resolveAttempt) return;
+      setState(() => _status = 'Opening the video file you selected…');
+      final ready = await selected.open();
+      if (!mounted || attempt != _resolveAttempt) {
+        await ready.playbackLease?.close();
+        return;
+      }
+      // An explicit file choice is not evidence for the current catalog show.
+      // Reuse the isolated player route: no anime tracking, checkpoints, skip
+      // timing, auto-next, or automatic switching to another show's stream.
+      final key = 'account:${item.service.slug}:${item.id}:${selected.id}';
+      final title = selected.name.replaceAll('\\', '/').split('/').last;
+      final result = await _openLibraryPlayer(
+        LibraryPlaybackRequest(
+          source: ready.uri,
+          title: title,
+          releaseName: item.name,
+          streamLabel: title,
+          sourceProviderId: 'account-${item.service.slug}',
+          sourceProviderName: item.service.displayName,
+          checkpointKey: key,
+          timelineIdentity: key,
+          headers: ready.headers,
+          playbackLease: ready.playbackLease,
+          requestedAudio: _requestedAudioFromFilter,
+        ),
+        automatic: false,
+      );
+      if (mounted && attempt == _resolveAttempt && result?.failed == true) {
+        setState(
+          () => _error =
+              'This file could not play with your selected player. Try another player in Settings or choose a different file.',
+        );
+      }
+    } catch (_) {
+      if (mounted && attempt == _resolveAttempt) {
+        setState(
+          () => _error =
+              'Could not open this account file. Refresh your downloads or reconnect the service, then try again.',
+        );
+      }
+    } finally {
+      if (mounted && attempt == _resolveAttempt) {
+        setState(() => _resolving = false);
       }
     }
   }
@@ -1329,10 +1900,12 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
   Future<void> _resolve(
     ReleaseSource source, {
     required ReleaseCandidate selected,
+    bool userInitiated = false,
   }) async {
     if (_resolving) return;
     final attempt = ++_resolveAttempt;
     final useDirectTorrent = _useDirectTorrent;
+    final resolutionStartedAt = widget.clock();
     final requestedAudio = _requestedAudioFromFilter;
     setState(() {
       _resolving = true;
@@ -1343,6 +1916,8 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
                 'release…';
       _error = null;
       _lastAttemptedRelease = selected;
+      _manualRecoverySource = null;
+      _torrentStorageFailure = null;
     });
     try {
       late final StreamResolver resolver;
@@ -1432,7 +2007,10 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
             };
             final alternatives = state.isDirectTorrent
                 ? const <ReleaseCandidate>[]
-                : (_releases
+                : (_filteredAndSortedReleases(
+                        _releases,
+                        ignoreOptionalFilters: true,
+                      )
                       .where(
                         (item) => seenAlternativeHashes.add(
                           item.infoHash.toLowerCase(),
@@ -1454,6 +2032,7 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
                         existingPreferredReleaseGroup:
                             _seriesPreferences.preferredReleaseGroup,
                         preferredAudio: _preferredAudio,
+                        preferredAudioLanguage: _preferredTorrentLanguage,
                         rankingPreference: _debridRanking,
                         preferredQualityHeight: releaseQualityHeight(selected),
                       );
@@ -1487,11 +2066,63 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
       }
     } catch (error, stackTrace) {
       if (mounted && attempt == _resolveAttempt) {
-        _failedResolveHashes.add(selected.infoHash.toLowerCase());
+        final hash = selected.infoHash.toLowerCase();
+        _failedResolveHashes.add(hash);
+        if (error is EpisodeIdentityMismatchException) {
+          _episodeRejectedHashes = {..._episodeRejectedHashes, hash};
+          _lastAttemptedRelease = null;
+        }
+        if (error is DirectTorrentMetadataTimeoutException) {
+          unawaited(
+            _recordDirectTorrentMetadataTimeout(
+              elapsed: widget.clock().difference(resolutionStartedAt),
+            ),
+          );
+        }
         if (error case final RealDebridException realDebridError) {
           unawaited(
             _recordRealDebridFailure(realDebridError, selected.sourceId),
           );
+        }
+        if (userInitiated) {
+          if (shouldRecordResolveCrashReport(error)) {
+            unawaited(
+              recordAnonymousHandledError(
+                area: AnonymousErrorArea.playback,
+                error: error,
+                stack: stackTrace,
+              ),
+            );
+          }
+          setState(() {
+            _failedManualTorrents.add(hash);
+            final terminal =
+                isTerminalDebridFailoverFailure(error) ||
+                error is DirectTorrentBusyException;
+            _torrentStorageFailure = error is DirectTorrentStorageException
+                ? error
+                : null;
+            _manualRecoverySource =
+                terminal || _torrentStorageFailure?.boundedBuffer == true
+                ? null
+                : _ManualRecoverySource.torrent;
+            _status = 'Could not resolve this episode';
+            _error = switch (error) {
+              EpisodeIdentityAmbiguousException() =>
+                'This source did not identify a single matching episode.',
+              EpisodeIdentityMismatchException() =>
+                'This source matched a different episode.',
+              TimeoutException() => 'This source took too long to respond.',
+              DebridCacheMissException() => debridCacheExhaustedMessage(
+                _debridService,
+                _failedManualTorrents.length,
+              ),
+              RealDebridException(canTryAnotherRelease: true) =>
+                _exhaustedReleaseMessage(_failedManualTorrents.length),
+              _ => error.toString().replaceFirst('Bad state: ', ''),
+            };
+          });
+          return;
         }
         int compareRecovery(ReleaseCandidate left, ReleaseCandidate right) =>
             compareAutoplayReleases(
@@ -1508,16 +2139,21 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
               existingPreferredReleaseGroup:
                   _seriesPreferences.preferredReleaseGroup,
               preferredAudio: _preferredAudio,
+              preferredAudioLanguage: _preferredTorrentLanguage,
               rankingPreference: _debridRanking,
               preferredQualityHeight: releaseQualityHeight(selected),
             );
         final manuallyRanked = _filteredAndSortedReleases(_releases)
           ..sort(compareRecovery);
-        final failOpen =
-            _releases
-                .where((item) => !manuallyRanked.contains(item))
-                .toList(growable: false)
-              ..sort(compareRecovery);
+        final failOpen = _languageFilterSelectedInPicker
+            ? const <ReleaseCandidate>[]
+            : (_filteredAndSortedReleases(
+                    _releases,
+                    ignoreOptionalFilters: true,
+                  )
+                  .where((item) => !manuallyRanked.contains(item))
+                  .toList(growable: false)
+                ..sort(compareRecovery));
         final recoveryPool = <ReleaseCandidate>[...manuallyRanked, ...failOpen];
         final next = recoveryPool
             .where(
@@ -1525,7 +2161,9 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
                   !_failedResolveHashes.contains(item.infoHash.toLowerCase()),
             )
             .firstOrNull;
-        final terminalProviderFailure = isTerminalDebridFailoverFailure(error);
+        final terminalProviderFailure =
+            isTerminalDebridFailoverFailure(error) ||
+            error is DirectTorrentBusyException;
         if (_autoPickActive && terminalProviderFailure) {
           // A provider-wide Debrid failure cannot be fixed by another torrent,
           // but an allowed Web candidate may still be usable.
@@ -1540,11 +2178,7 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
                 widget.clock().isBefore(_automaticResolveDeadline!));
         final automaticTier = _autoPickActive ? _autoPickCandidateTier() : null;
         final hasAutomaticCandidate = automaticTier == null
-            ? _releases.any(
-                    (item) => !_failedResolveHashes.contains(
-                      item.infoHash.toLowerCase(),
-                    ),
-                  ) ||
+            ? next != null ||
                   _webStreams.any(
                     (stream) => !_failedAutoplayWebStreams.contains(
                       _webStreamKey(stream),
@@ -1573,22 +2207,6 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
             () => _tryStartAutoPlay(
               generation: _releaseSearchGeneration,
               allowWebFallback: _debridSearchFinished,
-            ),
-          );
-          return;
-        }
-        if (!widget.episode.autoPlay &&
-            !_autoPickActive &&
-            !terminalProviderFailure &&
-            next != null &&
-            withinFailoverBudget) {
-          setState(() {
-            _resolving = false;
-            _status = 'That release failed. Trying another release…';
-          });
-          unawaited(
-            Future<void>.microtask(
-              () => _resolve(_SelectedReleaseSource(next), selected: next),
             ),
           );
           return;
@@ -1784,6 +2402,7 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
                 !_failedResolveHashes.contains(
                   release.infoHash.toLowerCase(),
                 ) &&
+                _releaseMatchesEpisodeIdentity(release) &&
                 matchesHostDescriptor(release),
           )
           .toList(growable: false);
@@ -1846,7 +2465,11 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
 
     if (releases.isEmpty && web.isEmpty) return false;
     if (releases.isEmpty) {
-      final webAudio = webStreamAudioPreferenceRank(web.first, _preferredAudio);
+      final webAudio = webStreamAudioPreferenceRank(
+        web.first,
+        _preferredAudio,
+        preferredLanguage: _preferredTorrentLanguage,
+      );
       if (_automaticDebridSearchPending &&
           !_preferredWebWaitExpired &&
           (priority == StreamSourcePriority.debridFirst || webAudio > 0)) {
@@ -1859,6 +2482,7 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
       final releaseAudio = releaseAudioPreferenceRank(
         releases.first,
         _preferredAudio,
+        preferredLanguage: _preferredTorrentLanguage,
       );
       if (_automaticWebSearchPending &&
           !_preferredWebWaitExpired &&
@@ -1876,8 +2500,13 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
       leftAudioRank: releaseAudioPreferenceRank(
         releases.first,
         _preferredAudio,
+        preferredLanguage: _preferredTorrentLanguage,
       ),
-      rightAudioRank: webStreamAudioPreferenceRank(web.first, _preferredAudio),
+      rightAudioRank: webStreamAudioPreferenceRank(
+        web.first,
+        _preferredAudio,
+        preferredLanguage: _preferredTorrentLanguage,
+      ),
     );
     if (sourceOrder <= 0) {
       _startAutoplayRelease(releases);
@@ -1912,28 +2541,65 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
   }
 
   _AutoplayCandidateTier _autoplayCandidateTier() {
-    final releases = !_autoplayDebridExhausted && _canPlayTorrentReleases
+    var releases = !_autoplayDebridExhausted && _canPlayTorrentReleases
         ? _autoplayReleaseCandidates(_releases)
               .where(
-                (release) => !_failedResolveHashes.contains(
-                  release.infoHash.toLowerCase(),
-                ),
+                (release) =>
+                    _releaseMatchesEpisodeIdentity(release) &&
+                    !_failedResolveHashes.contains(
+                      release.infoHash.toLowerCase(),
+                    ),
               )
               .toList(growable: false)
         : const <ReleaseCandidate>[];
-    final web = _webSearchEnabled
+    var web = _webSearchEnabled
         ? _autoplayWebCandidates(_webStreams)
         : const <WebStreamResult>[];
+    final languagePools = preferredAudioLanguagePools(
+      releases: releases,
+      webStreams: web,
+      preferredAudio: _preferredAudio,
+      preferredAudioLanguage: _preferredTorrentLanguage,
+    );
+    if (languagePools.isNotEmpty) {
+      releases = languagePools.first.releases;
+      web = languagePools.first.webStreams;
+      if (_preferredTorrentLanguage != 'auto' &&
+          _automaticDiscoveryPending &&
+          !_preferredWebWaitExpired &&
+          !releases.any(
+            (r) =>
+                releaseAudioPreferenceRank(
+                  r,
+                  _preferredAudio,
+                  preferredLanguage: _preferredTorrentLanguage,
+                ) ==
+                0,
+          ) &&
+          !web.any(
+            (s) =>
+                webStreamAudioPreferenceRank(
+                  s,
+                  _preferredAudio,
+                  preferredLanguage: _preferredTorrentLanguage,
+                ) ==
+                0,
+          )) {
+        return const _AutoplayCandidateTier(waiting: true);
+      }
+    }
     final strictReleases = releases
         .where(
-          (release) => automaticReleaseMatchesFilters(
-            release,
-            language: _languageFilter.name,
-            quality: _qualityFilter.name,
-            codec: _codecFilter.name,
-            hdr: _hdrFilter.name,
-            allowBatch: _allowBatchStreams,
-          ),
+          (release) =>
+              releasePlaybackFailureCount(release, _failureCounts) == 0 &&
+              automaticReleaseMatchesFilters(
+                release,
+                language: _languageFilter.name,
+                quality: _qualityFilter.name,
+                codec: _codecFilter.name,
+                hdr: _hdrFilter.name,
+                allowBatch: _allowBatchStreams,
+              ),
         )
         .toList(growable: false);
     final strictWeb = web
@@ -1963,7 +2629,7 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
   }
 
   _AutoplayCandidateTier _autoPickCandidateTier() {
-    final releases =
+    var releases =
         _automaticAllowsDebrid &&
             !_autoplayDebridExhausted &&
             _canPlayTorrentReleases
@@ -1971,7 +2637,7 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
             _releases.where(_autoPickReleaseAudioAllowed),
           )
         : const <ReleaseCandidate>[];
-    final web = _automaticAllowsWeb
+    var web = _automaticAllowsWeb
         ? _autoplayWebCandidates(
             _webStreams.where(_autoPickWebStreamAudioAllowed),
           )
@@ -2005,10 +2671,77 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
     final canWaitForHigherPriority =
         discoveryPending && !_preferredWebWaitExpired;
 
+    final configuredHeights = {
+      for (final quality in qualityPriority) ?quality.targetHeight,
+    };
+
+    final languagePools = preferredAudioLanguagePools(
+      releases: releases
+          .where((r) => configuredHeights.contains(releaseQualityHeight(r)))
+          .toList(),
+      webStreams: web
+          .where((s) => configuredHeights.contains(webStreamQualityHeight(s)))
+          .toList(),
+      preferredAudio: _preferredAudio,
+      preferredAudioLanguage: _preferredTorrentLanguage,
+    );
+    if (languagePools.isNotEmpty) {
+      releases = languagePools.first.releases;
+      web = languagePools.first.webStreams;
+      final hasLanguageMatch =
+          _preferredTorrentLanguage == 'auto' ||
+          releases.any(
+            (r) =>
+                releaseAudioPreferenceRank(
+                  r,
+                  _preferredAudio,
+                  preferredLanguage: _preferredTorrentLanguage,
+                ) ==
+                0,
+          ) ||
+          web.any(
+            (s) =>
+                webStreamAudioPreferenceRank(
+                  s,
+                  _preferredAudio,
+                  preferredLanguage: _preferredAudioLanguage,
+                ) ==
+                0,
+          );
+      if (!hasLanguageMatch &&
+          canWaitForHigherPriority &&
+          !libraryWasPromoted) {
+        return const _AutoplayCandidateTier(waiting: true);
+      }
+    }
+
+    // Quality/source priority applies among viable choices. A previously
+    // rejected format must not be reselected just because its label says 4K.
+    // Keep it as a bounded fail-open fallback if no healthy configured tier
+    // appears, rather than permanently hiding it from manual or auto playback.
+    final healthyReleases = releases
+        .where(
+          (release) =>
+              releasePlaybackFailureCount(release, _failureCounts) == 0,
+        )
+        .toList(growable: false);
+    final hasHealthyAlternative =
+        healthyReleases.any(
+          (release) =>
+              configuredHeights.contains(releaseQualityHeight(release)),
+        ) ||
+        web.any(
+          (stream) =>
+              configuredHeights.contains(webStreamQualityHeight(stream)),
+        );
+    final selectableReleases = hasHealthyAlternative || canWaitForHigherPriority
+        ? healthyReleases
+        : releases;
+
     for (final quality in qualityPriority) {
       final targetHeight = quality.targetHeight;
       if (targetHeight == null) continue;
-      final qualityReleases = releases
+      final qualityReleases = selectableReleases
           .where((release) => releaseQualityHeight(release) == targetHeight)
           .toList(growable: false);
       final qualityWeb = web
@@ -2184,6 +2917,7 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
       hdr: _hdrFilter.name,
       allowBatch: _allowBatchStreams,
       preferredAudio: _preferredAudio,
+      preferredAudioLanguage: _preferredTorrentLanguage,
       rankingPreference: _debridRanking,
       device: _deviceProfile,
       failureCounts: _failureCounts,
@@ -2207,13 +2941,24 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
     if (provider == null && sourceId == null) return const [];
     final ranked = _autoplayReleaseCandidates(input);
     if (ranked.isEmpty) return const [];
+    final minimumAudio = ranked
+        .map(
+          (release) => releaseAudioPreferenceRank(
+            release,
+            _preferredAudio,
+            preferredLanguage: _preferredTorrentLanguage,
+          ),
+        )
+        .reduce((left, right) => left < right ? left : right);
     final minimumSafety = ranked
         .map(
           (release) => automaticPlaybackSafetyScore(
             release,
             device: _deviceProfile,
-            previousFailures:
-                _failureCounts[release.infoHash.toLowerCase()] ?? 0,
+            previousFailures: releasePlaybackFailureCount(
+              release,
+              _failureCounts,
+            ),
           ),
         )
         .reduce((left, right) => left < right ? left : right);
@@ -2227,11 +2972,18 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
               automaticPlaybackSafetyScore(
                     release,
                     device: _deviceProfile,
-                    previousFailures:
-                        _failureCounts[release.infoHash.toLowerCase()] ?? 0,
+                    previousFailures: releasePlaybackFailureCount(
+                      release,
+                      _failureCounts,
+                    ),
                   ) ==
                   minimumSafety &&
-              releaseAudioPreferenceRank(release, _preferredAudio) == 0,
+              releaseAudioPreferenceRank(
+                    release,
+                    _preferredAudio,
+                    preferredLanguage: _preferredTorrentLanguage,
+                  ) ==
+                  minimumAudio,
         )
         .toList(growable: false);
     if (author == null) return identityMatches;
@@ -2268,32 +3020,45 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
     Iterable<WebStreamResult> input, {
     bool ignoreOptionalFilters = false,
   }) {
-    if (!ignoreOptionalFilters &&
-        _pickerLanguageFilter != _StreamLanguageFilter.all) {
-      return const <WebStreamResult>[];
-    }
+    final language = _pickerLanguageFilter;
+    final qualityPreference = _streamPreferences.webStreamQuality;
+    final preferredAudio = _preferredAudio;
     final result = input.where((stream) {
       if (!_webStreamMatchesEpisodeIdentity(stream)) return false;
-      final quality = (stream.quality ?? stream.title).toLowerCase();
       if (ignoreOptionalFilters) return true;
-      return switch (_qualityFilter) {
-        _StreamQualityFilter.any => true,
-        _StreamQualityFilter.p2160 =>
-          quality.contains('2160') || quality.contains('4k'),
-        _StreamQualityFilter.p1080 => quality.contains('1080'),
-        _StreamQualityFilter.p720 => quality.contains('720'),
-      };
+      return _matchesWebPickerOptions(stream, language);
     }).toList();
     result.sort(
       (left, right) => compareWebStreamCandidates(
         left,
         right,
-        quality: _streamPreferences.webStreamQuality,
-        preferredAudio: _preferredAudio,
+        quality: qualityPreference,
+        preferredAudio: preferredAudio,
         useAudioPreference: false,
       ),
     );
     return _providerFairManualWebStreams(result);
+  }
+
+  bool _matchesWebPickerOptions(
+    WebStreamResult stream,
+    _StreamLanguageFilter language, [
+    _PickerFilterChange? change,
+  ]) {
+    if (change == _PickerFilterChange.reset) return true;
+    if (change != _PickerFilterChange.audio &&
+        !webStreamMatchesAudioFilter(stream, language.name)) {
+      return false;
+    }
+    if (change == _PickerFilterChange.quality) return true;
+    final quality = (stream.quality ?? stream.title).toLowerCase();
+    return switch (_qualityFilter) {
+      _StreamQualityFilter.any => true,
+      _StreamQualityFilter.p2160 =>
+        quality.contains('2160') || quality.contains('4k'),
+      _StreamQualityFilter.p1080 => quality.contains('1080'),
+      _StreamQualityFilter.p720 => quality.contains('720'),
+    };
   }
 
   void _recordWebProviderVisibilityDiagnostic({required String phase}) {
@@ -2424,6 +3189,7 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
       provider: stream.providerName,
       isDubbed: stream.supportsDubAudio,
       audioIntent: releaseAudioIntentForWebStream(stream),
+      audioLanguages: stream.audioLanguages,
       hasSubtitles: stream.subtitleUri != null,
     );
   }
@@ -2469,11 +3235,8 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
       playbackLease: playbackLease,
       providerId: stream.providerId,
       providerName: '${stream.providerName} web stream',
-      providerEpisodeIdentity: ProviderEpisodeIdentity.fromFields(
-        episodeNumber: stream.matchedEpisodeNumber,
-        seasonNumber: stream.matchedSeasonNumber,
-        seriesTitle: stream.matchedSeriesTitle,
-      ),
+      providerEpisodeIdentity: stream.episodeIdentity,
+      episodeFileNameHint: stream.episodeFileNameHint,
     );
   }
 
@@ -2482,7 +3245,7 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
     required String details,
   }) async {
     if (!mounted) return false;
-    return await showDialog<bool>(
+    return await showTetoDialog<bool>(
           context: context,
           barrierDismissible: false,
           builder: (dialogContext) => AlertDialog(
@@ -2516,7 +3279,7 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
 
   Future<bool> _confirmDirectPeerDownload({bool debridFailed = false}) async {
     if (!mounted) return false;
-    return await showDialog<bool>(
+    return await showTetoDialog<bool>(
           context: context,
           barrierDismissible: false,
           builder: (dialogContext) => AlertDialog(
@@ -2673,12 +3436,12 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
           directPeerCapability: DirectPeerDownloadCapability(
             magnet: release.magnetUri,
             episode: widget.episode.episode,
-            season: catalogSeasonNumber(widget.episode),
+            season: torrentCandidateRequestedSeason(widget.episode, release),
             absoluteEpisode: absoluteEpisodeNumber(widget.episode),
             requestedSpecial: episodeReferenceIsSpecial(widget.episode),
             allowSeasonRelativeBare: torrentContainerScopesRequestedSeason(
               release.releaseName,
-              catalogSeasonNumber(widget.episode),
+              torrentCandidateRequestedSeason(widget.episode, release),
             ),
             requireNumberingSchemeEvidence:
                 episodeReferenceHasUnresolvedSequelNumbering(widget.episode),
@@ -3186,7 +3949,10 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
     final candidates = <WebStreamResult>[];
     for (final candidate in autoplayCandidates ?? [stream]) {
       final key = _webStreamKey(candidate);
-      if (_failedAutoplayWebStreams.contains(key) || !seen.add(key)) continue;
+      if ((automatic && _failedAutoplayWebStreams.contains(key)) ||
+          !seen.add(key)) {
+        continue;
+      }
       candidates.add(candidate);
       if (candidates.length >= availableBudget) break;
     }
@@ -3204,6 +3970,8 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
       _resolving = true;
       _status = 'Checking ${stream.providerName} stream…';
       _error = null;
+      _manualRecoverySource = null;
+      _torrentStorageFailure = null;
     });
     Object? lastError;
     for (final candidate in candidates) {
@@ -3351,6 +4119,8 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
         lastError = safeFailure;
         if (automatic) {
           _failedAutoplayWebStreams.add(_webStreamKey(candidate));
+        } else if (mounted && generation == _releaseSearchGeneration) {
+          _failedManualWeb.add(_webStreamKey(candidate));
         }
         if (shouldRecordResolveCrashReport(safeFailure)) {
           unawaited(
@@ -3472,9 +4242,16 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
         _autoPlayStarted = true;
       }
       _status = 'Stream check failed';
-      _error = (lastError ?? 'No playable web stream passed preflight.')
-          .toString()
-          .replaceFirst('FormatException: ', '');
+      if (!automatic) _manualRecoverySource = _ManualRecoverySource.web;
+      _error = switch (lastError) {
+        EpisodeIdentityMismatchException() =>
+          'This source matched a different episode.',
+        WebStreamPreflightFailure(reasonCode: 'timeout') =>
+          'This source took too long to respond.',
+        WebStreamPreflightFailure() =>
+          'This web source did not return a playable video.',
+        _ => 'No playable web stream passed preflight.',
+      };
     });
   }
 
@@ -3486,12 +4263,17 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
     }
     final source = _ManualReleaseSource(magnet);
     _beginResolveSequence();
-    _resolve(source, selected: source.candidate(widget.episode));
+    _resolve(
+      source,
+      selected: source.candidate(widget.episode),
+      userInitiated: true,
+    );
   }
 
   Future<void> _resolveCandidate(
     ReleaseCandidate candidate, {
     bool continueAutomaticSequence = false,
+    bool userInitiated = false,
   }) async {
     if (!_canPlayTorrentReleases) {
       await context.push('/settings/accounts');
@@ -3502,7 +4284,35 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
     if (!continueAutomaticSequence) _beginResolveSequence();
     await _rememberStreamSelection(candidate);
     if (!mounted) return;
-    await _resolve(_SelectedReleaseSource(candidate), selected: candidate);
+    await _resolve(
+      _SelectedReleaseSource(candidate),
+      selected: candidate,
+      userInitiated: userInitiated,
+    );
+  }
+
+  void _selectTorrentManually(ReleaseCandidate candidate) =>
+      unawaited(_resolveCandidate(candidate, userInitiated: true));
+
+  ReleaseCandidate? _nextManualTorrent(
+    List<ReleaseCandidate> visible, {
+    required DirectTorrentStorageException? storageFailure,
+    required int? smallerLimit,
+  }) {
+    final last = _lastAttemptedRelease;
+    final height = last == null ? null : releaseQualityHeight(last);
+    ReleaseCandidate? first;
+    for (final item in visible) {
+      if (_failedManualTorrents.contains(item.infoHash.toLowerCase())) continue;
+      if (storageFailure != null &&
+          (smallerLimit == null ||
+              !isWithinTorrentSizeLimit(item, smallerLimit))) {
+        continue;
+      }
+      if (height != null && releaseQualityHeight(item) == height) return item;
+      first ??= item;
+    }
+    return first;
   }
 
   void _beginResolveSequence() {
@@ -3540,6 +4350,27 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
     }
   }
 
+  Future<void> _recordDirectTorrentMetadataTimeout({
+    required Duration elapsed,
+  }) async {
+    try {
+      await TetoTvDatabase.instance.recordDiagnosticEvent(
+        category: 'direct-torrent-resolution',
+        severity: 'warning',
+        message: 'Direct torrent metadata unavailable',
+        details: {
+          'stage': 'metadata',
+          'reason': 'metadata_timeout',
+          'source_kind': 'direct_torrent',
+          'elapsed_ms': elapsed.inMilliseconds.clamp(0, 86400000),
+          'outcome': 'recoverable',
+        },
+      );
+    } catch (_) {
+      // A diagnostic write must not interrupt source failover or recovery.
+    }
+  }
+
   String _safeDiagnosticSourceId(String sourceId) {
     if (sourceId.contains('://')) return 'external-source';
     final withoutHashes = sourceId.replaceAll(
@@ -3555,22 +4386,40 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
     Iterable<ReleaseCandidate> releases, {
     bool ignoreOptionalFilters = false,
   }) {
+    final language = _pickerLanguageFilter;
+    final preferredAudio = _preferredAudio;
+    final preferredLanguage = _preferredTorrentLanguage;
     final filtered = releases.where((release) {
       return releaseCodecIsPlayableOnDevice(release, device: _deviceProfile) &&
           _releaseMatchesEpisodeIdentity(release) &&
-          releaseMatchesStreamFilters(
-            release,
-            language: ignoreOptionalFilters
-                ? 'all'
-                : _pickerLanguageFilter.name,
-            quality: ignoreOptionalFilters ? 'any' : _qualityFilter.name,
-            codec: ignoreOptionalFilters ? 'any' : _codecFilter.name,
-            hdr: ignoreOptionalFilters ? 'any' : _hdrFilter.name,
-            allowBatch: ignoreOptionalFilters || _allowBatchStreams,
-          );
+          (ignoreOptionalFilters ||
+              _matchesTorrentPickerOptions(release, language));
     }).toList();
-    filtered.sort(
-      (left, right) => compareStreamReleases(
+    final accountHashes = {
+      for (final item in _accountHistory)
+        if (item.ready && item.service == _debridService && item.hash != null)
+          item.hash!.toLowerCase(),
+    };
+    filtered.sort((left, right) {
+      if (preferredLanguage != 'auto') {
+        final language =
+            releaseAudioPreferenceRank(
+              left,
+              preferredAudio,
+              preferredLanguage: preferredLanguage,
+            ).compareTo(
+              releaseAudioPreferenceRank(
+                right,
+                preferredAudio,
+                preferredLanguage: preferredLanguage,
+              ),
+            );
+        if (language != 0) return language;
+      }
+      final leftOwned = accountHashes.contains(left.infoHash.toLowerCase());
+      final rightOwned = accountHashes.contains(right.infoHash.toLowerCase());
+      if (leftOwned != rightOwned) return leftOwned ? -1 : 1;
+      return compareStreamReleases(
         left,
         right,
         device: _deviceProfile,
@@ -3578,34 +4427,307 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
         sortMode: _sortMode.name,
         preferredProvider: _seriesPreferences.preferredReleaseProvider,
         preferredReleaseGroup: _seriesPreferences.preferredReleaseGroup,
-        preferredAudio: _preferredAudio,
+        preferredAudio: preferredAudio,
+        preferredAudioLanguage: preferredLanguage,
         rankingPreference: _debridRanking,
-      ),
-    );
+      );
+    });
     return filtered;
   }
 
+  bool _matchesTorrentPickerOptions(
+    ReleaseCandidate release,
+    _StreamLanguageFilter language, [
+    _PickerFilterChange? change,
+  ]) =>
+      change == _PickerFilterChange.reset ||
+      releaseMatchesStreamFilters(
+        release,
+        language: change == _PickerFilterChange.audio ? 'all' : language.name,
+        quality: change == _PickerFilterChange.quality
+            ? 'any'
+            : _qualityFilter.name,
+        codec: _codecFilter.name,
+        hdr: _hdrFilter.name,
+        allowBatch: _allowBatchStreams,
+      );
+
+  List<DebridAccountHistoryItem> _matchedAccountHistoryForPicker(
+    List<ReleaseCandidate> visibleReleases, {
+    _PickerFilterChange? change,
+  }) {
+    final visibleHashes = {
+      for (final release in visibleReleases) release.infoHash.toLowerCase(),
+    };
+    final filter =
+        change == _PickerFilterChange.audio ||
+            change == _PickerFilterChange.reset
+        ? _StreamLanguageFilter.all
+        : _pickerLanguageFilter;
+    return [
+          for (final item in _accountHistory)
+            if (_historyItemMatchesEpisode(item) &&
+                item.name.toLowerCase().contains(
+                  _streamSearchQuery.toLowerCase(),
+                ) &&
+                (item.hash == null ||
+                    !visibleHashes.contains(item.hash!.toLowerCase())))
+              item,
+        ]
+        .where((item) {
+          final matchingRelease = item.hash == null
+              ? null
+              : _releases
+                    .where(
+                      (release) =>
+                          release.infoHash.toLowerCase() ==
+                          item.hash!.toLowerCase(),
+                    )
+                    .firstOrNull;
+          final release = matchingRelease ?? item.release;
+          if (!releaseCodecIsPlayableOnDevice(
+            release,
+            device: _deviceProfile,
+          )) {
+            return false;
+          }
+          // A filename without a declared or recognizable audio mode belongs in
+          // All, never a guessed Sub/Dub bucket.
+          if (filter != _StreamLanguageFilter.all &&
+              release.audioIntent == ReleaseAudioIntent.unknown &&
+              releaseExplicitAudioPreference(release) == null &&
+              !releaseAdvertisesDualAudio(release)) {
+            return false;
+          }
+          return _matchesTorrentPickerOptions(release, filter, change);
+        })
+        .toList(growable: false);
+  }
+
   bool _releaseMatchesEpisodeIdentity(ReleaseCandidate release) =>
-      !assessEpisodeIdentityLabel(
-        label: release.releaseName,
-        requestedEpisode: widget.episode.episode,
-        requestedSeason: catalogSeasonNumber(widget.episode),
+      !_episodeRejectedHashes.contains(release.infoHash.toLowerCase()) &&
+      !assessReleaseCandidateEpisodeIdentity(
+        widget.episode,
+        release,
       ).isMismatch;
 
-  bool _webStreamMatchesEpisodeIdentity(WebStreamResult stream) {
-    final explicit = assessExplicitProviderEpisodeIdentity(
-      episode: widget.episode,
-      episodeNumber: stream.matchedEpisodeNumber,
-      seasonNumber: stream.matchedSeasonNumber,
-      seriesTitle: stream.matchedSeriesTitle,
-    );
-    if (explicit.isMatch) return true;
-    if (explicit.isMismatch) return false;
-    return !assessEpisodeIdentityLabel(
-      label: stream.title,
-      requestedEpisode: widget.episode.episode,
-      requestedSeason: catalogSeasonNumber(widget.episode),
-    ).isMismatch;
+  bool _webStreamMatchesEpisodeIdentity(WebStreamResult stream) =>
+      !assessEpisodeCandidate(
+        episode: widget.episode,
+        label: stream.title,
+        identity: stream.episodeIdentity,
+        fileNameHint: stream.episodeFileNameHint,
+      ).isMismatch;
+
+  _TorrentPickerResults _visibleTorrentResults(
+    _StreamLanguageFilter language,
+  ) => _torrentPickerResults.read(
+    (
+      widget.episode,
+      _releases,
+      _accountHistory,
+      _episodeRejectedHashes,
+      _debridService,
+      _deviceProfile,
+      _failureCounts,
+      _streamSearchQuery,
+      _smallerTorrentLimit,
+      _useDirectTorrent,
+      language,
+      _qualityFilter,
+      _codecFilter,
+      _hdrFilter,
+      _sortMode,
+      _allowBatchStreams,
+      _preferredAudio,
+      _preferredTorrentLanguage,
+      _seriesPreferences.preferredReleaseProvider,
+      _seriesPreferences.preferredReleaseGroup,
+    ),
+    () {
+      final releases = _filteredAndSortedReleases(_releases)
+          .where(
+            (release) =>
+                releaseMatchesLocalStreamSearch(release, _streamSearchQuery),
+          )
+          .where((release) {
+            final limit = _useDirectTorrent ? _smallerTorrentLimit : null;
+            return limit == null || isWithinTorrentSizeLimit(release, limit);
+          })
+          .toList(growable: false);
+      final query = _streamSearchQuery.toLowerCase();
+      return (
+        rows: _PickerRows(
+          releases,
+          (release) => 'debrid:${release.infoHash.toLowerCase()}',
+        ),
+        matchedHistory: _matchedAccountHistoryForPicker(releases),
+        visibleHistory: [
+          for (final item in _accountHistory)
+            if (item.service == _debridService &&
+                item.name.toLowerCase().contains(query))
+              item,
+        ],
+        accountHashes: {
+          for (final item in _accountHistory)
+            if (item.ready &&
+                item.service == _debridService &&
+                item.hash != null)
+              item.hash!.toLowerCase(),
+        },
+      );
+    },
+  );
+
+  _PickerRows<WebStreamResult> _visibleWebRows(
+    _StreamLanguageFilter language,
+  ) => _webPickerRows.read(
+    (
+      widget.episode,
+      _webStreams,
+      _streamSearchQuery,
+      language,
+      _qualityFilter,
+      _streamPreferences.webStreamQuality,
+      _preferredAudio,
+    ),
+    () => _PickerRows(
+      _filteredWebStreams(_webStreams)
+          .where(
+            (stream) => webStreamMatchesLocalSearch(stream, _streamSearchQuery),
+          )
+          .toList(growable: false),
+      (stream) => 'web:${_opaqueWebStreamIdentity(stream)}',
+    ),
+  );
+
+  _EmptyPickerHint? _describeEmptyPicker(
+    BuildContext context,
+    _StreamLanguageFilter language,
+  ) {
+    final sizeLimit = _useDirectTorrent ? _smallerTorrentLimit : null;
+    final hasAudio = language != _StreamLanguageFilter.all;
+    final hasQuality = _qualityFilter != _StreamQualityFilter.any;
+    final hasOther =
+        _codecFilter != _StreamCodecFilter.any ||
+        _hdrFilter != _StreamHdrFilter.any ||
+        !_allowBatchStreams;
+    if (!hasAudio && !hasQuality && sizeLimit == null && !hasOther) return null;
+
+    // Evaluate only for a settled, empty picker. Count rows without sorting
+    // or rehashing them, using the same safety and search gates as the picker.
+    final releases = _releases
+        .where(
+          (release) =>
+              releaseCodecIsPlayableOnDevice(release, device: _deviceProfile) &&
+              _releaseMatchesEpisodeIdentity(release) &&
+              releaseMatchesLocalStreamSearch(release, _streamSearchQuery),
+        )
+        .toList(growable: false);
+    final web = _webStreams
+        .where(
+          (stream) =>
+              _webStreamMatchesEpisodeIdentity(stream) &&
+              webStreamMatchesLocalSearch(stream, _streamSearchQuery),
+        )
+        .toList(growable: false);
+
+    for (final change in [
+      if (hasAudio) _PickerFilterChange.audio,
+      if (hasQuality) _PickerFilterChange.quality,
+      if (sizeLimit != null) _PickerFilterChange.size,
+      _PickerFilterChange.reset,
+    ]) {
+      final relaxSize =
+          change == _PickerFilterChange.size ||
+          change == _PickerFilterChange.reset;
+      final torrents = releases
+          .where(
+            (release) =>
+                _matchesTorrentPickerOptions(release, language, change) &&
+                (relaxSize ||
+                    sizeLimit == null ||
+                    isWithinTorrentSizeLimit(release, sizeLimit)),
+          )
+          .toList(growable: false);
+      final count =
+          torrents.length +
+          _matchedAccountHistoryForPicker(torrents, change: change).length +
+          web
+              .where(
+                (stream) => _matchesWebPickerOptions(stream, language, change),
+              )
+              .length;
+      if (count == 0) continue;
+      final audio = context.tr(
+        language == _StreamLanguageFilter.dub ? 'DUB' : 'SUB',
+      );
+      final quality = switch (_qualityFilter) {
+        _StreamQualityFilter.p2160 => '4K',
+        _StreamQualityFilter.p1080 => '1080p',
+        _StreamQualityFilter.p720 => '720p',
+        _StreamQualityFilter.any => '',
+      };
+      final message = switch (change) {
+        _PickerFilterChange.audio => context.tr(
+          'Sources matching the other filters: {count}. None match {audio}.',
+          {'count': count, 'audio': audio},
+        ),
+        _PickerFilterChange.quality => context.tr(
+          'Sources matching the other filters: {count}. None match {quality}.',
+          {'count': count, 'quality': quality},
+        ),
+        _PickerFilterChange.size => context.tr(
+          'No results have a known size within {size}. Sources without the limit: {count}.',
+          {'count': count, 'size': torrentStorageSizeLabel(sizeLimit!)},
+        ),
+        _PickerFilterChange.reset => context.tr(
+          'Sources hidden by the current filter combination: {count}.',
+          {'count': count},
+        ),
+      };
+      final label = switch (change) {
+        _PickerFilterChange.audio =>
+          count == 1
+              ? context.tr('Show 1 source')
+              : context.tr('Show all {count}', {'count': count}),
+        _PickerFilterChange.quality => context.tr('Show all qualities'),
+        _PickerFilterChange.size => context.tr('Remove size limit'),
+        _PickerFilterChange.reset => context.tr('Reset filters'),
+      };
+      return (
+        message: message,
+        label: label,
+        onPressed: () => _relaxPicker(change),
+      );
+    }
+    return null;
+  }
+
+  void _relaxPicker(_PickerFilterChange change) {
+    if (change == _PickerFilterChange.size) {
+      setState(() => _smallerTorrentLimit = null);
+      return;
+    }
+    _updatePicker(() {
+      switch (change) {
+        case _PickerFilterChange.audio:
+          _languageFilter = _StreamLanguageFilter.all;
+          _languageFilterSelectedInPicker = true;
+        case _PickerFilterChange.quality:
+          _qualityFilter = _StreamQualityFilter.any;
+        case _PickerFilterChange.reset:
+          _languageFilter = _StreamLanguageFilter.all;
+          _languageFilterSelectedInPicker = true;
+          _qualityFilter = _StreamQualityFilter.any;
+          _codecFilter = _StreamCodecFilter.any;
+          _hdrFilter = _StreamHdrFilter.any;
+          _allowBatchStreams = true;
+          _smallerTorrentLimit = null;
+        case _PickerFilterChange.size:
+          break;
+      }
+    });
   }
 
   Future<void> _rememberPickerPreferences() async {
@@ -3730,8 +4852,11 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
   @override
   void dispose() {
     _releaseSearchGeneration++;
+    _accountHistoryGeneration++;
+    _accountHistoryCancelToken?.cancel('Episode picker closed');
     _preferredWebWaitTimer?.cancel();
     _autoPickDeadlineTimer?.cancel();
+    _cancelWebPickerRebuild();
     _magnetController.dispose();
     _streamSearchController.dispose();
     _streamSearchFocusNode.dispose();
@@ -3773,39 +4898,24 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
 
   Widget _body(BuildContext context) {
     if (_loadingAccount) {
-      return CircularProgressIndicator(
-        color: context.appPalette.secondaryAccent,
-      );
+      return const TetoBrowseLoading();
     }
     if (_stableResolveShellVisible) {
       return SizedBox(
         key: const ValueKey('resolve-opening-shell'),
         width: 620,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.cloud_download_rounded,
-              size: 68,
-              color: context.appPalette.secondaryAccent,
+        child: TetoBrowseStatus(
+          icon: Icons.cloud_download_rounded,
+          title: _status,
+          message: 'Cached releases normally complete in a few seconds.',
+          actions: LinearProgressIndicator(
+            value: _progress <= 0 ? null : _progress,
+            minHeight: 6,
+            backgroundColor: context.appPalette.primaryText.withValues(
+              alpha: .12,
             ),
-            const SizedBox(height: 20),
-            Text(_status, style: Theme.of(context).textTheme.headlineSmall),
-            const SizedBox(height: 18),
-            LinearProgressIndicator(
-              value: _progress <= 0 ? null : _progress,
-              minHeight: 6,
-              backgroundColor: context.appPalette.primaryText.withValues(
-                alpha: .12,
-              ),
-              color: context.appPalette.accentBright,
-            ),
-            const SizedBox(height: 12),
-            Text(
-              context.tr("Cached releases normally complete in a few seconds."),
-              style: Theme.of(context).textTheme.bodyMedium,
-            ),
-          ],
+            color: context.appPalette.accentBright,
+          ),
         ),
       );
     }
@@ -3820,22 +4930,7 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
       return SizedBox(
         key: const ValueKey('resolve-search-shell'),
         width: 620,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            CircularProgressIndicator(
-              color: context.appPalette.secondaryAccent,
-            ),
-            const SizedBox(height: 22),
-            Text(_status, style: Theme.of(context).textTheme.headlineSmall),
-            const SizedBox(height: 8),
-            Text(
-              _sourceSearchStatus,
-              style: Theme.of(context).textTheme.bodyMedium,
-              textAlign: TextAlign.center,
-            ),
-          ],
-        ),
+        child: TetoBrowseLoading(title: _status, message: _sourceSearchStatus),
       );
     }
     // This must remain reactive while the picker is open. The master
@@ -3847,6 +4942,39 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
         _webSearchEnabled &&
         _webForegroundSearchFinished &&
         !_webSearchFinished;
+    // Only diagnose missing setup after discovery completes. A failed,
+    // blocked, or still-loading provider is not an unconfigured source.
+    final needsSourceSetup =
+        !_showManual &&
+        !_loadingReleases &&
+        _downloadedAsset == null &&
+        !_librarySearchEnabled &&
+        _releases.isEmpty &&
+        _webStreams.isEmpty &&
+        _librarySources.isEmpty &&
+        ref.watch(configuredReleaseSourceProvider) == null &&
+        _webSearchEnabled &&
+        _webSearchFinished &&
+        _webProvidersTotal == 0 &&
+        _webFailures.isEmpty;
+    if (needsSourceSetup) {
+      return _Message(
+        icon: Icons.add_link_rounded,
+        showSetupOptions: true,
+        title: StreamSourceSetupNotice.title,
+        body: widget.watchPartyFollow
+            ? '${context.tr(StreamSourceSetupNotice.message)} '
+                  '${context.tr('Each Watch Party device needs its own sources.')}'
+            : StreamSourceSetupNotice.message,
+        action: _withSetupCheck(
+          _ActionButton(
+            label: context.tr('Manage sources'),
+            icon: Icons.add_link_rounded,
+            onPressed: () => _openSourceSettings('/settings/marketplace'),
+          ),
+        ),
+      );
+    }
     final everyDiscoveredWebStreamFailed =
         _webStreams.isNotEmpty &&
         _webStreams.every(
@@ -3882,15 +5010,12 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
             : _error ??
                   'Automatic playback checked every available source. Try the '
                       'search again or go back to the episode page.',
-        action: Row(
-          mainAxisSize: MainAxisSize.min,
+        action: Wrap(
+          alignment: WrapAlignment.center,
+          spacing: 12,
+          runSpacing: 12,
           children: [
-            _ActionButton(
-              label: context.tr("Back"),
-              icon: Icons.arrow_back_rounded,
-              onPressed: _returnFromResolver,
-            ),
-            const SizedBox(width: 12),
+            TetoBackButton(onPressed: _returnFromResolver),
             if (widget.watchPartyFollow) ...[
               _ActionButton(
                 label: context.tr("Choose source"),
@@ -3900,7 +5025,6 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
                   _autoPlayStarted = false;
                 }),
               ),
-              const SizedBox(width: 12),
             ],
             _ActionButton(
               label: context.tr("Retry"),
@@ -3909,6 +5033,16 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
                 setState(() => _autoplayManualFallback = false);
                 _loadConfiguredReleases(refreshWeb: true);
               },
+            ),
+            _ActionButton(
+              label: context.tr('Manage sources'),
+              icon: Icons.settings_rounded,
+              onPressed: () => _openSourceSettings('/settings/marketplace'),
+            ),
+            _ActionButton(
+              label: 'Check my setup',
+              icon: Icons.fact_check_outlined,
+              onPressed: _checkPlaybackSetup,
             ),
           ],
         ),
@@ -3939,17 +5073,40 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
             webBackgroundSearchPending ||
             _webStreams.isNotEmpty ||
             _librarySources.isNotEmpty)) {
-      final filtered = _filteredAndSortedReleases(_releases)
-          .where(
-            (release) =>
-                releaseMatchesLocalStreamSearch(release, _streamSearchQuery),
-          )
-          .toList(growable: false);
-      final filteredWeb = _filteredWebStreams(_webStreams)
-          .where(
-            (stream) => webStreamMatchesLocalSearch(stream, _streamSearchQuery),
-          )
-          .toList(growable: false);
+      final language = _pickerLanguageFilter;
+      final torrents = _visibleTorrentResults(language);
+      final web = _visibleWebRows(language);
+      final storageFailure = _useDirectTorrent ? _torrentStorageFailure : null;
+      final smallerLimit = storageFailure == null
+          ? null
+          : smallerTorrentSizeLimit(
+              _torrentCapability,
+              storageFailure,
+              _lastAttemptedRelease,
+            );
+      final bufferTooSmall =
+          storageFailure?.boundedBuffer == true ||
+          (storageFailure != null &&
+              (_torrentCapability.minimumBufferBytes ?? 0) > 0);
+      final nextTorrent =
+          _manualRecoverySource == _ManualRecoverySource.torrent &&
+              !_showAccountHistory &&
+              !bufferTooSmall
+          ? _nextManualTorrent(
+              torrents.rows.items,
+              storageFailure: storageFailure,
+              smallerLimit: smallerLimit,
+            )
+          : null;
+      final nextWeb =
+          _manualRecoverySource == _ManualRecoverySource.web &&
+              !_showAccountHistory
+          ? web.items
+                .where(
+                  (item) => !_failedManualWeb.contains(_webStreamKey(item)),
+                )
+                .firstOrNull
+          : null;
       final filteredLibrary = _librarySources
           .where(
             (source) =>
@@ -3966,14 +5123,27 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
           download,
         _ => null,
       };
+      final emptyHint =
+          !_showAccountHistory &&
+              !_loadingReleases &&
+              !_retryingWebProviders &&
+              torrents.rows.items.isEmpty &&
+              torrents.matchedHistory.isEmpty &&
+              web.items.isEmpty &&
+              filteredLibrary.isEmpty &&
+              filteredDownload == null
+          ? _describeEmptyPicker(context, language)
+          : null;
       return _StreamPicker(
-        releases: filtered,
+        releaseRows: torrents.rows,
+        matchedAccountHistory: torrents.matchedHistory,
         totalCount: _releases.length,
-        webStreams: filteredWeb,
+        webRows: web,
         webTotalCount: _webStreams.length,
         librarySources: filteredLibrary,
         libraryTotalCount: _librarySources.length,
         downloadedSource: filteredDownload,
+        emptyHint: emptyHint,
         hasDownloadedSource:
             sourcePreferences.offlineDownloadsEnabled &&
             _downloadedAsset != null,
@@ -3999,8 +5169,37 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
         webEnabled: sourcePreferences.webStreamsEnabled,
         connectedServices: _connectedServices,
         selectedService: _debridService,
-        onServiceChanged: (value) => setState(() => _debridService = value),
-        filter: _pickerLanguageFilter,
+        onServiceChanged: (value) {
+          if (value == _debridService) return;
+          setState(() {
+            _debridService = value;
+            _failedManualTorrents.clear();
+            _manualRecoverySource = null;
+            _lastAttemptedRelease = null;
+            _torrentStorageFailure = null;
+            _smallerTorrentLimit = null;
+            _error = null;
+          });
+          unawaited(_loadAccountHistory(full: _showAccountHistory));
+        },
+        showAccountHistory: _showAccountHistory,
+        onAccountHistoryChanged: (value) {
+          setState(() => _showAccountHistory = value);
+          if (value && !_accountHistoryFullLoaded) {
+            unawaited(_loadAccountHistory(full: true));
+          }
+        },
+        accountHistory: torrents.visibleHistory,
+        accountHistoryLoading: _accountHistoryLoading,
+        accountHistoryError: _accountHistoryError,
+        onAccountHistoryRefresh: () =>
+            unawaited(_loadAccountHistory(full: _showAccountHistory)),
+        onAccountHistorySelected: (item) =>
+            unawaited(_resolveAccountHistoryItem(item)),
+        onAccountHistoryLongPressed: (item) =>
+            unawaited(_openCachedMatchMenu(item)),
+        accountHashes: torrents.accountHashes,
+        filter: language,
         onFilterChanged: (value) => _updatePicker(() {
           _languageFilter = value;
           _languageFilterSelectedInPicker = true;
@@ -4021,7 +5220,7 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
         allowBatchStreams: _allowBatchStreams,
         onBatchChanged: (value) =>
             _updatePicker(() => _allowBatchStreams = value),
-        onSelected: _resolveCandidate,
+        onSelected: _selectTorrentManually,
         onReleaseDownload: sourcePreferences.offlineDownloadsEnabled
             ? _downloadRelease
             : null,
@@ -4033,9 +5232,33 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
         onDownloadedSelected: _openDownloadedSource,
         autoPickNotice: _autoPickNotice,
         error: _error,
-        onRetry: _lastAttemptedRelease == null
+        torrentCapability: _useDirectTorrent ? _torrentCapability : null,
+        torrentStorageFailure: storageFailure,
+        smallerTorrentLimit: _useDirectTorrent ? _smallerTorrentLimit : null,
+        onShowSmaller:
+            smallerLimit != null &&
+                smallerLimit != _smallerTorrentLimit &&
+                torrents.rows.items.any(
+                  (item) => isWithinTorrentSizeLimit(item, smallerLimit),
+                )
+            ? () => setState(() => _smallerTorrentLimit = smallerLimit)
+            : null,
+        onClearSizeLimit: () => setState(() => _smallerTorrentLimit = null),
+        onCheckSetup: _checkPlaybackSetup,
+        onTryNext: nextTorrent != null
+            ? () => _resolveCandidate(nextTorrent, userInitiated: true)
+            : nextWeb != null
+            ? () => _openWebStream(nextWeb)
+            : null,
+        onRetry:
+            _lastAttemptedRelease == null ||
+                storageFailure != null ||
+                _manualRecoverySource == _ManualRecoverySource.web
             ? null
-            : () => _resolveCandidate(_lastAttemptedRelease!),
+            : () => _resolveCandidate(
+                _lastAttemptedRelease!,
+                userInitiated: true,
+              ),
         onRefresh: _retryingWebProviders
             ? null
             : () => _loadConfiguredReleases(refreshWeb: true),
@@ -4071,12 +5294,19 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
       final directTorrentUnavailable =
           sourcePreferences.directTorrentStreamingEnabled &&
           !_directTorrentSupported;
+      final webSearchHadProviders =
+          _webProvidersTotal > 0 || _webFailures.isNotEmpty;
+      final torrentNeedsPlayback =
+          ref.watch(configuredReleaseSourceProvider) != null;
       return _Message(
         icon: localOnly ? Icons.video_library_outlined : Icons.stream_rounded,
+        showSetupOptions: !localOnly,
         title: localUnavailable
             ? context.tr("A local media server is unavailable")
             : localOnly
             ? context.tr("This episode is not in your local sources")
+            : webSearchHadProviders
+            ? context.tr('No playable stream found')
             : context.tr("No stream source is ready"),
         body: localUnavailable
             ? context.tr(
@@ -4087,34 +5317,55 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
             ? 'TetoTV checked the connected Jellyfin/Plex libraries using '
                   'the catalog title aliases and exact episode number. Check '
                   'Media sources in Settings if the library name needs attention.'
+            : webSearchHadProviders
+            ? context.tr(
+                'Your configured web sources did not return a playable stream for this episode. Check them in Manage sources or try again.',
+              )
             : directTorrentUnavailable
             ? 'Direct torrent playback is unavailable on this device or CPU. '
                   'Connect a supported debrid service instead.'
+            : torrentNeedsPlayback
+            ? context.tr(
+                'Your torrent manifest is configured. Connect a debrid account or enable Direct torrent in Streaming sources to play its releases.',
+              )
+            : widget.watchPartyFollow
+            ? context.tr(
+                'Watch Party searches for streams on each device. Check this device’s torrent add-ons and debrid account, then retry.',
+              )
             : sourcePreferences.webStreamsEnabled
-            ? 'Connect a supported debrid service, or install a compatible Web '
-                  'Stream provider from Marketplace.'
+            ? context.tr(StreamSourceSetupNotice.message)
             : 'Connect a supported debrid service, or explicitly enable Direct '
                   'torrent in Streaming sources. Direct peer playback is off by '
                   'default and shows a privacy warning before it is enabled.',
-        action: _ActionButton(
-          label: localOnly
-              ? context.tr("Manage media sources")
-              : directTorrentUnavailable
-              ? context.tr("Open accounts")
-              : sourcePreferences.webStreamsEnabled
-              ? context.tr("Open marketplace")
-              : context.tr("Open accounts"),
-          icon: localOnly
-              ? Icons.video_library_rounded
-              : Icons.settings_rounded,
-          onPressed: () => _openSourceSettings(
-            localOnly
-                ? '/settings/local-media'
+        action: _withSetupCheck(
+          _ActionButton(
+            label: localOnly
+                ? context.tr("Manage media sources")
+                : webSearchHadProviders
+                ? context.tr('Manage sources')
                 : directTorrentUnavailable
-                ? '/settings/accounts'
+                ? context.tr("Open accounts")
+                : torrentNeedsPlayback
+                ? context.tr('Open accounts')
                 : sourcePreferences.webStreamsEnabled
-                ? '/settings/marketplace'
-                : '/settings/accounts',
+                ? context.tr('Manage sources')
+                : context.tr("Open accounts"),
+            icon: localOnly
+                ? Icons.video_library_rounded
+                : Icons.settings_rounded,
+            onPressed: () => _openSourceSettings(
+              localOnly
+                  ? '/settings/local-media'
+                  : webSearchHadProviders
+                  ? '/settings/marketplace'
+                  : directTorrentUnavailable
+                  ? '/settings/accounts'
+                  : torrentNeedsPlayback
+                  ? '/settings/accounts'
+                  : sourcePreferences.webStreamsEnabled
+                  ? '/settings/marketplace'
+                  : '/settings/accounts',
+            ),
           ),
         ),
       );
@@ -4165,7 +5416,12 @@ class _ResolveEpisodeScreenState extends ConsumerState<ResolveEpisodeScreen> {
             ),
             if (_error case final error?) ...[
               const SizedBox(height: 10),
-              Text(error, style: const TextStyle(color: Color(0xFFFF929B))),
+              Text(
+                error,
+                style: TextStyle(
+                  color: TetoStatusTone.error.foreground(palette),
+                ),
+              ),
             ],
             const SizedBox(height: 20),
             if (_releases.isNotEmpty) ...[
@@ -4253,15 +5509,32 @@ _StreamSortMode _pickerSortMode(DebridStreamSort preference) =>
       DebridStreamSort.smallestSize => _StreamSortMode.size,
     };
 
+class _PickerRowDelegate extends SliverChildBuilderDelegate {
+  _PickerRowDelegate(
+    super.builder, {
+    required this.inputs,
+    required super.childCount,
+    required super.findChildIndexCallback,
+  });
+
+  final Object inputs;
+
+  @override
+  bool shouldRebuild(covariant _PickerRowDelegate oldDelegate) =>
+      oldDelegate.inputs != inputs;
+}
+
 class _StreamPicker extends StatelessWidget {
   const _StreamPicker({
-    required this.releases,
+    required this.releaseRows,
+    required this.matchedAccountHistory,
     required this.totalCount,
-    required this.webStreams,
+    required this.webRows,
     required this.webTotalCount,
     required this.librarySources,
     required this.libraryTotalCount,
     required this.downloadedSource,
+    required this.emptyHint,
     required this.hasDownloadedSource,
     required this.libraryFailures,
     required this.libraryEnabled,
@@ -4278,6 +5551,15 @@ class _StreamPicker extends StatelessWidget {
     required this.connectedServices,
     required this.selectedService,
     required this.onServiceChanged,
+    required this.showAccountHistory,
+    required this.onAccountHistoryChanged,
+    required this.accountHistory,
+    required this.accountHistoryLoading,
+    required this.accountHistoryError,
+    required this.onAccountHistoryRefresh,
+    required this.onAccountHistorySelected,
+    required this.onAccountHistoryLongPressed,
+    required this.accountHashes,
     required this.filter,
     required this.onFilterChanged,
     required this.qualityFilter,
@@ -4301,6 +5583,13 @@ class _StreamPicker extends StatelessWidget {
     required this.onDownloadedSelected,
     required this.autoPickNotice,
     required this.error,
+    required this.torrentCapability,
+    required this.torrentStorageFailure,
+    required this.smallerTorrentLimit,
+    required this.onShowSmaller,
+    required this.onClearSizeLimit,
+    required this.onCheckSetup,
+    required this.onTryNext,
     required this.onRetry,
     required this.onRefresh,
     required this.onRetryFailedWebProviders,
@@ -4311,13 +5600,17 @@ class _StreamPicker extends StatelessWidget {
     required this.onSearchCleared,
   });
 
-  final List<ReleaseCandidate> releases;
+  final _PickerRows<ReleaseCandidate> releaseRows;
+  List<ReleaseCandidate> get releases => releaseRows.items;
+  final List<DebridAccountHistoryItem> matchedAccountHistory;
   final int totalCount;
-  final List<WebStreamResult> webStreams;
+  final _PickerRows<WebStreamResult> webRows;
+  List<WebStreamResult> get webStreams => webRows.items;
   final int webTotalCount;
   final List<LibraryEpisodeSource> librarySources;
   final int libraryTotalCount;
   final DownloadedEpisodeAsset? downloadedSource;
+  final _EmptyPickerHint? emptyHint;
   final bool hasDownloadedSource;
   final List<String> libraryFailures;
   final bool libraryEnabled;
@@ -4334,6 +5627,15 @@ class _StreamPicker extends StatelessWidget {
   final Set<DebridService> connectedServices;
   final DebridService selectedService;
   final ValueChanged<DebridService> onServiceChanged;
+  final bool showAccountHistory;
+  final ValueChanged<bool> onAccountHistoryChanged;
+  final List<DebridAccountHistoryItem> accountHistory;
+  final bool accountHistoryLoading;
+  final String? accountHistoryError;
+  final VoidCallback onAccountHistoryRefresh;
+  final ValueChanged<DebridAccountHistoryItem> onAccountHistorySelected;
+  final ValueChanged<DebridAccountHistoryItem> onAccountHistoryLongPressed;
+  final Set<String> accountHashes;
   final _StreamLanguageFilter filter;
   final ValueChanged<_StreamLanguageFilter> onFilterChanged;
   final _StreamQualityFilter qualityFilter;
@@ -4357,6 +5659,13 @@ class _StreamPicker extends StatelessWidget {
   final ValueChanged<DownloadedEpisodeAsset> onDownloadedSelected;
   final String? autoPickNotice;
   final String? error;
+  final DirectTorrentCapability? torrentCapability;
+  final DirectTorrentStorageException? torrentStorageFailure;
+  final int? smallerTorrentLimit;
+  final VoidCallback? onShowSmaller;
+  final VoidCallback onClearSizeLimit;
+  final VoidCallback onCheckSetup;
+  final VoidCallback? onTryNext;
   final VoidCallback? onRetry;
   final VoidCallback? onRefresh;
   final VoidCallback? onRetryFailedWebProviders;
@@ -4370,6 +5679,7 @@ class _StreamPicker extends StatelessWidget {
       ? const []
       : [
           SliverToBoxAdapter(
+            key: const ValueKey('torrent-section-header'),
             child: _StreamSectionHeader(
               icon: directTorrentMode
                   ? Icons.download_for_offline_outlined
@@ -4380,29 +5690,75 @@ class _StreamPicker extends StatelessWidget {
             ),
           ),
           SliverPadding(
+            key: const ValueKey('torrent-section-rows'),
+            padding: const EdgeInsets.fromLTRB(8, 8, 8, 18),
+            sliver: SliverList(
+              delegate: _PickerRowDelegate(
+                (context, index) {
+                  final release = releases[index];
+                  return Padding(
+                    key: releaseRows.keys[index],
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: _ReleaseCard(
+                      release: release,
+                      recommended: index == 0,
+                      inAccount: accountHashes.contains(
+                        release.infoHash.toLowerCase(),
+                      ),
+                      cached: accountHashes.contains(
+                        release.infoHash.toLowerCase(),
+                      ),
+                      storage: torrentCapability,
+                      onPressed: () => onSelected(release),
+                      onLongPress: onReleaseDownload == null
+                          ? null
+                          : () => onReleaseDownload!(release),
+                    ),
+                  );
+                },
+                inputs: (
+                  releaseRows,
+                  accountHashes,
+                  torrentCapability,
+                  onSelected,
+                  onReleaseDownload,
+                ),
+                childCount: releases.length,
+                findChildIndexCallback: releaseRows.indexOf,
+              ),
+            ),
+          ),
+        ];
+
+  List<Widget> get _matchedAccountSlivers => matchedAccountHistory.isEmpty
+      ? const []
+      : [
+          const SliverToBoxAdapter(
+            key: ValueKey('matched-account-section-header'),
+            child: _StreamSectionHeader(
+              icon: Icons.cloud_done_rounded,
+              title: 'CACHED FOR THIS EPISODE',
+            ),
+          ),
+          SliverPadding(
+            key: const ValueKey('matched-account-section-rows'),
             padding: const EdgeInsets.fromLTRB(8, 8, 8, 18),
             sliver: SliverList.builder(
-              itemCount: releases.length,
-              findChildIndexCallback: (key) {
-                if (key is! ValueKey<String>) return null;
-                final index = releases.indexWhere(
-                  (release) =>
-                      'debrid:${release.infoHash.toLowerCase()}' == key.value,
-                );
-                return index < 0 ? null : index;
-              },
+              itemCount: matchedAccountHistory.length,
               itemBuilder: (context, index) {
-                final release = releases[index];
+                final item = matchedAccountHistory[index];
                 return Padding(
-                  key: ValueKey('debrid:${release.infoHash.toLowerCase()}'),
+                  key: ValueKey(
+                    'matched-account:${item.service.slug}:${item.id}',
+                  ),
                   padding: const EdgeInsets.only(bottom: 12),
                   child: _ReleaseCard(
-                    release: release,
-                    recommended: index == 0,
-                    onPressed: () => onSelected(release),
-                    onLongPress: onReleaseDownload == null
-                        ? null
-                        : () => onReleaseDownload!(release),
+                    release: item.release,
+                    recommended: false,
+                    inAccount: true,
+                    cached: true,
+                    onPressed: () => onAccountHistorySelected(item),
+                    onLongPress: () => onAccountHistoryLongPressed(item),
                   ),
                 );
               },
@@ -4414,37 +5770,35 @@ class _StreamPicker extends StatelessWidget {
       ? const []
       : [
           const SliverToBoxAdapter(
+            key: ValueKey('web-section-header'),
             child: _StreamSectionHeader(
               icon: Icons.language_rounded,
               title: 'WEB STREAMS',
             ),
           ),
           SliverPadding(
+            key: const ValueKey('web-section-rows'),
             padding: const EdgeInsets.fromLTRB(8, 8, 8, 18),
-            sliver: SliverList.builder(
-              itemCount: webStreams.length,
-              findChildIndexCallback: (key) {
-                if (key is! ValueKey<String>) return null;
-                final index = webStreams.indexWhere(
-                  (stream) =>
-                      'web:${_opaqueWebStreamIdentity(stream)}' == key.value,
-                );
-                return index < 0 ? null : index;
-              },
-              itemBuilder: (context, index) {
-                final stream = webStreams[index];
-                return Padding(
-                  key: ValueKey('web:${_opaqueWebStreamIdentity(stream)}'),
-                  padding: const EdgeInsets.only(bottom: 12),
-                  child: _WebStreamCard(
-                    stream: stream,
-                    onPressed: () => onWebSelected(stream),
-                    onLongPress: onWebDownload == null
-                        ? null
-                        : () => onWebDownload!(stream),
-                  ),
-                );
-              },
+            sliver: SliverList(
+              delegate: _PickerRowDelegate(
+                (context, index) {
+                  final stream = webStreams[index];
+                  return Padding(
+                    key: webRows.keys[index],
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: _WebStreamCard(
+                      stream: stream,
+                      onPressed: () => onWebSelected(stream),
+                      onLongPress: onWebDownload == null
+                          ? null
+                          : () => onWebDownload!(stream),
+                    ),
+                  );
+                },
+                inputs: (webRows, onWebSelected, onWebDownload),
+                childCount: webStreams.length,
+                findChildIndexCallback: webRows.indexOf,
+              ),
             ),
           ),
         ];
@@ -4453,12 +5807,14 @@ class _StreamPicker extends StatelessWidget {
       ? const []
       : [
           const SliverToBoxAdapter(
+            key: ValueKey('library-section-header'),
             child: _StreamSectionHeader(
               icon: Icons.video_library_rounded,
               title: 'LOCAL SOURCES',
             ),
           ),
           SliverPadding(
+            key: const ValueKey('library-section-rows'),
             padding: const EdgeInsets.fromLTRB(8, 8, 8, 18),
             sliver: SliverList.builder(
               itemCount: librarySources.length,
@@ -4489,12 +5845,14 @@ class _StreamPicker extends StatelessWidget {
       ? const []
       : [
           const SliverToBoxAdapter(
+            key: ValueKey('downloaded-section-header'),
             child: _StreamSectionHeader(
               icon: Icons.download_done_rounded,
               title: 'AVAILABLE OFFLINE',
             ),
           ),
           SliverPadding(
+            key: const ValueKey('downloaded-section-row'),
             padding: const EdgeInsets.fromLTRB(8, 8, 8, 18),
             sliver: SliverToBoxAdapter(
               child: _DownloadedStreamCard(
@@ -4505,25 +5863,95 @@ class _StreamPicker extends StatelessWidget {
           ),
         ];
 
-  List<Widget> get _orderedStreamSlivers => switch (sourcePriority) {
-    StreamSourcePriority.debridFirst => [
-      ..._downloadedSlivers,
-      ..._librarySlivers,
-      ..._debridSlivers,
-      ..._webSlivers,
-      ..._emptyResultSlivers,
-    ],
-    StreamSourcePriority.webFirst => [
-      ..._downloadedSlivers,
-      ..._librarySlivers,
-      ..._webSlivers,
-      ..._debridSlivers,
-      ..._emptyResultSlivers,
-    ],
-  };
+  List<Widget> get _accountHistorySlivers => [
+    const SliverToBoxAdapter(
+      child: _StreamSectionHeader(
+        icon: Icons.cloud_done_rounded,
+        title: 'YOUR DEBRID DOWNLOADS',
+      ),
+    ),
+    if ((accountHistoryLoading && accountHistory.isEmpty) ||
+        accountHistoryError != null ||
+        accountHistory.isEmpty)
+      SliverToBoxAdapter(
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: accountHistoryLoading
+              ? const TetoBrowseLoading(
+                  title: 'Loading your account downloads…',
+                )
+              : TetoBrowseStatus(
+                  icon: accountHistoryError != null
+                      ? Icons.cloud_off_rounded
+                      : Icons.cloud_done_rounded,
+                  title: 'YOUR DEBRID DOWNLOADS',
+                  message:
+                      accountHistoryError ??
+                      'No downloads were found in this account or search.',
+                  actions: _CompactAction(
+                    icon: Icons.refresh_rounded,
+                    label: 'Refresh downloads',
+                    onPressed: onAccountHistoryRefresh,
+                  ),
+                ),
+        ),
+      )
+    else
+      SliverPadding(
+        padding: const EdgeInsets.fromLTRB(8, 8, 8, 18),
+        sliver: SliverList.builder(
+          itemCount: accountHistory.length,
+          itemBuilder: (context, index) {
+            final item = accountHistory[index];
+            return Padding(
+              key: ValueKey('account:${item.service.slug}:${item.id}'),
+              padding: const EdgeInsets.only(bottom: 12),
+              child: _ReleaseCard(
+                release: item.release,
+                recommended: false,
+                inAccount: true,
+                cached: item.ready,
+                accountStatus: item.ready ? 'READY' : 'NOT READY',
+                onPressed: () => onAccountHistorySelected(item),
+                onLongPress: () => onAccountHistoryLongPressed(item),
+              ),
+            );
+          },
+        ),
+      ),
+    if (accountHistoryLoading && accountHistory.isNotEmpty)
+      const SliverToBoxAdapter(
+        child: Padding(
+          padding: EdgeInsets.all(18),
+          child: LocalizedText('Loading the rest of your account downloads…'),
+        ),
+      ),
+  ];
+
+  List<Widget> get _orderedStreamSlivers => showAccountHistory
+      ? _accountHistorySlivers
+      : switch (sourcePriority) {
+          StreamSourcePriority.debridFirst => [
+            ..._downloadedSlivers,
+            ..._librarySlivers,
+            ..._matchedAccountSlivers,
+            ..._debridSlivers,
+            ..._webSlivers,
+            ..._emptyResultSlivers,
+          ],
+          StreamSourcePriority.webFirst => [
+            ..._downloadedSlivers,
+            ..._librarySlivers,
+            ..._matchedAccountSlivers,
+            ..._webSlivers,
+            ..._debridSlivers,
+            ..._emptyResultSlivers,
+          ],
+        };
 
   List<Widget> get _emptyResultSlivers =>
       releases.isNotEmpty ||
+          matchedAccountHistory.isNotEmpty ||
           webStreams.isNotEmpty ||
           librarySources.isNotEmpty ||
           downloadedSource != null
@@ -4532,32 +5960,49 @@ class _StreamPicker extends StatelessWidget {
           SliverToBoxAdapter(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(8, 4, 8, 18),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    searchQuery.isEmpty
-                        ? Icons.filter_alt_off_rounded
-                        : Icons.search_off_rounded,
-                    size: 30,
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    isSearching && searchQuery.isEmpty
-                        ? 'Still searching providers…'
-                        : searchQuery.isEmpty
-                        ? 'No streams match the selected filters.'
-                        : 'No streams match this search.',
-                  ),
-                  if (searchQuery.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    _CompactAction(
-                      icon: Icons.clear_rounded,
-                      label: 'Clear search',
-                      onPressed: onSearchCleared,
-                    ),
-                  ],
-                ],
+              child: TetoBrowseStatus(
+                icon: searchQuery.isEmpty
+                    ? Icons.filter_alt_off_rounded
+                    : Icons.search_off_rounded,
+                title: isSearching && searchQuery.isEmpty
+                    ? 'Loading'
+                    : 'No matches found',
+                indicator: isSearching && searchQuery.isEmpty
+                    ? const CircularProgressIndicator()
+                    : null,
+                message: isSearching && searchQuery.isEmpty
+                    ? 'Still searching providers…'
+                    : emptyHint?.message ??
+                          (searchQuery.isEmpty
+                              ? 'No streams match the selected filters.'
+                              : 'No streams match this search.'),
+                actions: isSearching && searchQuery.isEmpty
+                    ? null
+                    : Wrap(
+                        alignment: WrapAlignment.center,
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          if (emptyHint case final hint?)
+                            _CompactAction(
+                              icon: Icons.filter_alt_off_rounded,
+                              label: hint.label,
+                              onPressed: hint.onPressed,
+                            ),
+                          if (searchQuery.isNotEmpty)
+                            _CompactAction(
+                              icon: Icons.clear_rounded,
+                              label: 'Clear search',
+                              onPressed: onSearchCleared,
+                            ),
+                          if (!isSearching && emptyHint == null)
+                            _CompactAction(
+                              icon: Icons.fact_check_outlined,
+                              label: 'Check my setup',
+                              onPressed: onCheckSetup,
+                            ),
+                        ],
+                      ),
               ),
             ),
           ),
@@ -4622,19 +6067,24 @@ class _StreamPicker extends StatelessWidget {
         .length;
     final sourceIssueDetails = [
       for (final failure in orderedWebFailures)
-        '${failure.providerName}: ${failure.message}',
+        '${failure.providerName}: ${context.tr(failure.message)}',
       if (failedDebridSources > 0)
         '$failedDebridSources ${directTorrentMode ? 'torrent manifest' : 'Debrid source'}(s) did not return a result.',
       for (final server in libraryFailures) '$server was unavailable.',
     ].join('\n');
     final providerStatusItems = [
       for (final failure in orderedWebFailures.take(4))
-        '${failure.providerName}: ${context.tr(switch (failure.status) {
-          WebProviderFailureStatus.noMatch => 'no match',
-          WebProviderFailureStatus.advisory => 'repository warning',
-          WebProviderFailureStatus.unavailable => 'unavailable',
-          WebProviderFailureStatus.paused => 'paused',
-          WebProviderFailureStatus.failed => 'error',
+        '${failure.providerName}: ${context.tr(switch (failure.reason) {
+          'catalog_only' => 'catalog only',
+          'local_streaming_proxy' => 'local server required',
+          'timeout' => 'timed out',
+          _ => switch (failure.status) {
+            WebProviderFailureStatus.noMatch => 'no match',
+            WebProviderFailureStatus.advisory => 'repository warning',
+            WebProviderFailureStatus.unavailable => 'unavailable',
+            WebProviderFailureStatus.paused => 'paused',
+            WebProviderFailureStatus.failed => 'error',
+          },
         })}',
       if (orderedWebFailures.length > 4)
         context.tr('+{count} more', {'count': orderedWebFailures.length - 4}),
@@ -4713,6 +6163,11 @@ class _StreamPicker extends StatelessWidget {
               final controls = _StreamPickerPrimaryControls(
                 filter: filter,
                 onFilterChanged: onFilterChanged,
+                showAccountHistory: showAccountHistory,
+                accountHistoryEnabled:
+                    debridEnabled &&
+                    connectedServices.contains(selectedService),
+                onAccountHistoryChanged: onAccountHistoryChanged,
                 showAdvancedFilters: showAdvancedFilters,
                 activeAdvancedFilters: activeAdvancedFilters,
                 onAdvancedFiltersChanged: onAdvancedFiltersChanged,
@@ -4911,45 +6366,78 @@ class _StreamPicker extends StatelessWidget {
               ),
             ),
           ],
-          if (error case final message?) ...[
-            const SizedBox(height: 14),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-              decoration: BoxDecoration(
-                color: const Color(0xFF2A1117),
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(
-                  color: palette.accentBright.withValues(alpha: .65),
+          if (torrentCapability case final capability?
+              when !showAccountHistory) ...[
+            if (torrentStorageFailure?.availableBytes != null ||
+                capability.availableBytes != null ||
+                smallerTorrentLimit != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Wrap(
+                  spacing: 12,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if ((torrentStorageFailure?.availableBytes ??
+                            capability.availableBytes)
+                        case final free?)
+                      LocalizedText(
+                        'Free for torrent playback: {size}',
+                        arguments: {'size': torrentStorageSizeLabel(free)},
+                      ),
+                    if ((capability.minimumBufferBytes ?? 0) > 0 &&
+                        capability.reservedBytes != null)
+                      LocalizedText(
+                        'Buffer needs at least {size} free',
+                        arguments: {
+                          'size': torrentStorageSizeLabel(
+                            capability.minimumBufferBytes! +
+                                capability.reservedBytes!,
+                          ),
+                        },
+                      ),
+                    if (smallerTorrentLimit case final limit?)
+                      _CompactAction(
+                        icon: Icons.filter_alt_off_outlined,
+                        label: context.tr('Clear size limit ({size})', {
+                          'size': torrentStorageSizeLabel(limit),
+                        }),
+                        onPressed: onClearSizeLimit,
+                      ),
+                  ],
                 ),
               ),
-              child: Row(
-                children: [
-                  const Icon(
-                    Icons.error_outline_rounded,
-                    color: Color(0xFFFF929B),
+          ],
+          if (error case final message?) ...[
+            const SizedBox(height: 14),
+            TetoStatusBanner(
+              tone: TetoStatusTone.error,
+              message: context.tr('Could not start this stream: {value1}', {
+                'value1': context.tr(message),
+              }),
+              details: switch (torrentStorageFailure?.requiredBytes) {
+                final required? => context.tr(
+                  'This playback needs {size} free',
+                  {'size': torrentStorageSizeLabel(required)},
+                ),
+                null => null,
+              },
+              actions: [
+                if (onTryNext case final next?)
+                  _CompactAction(
+                    icon: Icons.skip_next_rounded,
+                    label: 'Try next matching source',
+                    onPressed: next,
                   ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      context.tr("Could not start this stream: {value1}", {
-                        'value1': message,
-                      }),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Color(0xFFFFC4C9)),
-                    ),
+                if (onShowSmaller case final show?)
+                  _CompactAction(
+                    icon: Icons.filter_alt_outlined,
+                    label: 'Show smaller releases',
+                    onPressed: show,
                   ),
-                  if (onRetry case final retry?) ...[
-                    const SizedBox(width: 16),
-                    _CompactAction(
-                      icon: Icons.refresh_rounded,
-                      label: context.tr("Retry"),
-                      onPressed: retry,
-                    ),
-                  ],
-                ],
-              ),
+                if (onRetry case final retry?)
+                  TetoRetryButton(onPressed: retry, compact: true),
+              ],
             ),
           ],
           if (providerStatusItems.isNotEmpty) ...[
@@ -4966,7 +6454,7 @@ class _StreamPicker extends StatelessWidget {
                   borderRadius: BorderRadius.circular(9),
                   border: Border.all(
                     color: sourceIssueCount > 0
-                        ? const Color(0xFFFFC16B).withValues(alpha: .28)
+                        ? TetoStatusTone.warning.border(palette)
                         : palette.primaryText.withValues(alpha: .09),
                   ),
                 ),
@@ -4974,11 +6462,11 @@ class _StreamPicker extends StatelessWidget {
                   children: [
                     Icon(
                       sourceIssueCount > 0
-                          ? Icons.info_outline_rounded
-                          : Icons.check_circle_outline_rounded,
+                          ? TetoStatusTone.warning.icon
+                          : TetoStatusTone.info.icon,
                       size: 15,
                       color: sourceIssueCount > 0
-                          ? const Color(0xFFFFC16B)
+                          ? TetoStatusTone.warning.foreground(palette)
                           : palette.mutedText,
                     ),
                     const SizedBox(width: 8),
@@ -5061,6 +6549,9 @@ class _StreamPickerPrimaryControls extends StatefulWidget {
   const _StreamPickerPrimaryControls({
     required this.filter,
     required this.onFilterChanged,
+    required this.showAccountHistory,
+    required this.accountHistoryEnabled,
+    required this.onAccountHistoryChanged,
     required this.showAdvancedFilters,
     required this.activeAdvancedFilters,
     required this.onAdvancedFiltersChanged,
@@ -5069,6 +6560,9 @@ class _StreamPickerPrimaryControls extends StatefulWidget {
 
   final _StreamLanguageFilter filter;
   final ValueChanged<_StreamLanguageFilter> onFilterChanged;
+  final bool showAccountHistory;
+  final bool accountHistoryEnabled;
+  final ValueChanged<bool> onAccountHistoryChanged;
   final bool showAdvancedFilters;
   final int activeAdvancedFilters;
   final ValueChanged<bool> onAdvancedFiltersChanged;
@@ -5083,6 +6577,7 @@ class _StreamPickerPrimaryControlsState
     extends State<_StreamPickerPrimaryControls> {
   late final List<FocusNode> _focusNodes = [
     FocusNode(debugLabel: 'stream-picker.all'),
+    FocusNode(debugLabel: 'stream-picker.cached'),
     FocusNode(debugLabel: 'stream-picker.sub'),
     FocusNode(debugLabel: 'stream-picker.dub'),
     FocusNode(debugLabel: 'stream-picker.filters'),
@@ -5124,7 +6619,7 @@ class _StreamPickerPrimaryControlsState
   @override
   Widget build(BuildContext context) {
     final controls = <Widget>[
-      for (final value in _StreamLanguageFilter.values)
+      for (final value in _StreamLanguageFilter.values) ...[
         _FilterButton(
           key: ValueKey('stream-picker-${value.name}'),
           label: switch (value) {
@@ -5132,12 +6627,31 @@ class _StreamPickerPrimaryControlsState
             _StreamLanguageFilter.sub => context.tr("SUB"),
             _StreamLanguageFilter.dub => context.tr("DUB"),
           },
-          selected: widget.filter == value,
-          onPressed: () => widget.onFilterChanged(value),
-          focusNode: _focusNodes[value.index],
-          onKeyEvent: (node, event) =>
-              _handleHorizontalNavigation(value.index, event),
+          selected: !widget.showAccountHistory && widget.filter == value,
+          onPressed: () {
+            widget.onAccountHistoryChanged(false);
+            widget.onFilterChanged(value);
+          },
+          focusNode:
+              _focusNodes[value == _StreamLanguageFilter.all
+                  ? 0
+                  : value.index + 1],
+          onKeyEvent: (node, event) => _handleHorizontalNavigation(
+            value == _StreamLanguageFilter.all ? 0 : value.index + 1,
+            event,
+          ),
         ),
+        if (value == _StreamLanguageFilter.all)
+          _FilterButton(
+            key: const ValueKey('stream-picker-cached'),
+            label: 'Cached',
+            selected: widget.showAccountHistory,
+            enabled: widget.accountHistoryEnabled,
+            onPressed: () => widget.onAccountHistoryChanged(true),
+            focusNode: _focusNodes[1],
+            onKeyEvent: (node, event) => _handleHorizontalNavigation(1, event),
+          ),
+      ],
       _CompactIconAction(
         key: const ValueKey('stream-picker-filters'),
         icon: widget.showAdvancedFilters
@@ -5151,8 +6665,8 @@ class _StreamPickerPrimaryControlsState
         badge: widget.activeAdvancedFilters,
         onPressed: () =>
             widget.onAdvancedFiltersChanged(!widget.showAdvancedFilters),
-        focusNode: _focusNodes[3],
-        onKeyEvent: (node, event) => _handleHorizontalNavigation(3, event),
+        focusNode: _focusNodes[4],
+        onKeyEvent: (node, event) => _handleHorizontalNavigation(4, event),
       ),
       _CompactIconAction(
         key: const ValueKey('stream-picker-refresh'),
@@ -5160,8 +6674,8 @@ class _StreamPickerPrimaryControlsState
         label: context.tr("Refresh"),
         onPressed: widget.onRefresh,
         enabled: widget.onRefresh != null,
-        focusNode: _focusNodes[4],
-        onKeyEvent: (node, event) => _handleHorizontalNavigation(4, event),
+        focusNode: _focusNodes[5],
+        onKeyEvent: (node, event) => _handleHorizontalNavigation(5, event),
       ),
     ];
     final controlRow = Row(
@@ -5178,7 +6692,7 @@ class _StreamPickerPrimaryControlsState
       policy: OrderedTraversalPolicy(),
       child: LayoutBuilder(
         builder: (context, constraints) {
-          if (constraints.maxWidth >= 420) return controlRow;
+          if (constraints.maxWidth >= 560) return controlRow;
           return SingleChildScrollView(
             key: const ValueKey('stream-picker-primary-controls-scroll'),
             scrollDirection: Axis.horizontal,
@@ -5204,13 +6718,17 @@ class _StreamSectionHeader extends StatelessWidget {
         children: [
           Icon(icon, size: 18, color: context.appPalette.accentBright),
           const SizedBox(width: 8),
-          Text(
-            context.tr(title),
-            style: TextStyle(
-              color: context.appPalette.primaryText.withValues(alpha: .7),
-              fontSize: 13,
-              fontWeight: FontWeight.w900,
-              letterSpacing: 1.1,
+          Expanded(
+            child: Text(
+              context.tr(title),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: context.appPalette.primaryText.withValues(alpha: .7),
+                fontSize: 13,
+                fontWeight: FontWeight.w900,
+                letterSpacing: 1.1,
+              ),
             ),
           ),
         ],
@@ -5218,6 +6736,217 @@ class _StreamSectionHeader extends StatelessWidget {
     );
   }
 }
+
+/// Compact source rows keep resolution on the left and provider details apart
+/// from the release title. Tags can still wrap on phones and with larger text.
+class _SourceCard extends StatelessWidget {
+  const _SourceCard({
+    super.key,
+    required this.title,
+    required this.provider,
+    required this.icon,
+    required this.onPressed,
+    this.onLongPress,
+    this.detail,
+    this.quality,
+    this.tags = const [],
+    this.autofocus = false,
+  });
+
+  final String title;
+  final String provider;
+  final IconData icon;
+  final VoidCallback onPressed;
+  final VoidCallback? onLongPress;
+  final String? detail;
+  final String? quality;
+  final List<Widget> tags;
+  final bool autofocus;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = context.appPalette;
+    return TvFocusable(
+      autofocus: autofocus,
+      onPressed: onPressed,
+      onLongPress: onLongPress,
+      focusScale: 1.015,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final compact = constraints.maxWidth < 560;
+          final trailingMetadata = constraints.maxWidth >= 900;
+          return Container(
+            key: const ValueKey('source-card-surface'),
+            constraints: BoxConstraints(minHeight: compact ? 88 : 96),
+            padding: EdgeInsets.all(compact ? 12 : 14),
+            decoration: TetoBoxStyle.decoration(palette),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                _SourceQualityTile(
+                  quality: quality,
+                  icon: icon,
+                  compact: compact,
+                ),
+                SizedBox(width: compact ? 10 : 18),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title.replaceAll('\n', ' • '),
+                        key: const ValueKey('source-card-title'),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleMedium
+                            ?.copyWith(fontWeight: FontWeight.w700),
+                      ),
+                      if (!trailingMetadata) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          [
+                            provider,
+                            if (detail?.isNotEmpty == true) detail!,
+                          ].join(' • '),
+                          key: const ValueKey('source-card-metadata'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.bodySmall
+                              ?.copyWith(color: palette.mutedText),
+                        ),
+                      ],
+                      if (tags.isNotEmpty) ...[
+                        const SizedBox(height: 7),
+                        Wrap(spacing: 6, runSpacing: 5, children: tags),
+                      ],
+                    ],
+                  ),
+                ),
+                if (trailingMetadata) ...[
+                  const SizedBox(width: 18),
+                  SizedBox(
+                    width: 170,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        if (detail?.isNotEmpty == true) ...[
+                          Text(
+                            detail!,
+                            key: const ValueKey('source-card-metadata'),
+                            textAlign: TextAlign.right,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(color: palette.mutedText),
+                          ),
+                          const SizedBox(height: 4),
+                        ],
+                        Text(
+                          provider,
+                          textAlign: TextAlign.right,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.bodySmall
+                              ?.copyWith(color: palette.mutedText),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                SizedBox(width: compact ? 8 : 16),
+                Icon(
+                  Icons.play_circle_fill_rounded,
+                  color: palette.accentBright,
+                  size: compact ? 22 : 28,
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _SourceQualityTile extends StatelessWidget {
+  const _SourceQualityTile({
+    required this.quality,
+    required this.icon,
+    required this.compact,
+  });
+
+  final String? quality;
+  final IconData icon;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = context.appPalette;
+    final hasQuality = quality != null;
+    return Container(
+      key: const ValueKey('source-card-quality'),
+      width: compact ? 52 : 68,
+      height: compact ? 58 : 68,
+      padding: const EdgeInsets.symmetric(horizontal: 5),
+      alignment: Alignment.center,
+      decoration: hasQuality
+          ? BoxDecoration(
+              borderRadius: BorderRadius.circular(TetoBoxStyle.radius),
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [palette.accent, palette.accentBright],
+              ),
+            )
+          : TetoBoxStyle.decoration(
+              palette,
+              color: palette.accent.withValues(alpha: .12),
+            ),
+      child: hasQuality
+          ? FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                quality!,
+                style: TextStyle(
+                  color: contrastForeground(palette.accent),
+                  fontSize: compact ? 13 : 16,
+                  fontWeight: FontWeight.w900,
+                ),
+              ),
+            )
+          : Icon(icon, size: compact ? 22 : 28, color: palette.accentBright),
+    );
+  }
+}
+
+String _sourceQualityLabel(String? quality, {int height = 0}) =>
+    switch (height) {
+      >= 4320 => '8K',
+      >= 2160 => '4K',
+      > 0 => '${height}P',
+      _ => quality?.trim().isNotEmpty == true ? quality!.toUpperCase() : 'AUTO',
+    };
+
+// Stremio-style titles often append the filename and emoji metadata as extra
+// lines. Only shorten presentation; identity checks/search retain releaseName.
+String _releaseCardDisplayTitle(ReleaseCandidate release) {
+  final lines = release.releaseName.trim().split(RegExp(r'\r?\n'));
+  final first = lines.firstWhere(
+    (line) => line.trim().isNotEmpty,
+    orElse: () => '',
+  );
+  final title = first
+      .replaceFirst(RegExp(r'\s*(?:👤|💾|⚙️?).*$', unicode: true), '')
+      .trim();
+  return title.isNotEmpty ? title : release.releaseName.trim();
+}
+
+Color _cachedSourceColor(BuildContext context) =>
+    TetoStatusTone.success.foreground(
+      context.appPalette,
+      on: TetoBoxStyle.fill(context.appPalette),
+      tint: .13,
+    );
 
 class _DownloadedStreamCard extends StatelessWidget {
   const _DownloadedStreamCard({required this.source, required this.onPressed});
@@ -5227,76 +6956,25 @@ class _DownloadedStreamCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final palette = context.appPalette;
     final job = source.job;
-    return TvFocusable(
+    return _SourceCard(
       key: const ValueKey('stream-picker-downloaded-source'),
-      onPressed: onPressed,
       autofocus: true,
-      borderRadius: BorderRadius.circular(18),
-      focusScale: 1.015,
-      child: Container(
-        height: 104,
-        padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 16),
-        decoration: BoxDecoration(
-          color: palette.surface,
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(
-            color: const Color(0xFF67D49B).withValues(alpha: .45),
-          ),
+      onPressed: onPressed,
+      icon: Icons.offline_pin_rounded,
+      quality: _sourceQualityLabel(job.quality),
+      title: job.episodeTitle?.trim().isNotEmpty == true
+          ? job.episodeTitle!
+          : context.tr('Downloaded episode {value1}', {'value1': job.episode}),
+      provider: job.providerName ?? context.tr('Available offline'),
+      tags: [
+        _MetaPill(
+          label: context.tr('Available offline'),
+          color: context.appPalette.accentBright,
         ),
-        child: Row(
-          children: [
-            Container(
-              width: 48,
-              height: 48,
-              decoration: BoxDecoration(
-                color: const Color(0xFF67D49B).withValues(alpha: .18),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: const Icon(
-                Icons.offline_pin_rounded,
-                color: Color(0xFF67D49B),
-              ),
-            ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    job.episodeTitle?.trim().isNotEmpty == true
-                        ? job.episodeTitle!
-                        : context.tr("Downloaded episode {value1}", {
-                            'value1': job.episode,
-                          }),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                  const SizedBox(height: 5),
-                  Text(
-                    [
-                      'Available offline',
-                      job.quality,
-                      job.audioLabel,
-                      job.providerName,
-                    ].whereType<String>().join(' • '),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
-                ],
-              ),
-            ),
-            Icon(
-              Icons.play_arrow_rounded,
-              color: palette.primaryText.withValues(alpha: .8),
-            ),
-          ],
-        ),
-      ),
+        if (job.audioLabel?.isNotEmpty == true)
+          _MetaPill(label: job.audioLabel!),
+      ],
     );
   }
 }
@@ -5313,68 +6991,19 @@ class _LibraryStreamCard extends StatelessWidget {
   final VoidCallback onPressed;
 
   @override
-  Widget build(BuildContext context) {
-    final palette = context.appPalette;
-    final icon = switch (source.origin) {
+  Widget build(BuildContext context) => _SourceCard(
+    title: source.title,
+    provider: source.subtitle,
+    icon: switch (source.origin) {
       LibraryEpisodeOrigin.device => Icons.video_file_rounded,
       LibraryEpisodeOrigin.jellyfin => Icons.live_tv_rounded,
       LibraryEpisodeOrigin.plex => Icons.connected_tv_rounded,
-    };
-    return TvFocusable(
-      onPressed: onPressed,
-      borderRadius: BorderRadius.circular(18),
-      focusScale: 1.015,
-      child: Container(
-        height: 104,
-        padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 16),
-        decoration: BoxDecoration(
-          color: palette.surface,
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(color: palette.primaryText.withValues(alpha: .08)),
-        ),
-        child: Row(
-          children: [
-            Container(
-              width: 48,
-              height: 48,
-              decoration: BoxDecoration(
-                color: palette.secondaryAccent.withValues(alpha: .18),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Icon(icon, color: palette.secondaryAccent),
-            ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    source.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                  const SizedBox(height: 5),
-                  Text(
-                    '${source.subtitle}'
-                    '${ambiguous ? ' • Multiple exact matches; choose manually' : ''}',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
-                ],
-              ),
-            ),
-            Icon(
-              Icons.chevron_right_rounded,
-              color: palette.primaryText.withValues(alpha: .7),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+    },
+    detail: ambiguous
+        ? context.tr('Multiple exact matches; choose manually')
+        : null,
+    onPressed: onPressed,
+  );
 }
 
 class _WebStreamCard extends StatelessWidget {
@@ -5389,68 +7018,33 @@ class _WebStreamCard extends StatelessWidget {
   final VoidCallback? onLongPress;
 
   @override
-  Widget build(BuildContext context) {
-    final palette = context.appPalette;
-    return TvFocusable(
-      onPressed: onPressed,
-      onLongPress: onLongPress,
-      borderRadius: BorderRadius.circular(18),
-      focusScale: 1.015,
-      child: Container(
-        height: 104,
-        padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 16),
-        decoration: BoxDecoration(
-          color: context.appPalette.surface,
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(
-            color: context.appPalette.primaryText.withValues(alpha: .08),
+  Widget build(BuildContext context) => _SourceCard(
+    title: stream.displayTitle ?? stream.title,
+    provider: stream.displayProvider ?? stream.providerName,
+    detail: stream.displayDetails,
+    icon: Icons.language_rounded,
+    quality: _sourceQualityLabel(
+      stream.quality,
+      height: webStreamQualityHeight(stream),
+    ),
+    onPressed: onPressed,
+    onLongPress: onLongPress,
+    tags: [
+      _MetaPill(label: stream.effectiveAudioCapability.pickerLabel),
+      if (stream.subtitleUri != null)
+        _MetaPill(
+          label: context.tr(
+            const {
+                  'en',
+                  'eng',
+                  'english',
+                }.contains(stream.subtitleLanguage?.trim().toLowerCase())
+                ? 'English captions'
+                : 'Captions',
           ),
         ),
-        child: Row(
-          children: [
-            Container(
-              width: 48,
-              height: 48,
-              decoration: BoxDecoration(
-                color: palette.accent.withValues(alpha: .18),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: const Icon(Icons.play_circle_outline_rounded),
-            ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    stream.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                  const SizedBox(height: 5),
-                  Text(
-                    '${stream.providerName} / '
-                    '${stream.effectiveAudioCapability.pickerLabel}'
-                    '${stream.quality == null ? '' : ' / ${stream.quality}'}'
-                    '${stream.subtitleUri == null ? '' : ' / English captions'}',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
-                ],
-              ),
-            ),
-            Icon(
-              Icons.chevron_right_rounded,
-              color: palette.primaryText.withValues(alpha: .7),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+    ],
+  );
 }
 
 class _ReleaseCard extends StatelessWidget {
@@ -5459,163 +7053,69 @@ class _ReleaseCard extends StatelessWidget {
     required this.onPressed,
     required this.onLongPress,
     required this.recommended,
+    this.inAccount = false,
+    this.cached = false,
+    this.accountStatus,
+    this.storage,
   });
 
   final ReleaseCandidate release;
   final VoidCallback onPressed;
   final VoidCallback? onLongPress;
   final bool recommended;
+  final bool inAccount;
+  final bool cached;
+  final String? accountStatus;
+  final DirectTorrentCapability? storage;
 
   @override
   Widget build(BuildContext context) {
     final palette = context.appPalette;
-    return TvFocusable(
+    final capability = storage;
+    final estimate =
+        capability == null || capability.minimumBufferBytes != 0 || inAccount
+        ? null
+        : estimatedTorrentStorageBytes(capability, release);
+    return _SourceCard(
+      title: _releaseCardDisplayTitle(release),
+      provider: release.provider ?? context.tr('User source'),
+      quality: _sourceQualityLabel(
+        release.quality,
+        height: releaseQualityHeight(release),
+      ),
+      icon: inAccount
+          ? Icons.cloud_done_rounded
+          : Icons.play_circle_outline_rounded,
       onPressed: onPressed,
       onLongPress: onLongPress,
-      borderRadius: BorderRadius.circular(18),
-      focusScale: 1.015,
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final compact = constraints.maxWidth < 560;
-          final compactMetadata = <String>[
-            releaseAudioPickerLabel(release),
-            release.provider ?? '',
-            release.seeders > 0 ? '${release.seeders} seeders' : '',
-            release.sizeLabel ?? '',
-          ].where((label) => label.isNotEmpty).join(' • ');
-          return Container(
-            height: 126,
-            padding: EdgeInsets.symmetric(
-              horizontal: compact ? 14 : 22,
-              vertical: 17,
-            ),
-            color: palette.surface,
-            child: Row(
-              children: [
-                Container(
-                  width: compact ? 64 : 92,
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      colors: [palette.accent, palette.secondaryAccent],
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                    ),
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  child: Center(
-                    child: Text(
-                      release.quality?.toUpperCase() ?? 'AUTO',
-                      style: TextStyle(
-                        color: contrastForeground(palette.accent),
-                        fontSize: compact ? 15 : 19,
-                        fontWeight: FontWeight.w900,
-                      ),
-                    ),
-                  ),
-                ),
-                SizedBox(width: compact ? 12 : 20),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Text(
-                        release.releaseName.replaceAll('\n', ' • '),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.titleMedium
-                            ?.copyWith(fontWeight: FontWeight.w700),
-                      ),
-                      SizedBox(height: compact ? 6 : 9),
-                      if (compact)
-                        Text(
-                          compactMetadata,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.bodySmall,
-                        )
-                      else
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 6,
-                          children: [
-                            if (recommended)
-                              _MetaPill(
-                                label: context.tr("RECOMMENDED"),
-                                color: Color(0xFF67D49B),
-                              ),
-                            _MetaPill(
-                              label: releaseAudioPickerLabel(release),
-                              color: release.isDubbed
-                                  ? const Color(0xFFFFB86C)
-                                  : palette.secondaryAccent,
-                            ),
-                            if (isTvSafeRelease(release))
-                              _MetaPill(
-                                label: context.tr("TV SAFE"),
-                                color: Color(0xFF67D49B),
-                              ),
-                            if (release.hasSubtitles && release.isDubbed)
-                              _MetaPill(
-                                label: context.tr("SUBTITLES"),
-                                color: palette.secondaryAccent,
-                              ),
-                            if (release.codec case final codec?)
-                              _MetaPill(label: codec),
-                            if (release.isHdr)
-                              _MetaPill(
-                                label: context.tr("HDR"),
-                                color: Color(0xFFFFD166),
-                              ),
-                            if (release.isBatch)
-                              _MetaPill(label: context.tr("BATCH")),
-                          ],
-                        ),
-                    ],
-                  ),
-                ),
-                if (!compact) ...[
-                  const SizedBox(width: 18),
-                  SizedBox(
-                    width: 190,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Text(
-                          [
-                            if (release.seeders > 0)
-                              '● ${release.seeders} seeders',
-                            if (release.sizeLabel != null) release.sizeLabel!,
-                          ].join('  •  '),
-                          style: Theme.of(context).textTheme.bodyMedium,
-                        ),
-                        const SizedBox(height: 7),
-                        Text(
-                          release.provider ?? 'User source',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: palette.mutedText,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 18),
-                ] else
-                  const SizedBox(width: 10),
-                Icon(
-                  Icons.play_circle_fill_rounded,
-                  color: palette.accentBright,
-                  size: compact ? 24 : 34,
-                ),
-              ],
-            ),
-          );
-        },
-      ),
+      detail: [
+        if (release.seeders > 0) '${release.seeders} seeders',
+        if (release.sizeLabel != null) release.sizeLabel!,
+        if (estimate != null)
+          context.tr('Est. {size} free needed', {
+            'size': torrentStorageSizeLabel(estimate),
+          }),
+      ].join(' • '),
+      tags: [
+        if (!inAccount) _MetaPill(label: releaseAudioPickerLabel(release)),
+        if (cached || inAccount)
+          _MetaPill(
+            label: context.tr(cached ? 'CACHED' : 'IN YOUR DEBRID'),
+            color: cached ? _cachedSourceColor(context) : palette.accentBright,
+          ),
+        if (accountStatus != null) _MetaPill(label: context.tr(accountStatus!)),
+        if (recommended)
+          _MetaPill(
+            label: context.tr('RECOMMENDED'),
+            color: palette.accentBright,
+          ),
+        if (isTvSafeRelease(release)) _MetaPill(label: context.tr('TV SAFE')),
+        if (release.hasSubtitles && release.isDubbed)
+          _MetaPill(label: context.tr('SUBTITLES')),
+        if (release.codec case final codec?) _MetaPill(label: codec),
+        if (release.isHdr) _MetaPill(label: context.tr('HDR')),
+        if (release.isBatch) _MetaPill(label: context.tr('BATCH')),
+      ],
     );
   }
 }
@@ -5625,6 +7125,7 @@ class _FilterButton extends StatelessWidget {
     required this.label,
     required this.selected,
     required this.onPressed,
+    this.enabled = true,
     this.focusNode,
     this.onKeyEvent,
     super.key,
@@ -5633,6 +7134,7 @@ class _FilterButton extends StatelessWidget {
   final String label;
   final bool selected;
   final VoidCallback onPressed;
+  final bool enabled;
   final FocusNode? focusNode;
   final FocusOnKeyEventCallback? onKeyEvent;
 
@@ -5641,6 +7143,7 @@ class _FilterButton extends StatelessWidget {
     final palette = context.appPalette;
     return TvFocusable(
       onPressed: onPressed,
+      enabled: enabled,
       focusNode: focusNode,
       onKeyEvent: onKeyEvent,
       borderRadius: BorderRadius.circular(999),
@@ -5654,7 +7157,9 @@ class _FilterButton extends StatelessWidget {
         child: Text(
           label,
           style: Theme.of(context).textTheme.labelLarge?.copyWith(
-            color: selected
+            color: !enabled
+                ? palette.mutedText.withValues(alpha: .6)
+                : selected
                 ? contrastForeground(palette.accentBright)
                 : palette.primaryText,
           ),
@@ -5699,17 +7204,22 @@ class _CompactAction extends StatelessWidget {
   Widget build(BuildContext context) {
     return TvFocusable(
       onPressed: onPressed,
-      borderRadius: BorderRadius.circular(10),
+      borderRadius: BorderRadius.circular(TetoBoxStyle.radius),
       focusScale: 1.03,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        color: context.appPalette.surface,
+        decoration: TetoBoxStyle.decoration(context.appPalette),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             Icon(icon, size: 18),
             const SizedBox(width: 7),
-            Text(label, style: Theme.of(context).textTheme.labelLarge),
+            Flexible(
+              child: LocalizedText(
+                label,
+                style: Theme.of(context).textTheme.labelLarge,
+              ),
+            ),
           ],
         ),
       ),
@@ -5854,35 +7364,29 @@ class _Message extends StatelessWidget {
     required this.title,
     required this.body,
     required this.action,
+    this.showSetupOptions = false,
   });
 
   final IconData icon;
   final String title;
   final String body;
   final Widget action;
+  final bool showSetupOptions;
 
   @override
-  Widget build(BuildContext context) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(icon, size: 68, color: context.appPalette.mutedText),
-        const SizedBox(height: 16),
-        Text(title, style: Theme.of(context).textTheme.headlineSmall),
-        const SizedBox(height: 8),
-        SizedBox(
-          width: 560,
-          child: Text(
-            context.tr(body),
-            textAlign: TextAlign.center,
-            style: Theme.of(context).textTheme.bodyLarge,
-          ),
-        ),
-        const SizedBox(height: 22),
-        action,
-      ],
-    );
-  }
+  Widget build(BuildContext context) => showSetupOptions
+      ? StreamSourceSetupPanel(
+          icon: icon,
+          title: title,
+          message: body,
+          action: action,
+        )
+      : TetoBrowseStatus(
+          icon: icon,
+          title: title,
+          message: body,
+          actions: action,
+        );
 }
 
 class _BackButton extends StatelessWidget {
@@ -5892,18 +7396,7 @@ class _BackButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return TvFocusable(
-      autofocus: true,
-      onPressed: onPressed,
-      borderRadius: BorderRadius.circular(10),
-      child: ColoredBox(
-        color: context.appPalette.surface,
-        child: const Padding(
-          padding: EdgeInsets.all(10),
-          child: Icon(Icons.arrow_back_rounded, size: 20),
-        ),
-      ),
-    );
+    return TetoBackButton(autofocus: true, onPressed: onPressed);
   }
 }
 
@@ -5920,23 +7413,24 @@ class _ActionButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final foreground = contrastForeground(context.appPalette.primaryText);
+    final palette = context.appPalette;
     return TvFocusable(
       onPressed: onPressed,
-      borderRadius: BorderRadius.circular(10),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-        color: context.appPalette.primaryText,
+        decoration: TetoBoxStyle.decoration(palette),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, color: foreground, size: 19),
+            Icon(icon, color: palette.accentBright, size: 19),
             const SizedBox(width: 8),
-            Text(
-              label,
-              style: Theme.of(
-                context,
-              ).textTheme.labelLarge?.copyWith(color: foreground),
+            Flexible(
+              child: LocalizedText(
+                label,
+                style: Theme.of(
+                  context,
+                ).textTheme.labelLarge?.copyWith(color: palette.primaryText),
+              ),
             ),
           ],
         ),

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:anime_tv/core/preferences/playback_audio_preference.dart';
+import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:anime_tv/features/settings/application/display_preferences_controller.dart';
 import 'package:anime_tv/features/streaming/application/next_episode_preparation_controller.dart';
 import 'package:anime_tv/features/watch_together/application/watch_party_controller.dart';
@@ -79,23 +80,51 @@ final watchPartyPlayerRouteHandoffProvider =
 /// disposal from an old engine cannot clear its replacement's barrier.
 class WatchPartyPlayerRouteHandoffController {
   Object? _owner;
+  Object? _releasedOwner;
   WatchPartyPlayerRouteHandoff? _handoff;
+  Future<void> Function()? _onReleasedPlayerAbandoned;
   Future<bool>? _inFlight;
 
   bool get hasActivePlayer => _handoff != null;
+  Object? get activePlayerOwner => _owner;
+  bool get activePlayerReleased =>
+      _owner != null && identical(_releasedOwner, _owner);
 
-  void bind(Object owner, WatchPartyPlayerRouteHandoff handoff) {
+  bool ownsPlayer(Object owner) => identical(_owner, owner);
+
+  void bind(
+    Object owner,
+    WatchPartyPlayerRouteHandoff handoff, {
+    Future<void> Function()? onReleasedPlayerAbandoned,
+  }) {
+    if (!identical(_owner, owner)) _releasedOwner = null;
     _owner = owner;
     _handoff = handoff;
+    _onReleasedPlayerAbandoned = onReleasedPlayerAbandoned;
   }
 
   void unbind(Object owner) {
     if (!identical(_owner, owner)) return;
     _owner = null;
+    _releasedOwner = null;
     _handoff = null;
+    _onReleasedPlayerAbandoned = null;
+  }
+
+  /// A canceled guest request cannot resurrect an engine already disposed.
+  /// Only that registration may exit its released route; a replacement player
+  /// must never be dismissed by an older follow operation.
+  Future<void> abandonReleasedPlayer(Object owner) async {
+    if (!ownsPlayer(owner) || !activePlayerReleased) return;
+    try {
+      await _onReleasedPlayerAbandoned?.call();
+    } catch (_) {
+      // The player owns its route recovery and may already be disposing.
+    }
   }
 
   Future<bool> releaseActivePlayer() {
+    if (activePlayerReleased) return Future<bool>.value(true);
     final active = _inFlight;
     if (active != null) return active;
     final owner = _owner;
@@ -111,7 +140,9 @@ class WatchPartyPlayerRouteHandoffController {
   Future<bool> _run(Object owner, WatchPartyPlayerRouteHandoff handoff) async {
     try {
       final released = await handoff();
-      return released && identical(_owner, owner);
+      if (!released || !ownsPlayer(owner)) return false;
+      _releasedOwner = owner;
+      return true;
     } catch (_) {
       return false;
     }
@@ -168,6 +199,8 @@ class WatchPartyMediaFollowQueue {
   }
 
   bool get hasPending => _latest != null;
+
+  void clear() => _latest = null;
 }
 
 /// Caps automatic retry churn when a mounted player cannot release its
@@ -204,6 +237,11 @@ class WatchPartyMediaFollowRetryBudget {
     _mediaKey = null;
     _attempts = 0;
   }
+
+  void clear() {
+    _mediaKey = null;
+    _attempts = 0;
+  }
 }
 
 /// Converts authenticated room snapshots into catalog-only navigation.
@@ -227,7 +265,10 @@ class WatchPartyGuestMediaFollowPlanner {
       _highestRevision = -1;
       _activeTargetKey = null;
     }
-    if (session == null || session.role != WatchPartyRole.guest) return null;
+    if (!_watchPartyCanFollow(party) || session == null) {
+      _activeTargetKey = null;
+      return null;
+    }
     final snapshot = party.snapshot;
     if (snapshot == null || snapshot.roomCode != session.roomCode) return null;
     if (snapshot.revision < _highestRevision) return null;
@@ -289,6 +330,36 @@ class WatchPartyGuestMediaFollowPlanner {
   bool ownsTarget(WatchPartyMediaFollowRequest request) =>
       request.sessionGeneration == _sessionGeneration &&
       _activeTargetKey == request.mediaKey;
+
+  /// Claims do not authorize navigation after a role, room, connection, or
+  /// host-media change while an asynchronous preparation/release is pending.
+  bool isCurrentTarget(
+    WatchPartyMediaFollowRequest request,
+    WatchPartyState party,
+  ) {
+    if (!ownsTarget(request) ||
+        !identical(party.session, _session) ||
+        !_watchPartyCanFollow(party)) {
+      return false;
+    }
+    final media = party.snapshot!.media!;
+    return party.session!.roomCode == request.roomCode &&
+        media.anilistId == request.anilistId &&
+        media.episode == request.episode &&
+        media.sourceDescriptor?.sourceKey == request.sourceKey &&
+        media.sourceDescriptor?.fingerprint == request.sourceFingerprint;
+  }
+}
+
+bool _watchPartyCanFollow(WatchPartyState party) {
+  final session = party.session;
+  final snapshot = party.snapshot;
+  return party.connection == WatchPartyConnection.connected &&
+      session?.role == WatchPartyRole.guest &&
+      snapshot?.role == WatchPartyRole.guest &&
+      snapshot?.roomCode == session?.roomCode &&
+      _safeCatalogTarget(snapshot?.media) != null &&
+      party.attachedMedia?.kind != 'private';
 }
 
 typedef _SafeCatalogTarget = ({
@@ -357,6 +428,7 @@ String watchPartyCatalogFollowLocation(
   final query = <String, String>{
     'anilistId': '${target.anilistId}',
     'episode': '${target.episode}',
+    if (media.format == 'MOVIE') 'format': 'MOVIE',
     'title': title,
     'titleEnglish': ?titleEnglish,
     'titleRomaji': ?titleRomaji,
@@ -446,14 +518,34 @@ class _WatchPartyMediaFollowScopeState
   final _retryBudget = WatchPartyMediaFollowRetryBudget();
   Timer? _retryTimer;
   bool _navigationScheduled = false;
+  bool _lobbyReturnInFlight = false;
+  ({WatchPartySession session, int revision})? _lobbyReturn;
+  int _lobbyReturnAttempts = 0;
 
   @override
   void initState() {
     super.initState();
-    _partySubscription = ref.listenManual(
-      watchPartyControllerProvider,
-      (_, _) => _evaluate(),
-    );
+    _partySubscription = ref.listenManual(watchPartyControllerProvider, (
+      previous,
+      next,
+    ) {
+      if (previous?.session == next.session &&
+          next.session?.role == WatchPartyRole.guest &&
+          next.snapshot?.role == WatchPartyRole.guest &&
+          next.connection == WatchPartyConnection.connected &&
+          next.snapshot?.media == null &&
+          previous?.snapshot?.media != null &&
+          next.snapshot!.revision > previous!.snapshot!.revision) {
+        _lobbyReturn = (
+          session: next.session!,
+          revision: next.snapshot!.revision,
+        );
+        _lobbyReturnAttempts = 0;
+        _retryTimer?.cancel();
+        _retryTimer = null;
+      }
+      _evaluate();
+    });
     _affinitySubscription = ref.listenManual(
       watchPartyPlaybackAffinityProvider,
       (_, _) => _evaluate(),
@@ -463,11 +555,40 @@ class _WatchPartyMediaFollowScopeState
 
   void _evaluate() {
     if (!mounted) return;
+    final party = ref.read(watchPartyControllerProvider);
+    final lobbyReturn = _lobbyReturn;
+    if (lobbyReturn != null && !_lobbyReturnMatchesMembership(lobbyReturn)) {
+      _lobbyReturn = null;
+    }
     final request = _planner.evaluate(
-      ref.read(watchPartyControllerProvider),
+      party,
       affinity: ref.read(watchPartyPlaybackAffinityProvider),
     );
+    if (!_watchPartyCanFollow(party)) {
+      _queue.clear();
+      _retryBudget.clear();
+      if (_lobbyReturn != null) {
+        if (party.connection == WatchPartyConnection.connected) {
+          _scheduleLobbyReturn();
+        }
+        return;
+      }
+      _retryTimer?.cancel();
+      _retryTimer = null;
+      // Navigation can reject after a successful release and leave recovery
+      // in a retry timer. Canceling that timer must also finish the old route;
+      // an accepted replacement clears this released registration on bind.
+      final handoff = ref.read(watchPartyPlayerRouteHandoffProvider);
+      final owner = handoff.activePlayerOwner;
+      if (owner != null && handoff.activePlayerReleased) {
+        unawaited(handoff.abandonReleasedPlayer(owner));
+      }
+      return;
+    }
     if (request == null) return;
+    _recordFollowEvent('guest_follow_target_received', {
+      'source_specific': request.sourceKey != null,
+    });
     if (_retryBudget.observe(request)) {
       _retryTimer?.cancel();
       _retryTimer = null;
@@ -481,6 +602,7 @@ class _WatchPartyMediaFollowScopeState
   Future<void> _drainNavigation() async {
     PreparedNextEpisode? ownedPrepared;
     WatchPartyMediaFollowRequest? retryCandidate;
+    Object? releasedOwner;
     try {
       if (!mounted) return;
       final initialLatest = _queue.takeLatest();
@@ -488,8 +610,14 @@ class _WatchPartyMediaFollowScopeState
       WatchPartyMediaFollowRequest latest = initialLatest;
       retryCandidate = latest;
       while (mounted) {
+        if (!_requestIsCurrent(latest)) return;
+        final routeHandoff = ref.read(watchPartyPlayerRouteHandoffProvider);
+        if (releasedOwner != null && !routeHandoff.ownsPlayer(releasedOwner)) {
+          return;
+        }
         final current = widget.router.routeInformationProvider.value.uri;
-        if (watchPartyRouteMatchesTarget(current, latest)) {
+        if (watchPartyRouteMatchesTarget(current, latest) &&
+            !routeHandoff.activePlayerReleased) {
           _retryBudget.reset(latest);
           retryCandidate = null;
           return;
@@ -513,15 +641,29 @@ class _WatchPartyMediaFollowScopeState
           retryCandidate = latest;
           continue;
         }
-
-        final routeHandoff = ref.read(watchPartyPlayerRouteHandoffProvider);
+        if (!_requestIsCurrent(latest)) return;
+        if (releasedOwner != null && !routeHandoff.ownsPlayer(releasedOwner)) {
+          return;
+        }
+        // A resolver/player may have reached the target while preparation was
+        // pending. Do not dispose the newly arrived, already-correct player.
+        final beforeRelease = widget.router.routeInformationProvider.value.uri;
+        if (watchPartyRouteMatchesTarget(beforeRelease, latest) &&
+            !routeHandoff.activePlayerReleased) {
+          _retryBudget.reset(latest);
+          retryCandidate = null;
+          return;
+        }
         if (routeHandoff.hasActivePlayer) {
+          final releaseOwner = routeHandoff.activePlayerOwner;
           final released = await routeHandoff.releaseActivePlayer();
           if (!released || !mounted) {
+            _recordFollowEvent('guest_follow_player_release_failed');
             if (mounted) _scheduleNavigationRetry(latest);
             retryCandidate = null;
             return;
           }
+          releasedOwner = releaseOwner;
           final supersedingAfterRelease = _queue.takeLatest();
           if (supersedingAfterRelease != null) {
             await _closePreparedWatchPartyTarget(ownedPrepared);
@@ -531,8 +673,13 @@ class _WatchPartyMediaFollowScopeState
             continue;
           }
         }
+        if (!_requestIsCurrent(latest)) return;
+        if (releasedOwner != null && !routeHandoff.ownsPlayer(releasedOwner)) {
+          return;
+        }
         final refreshed = widget.router.routeInformationProvider.value.uri;
-        if (watchPartyRouteMatchesTarget(refreshed, latest)) {
+        if (watchPartyRouteMatchesTarget(refreshed, latest) &&
+            !routeHandoff.activePlayerReleased) {
           _retryBudget.reset(latest);
           retryCandidate = null;
           return;
@@ -540,6 +687,7 @@ class _WatchPartyMediaFollowScopeState
 
         final prepared = ownedPrepared;
         if (prepared != null) {
+          _recordFollowEvent('guest_follow_navigation', {'prepared': true});
           final lease = prepared.launch.stream.playbackLease;
           if (latest.sourceKey case final sourceKey?) {
             ref
@@ -561,18 +709,31 @@ class _WatchPartyMediaFollowScopeState
           _trackRouteReplacement(
             navigation,
             latest,
+            releasedOwner: releasedOwner,
             onRejected: () async => lease?.close(),
           );
         } else {
-          _trackRouteReplacement(_replaceRoute(latest.location), latest);
+          _recordFollowEvent('guest_follow_navigation', {'prepared': false});
+          _trackRouteReplacement(
+            _replaceRoute(latest.location),
+            latest,
+            releasedOwner: releasedOwner,
+          );
         }
+        releasedOwner = null;
         retryCandidate = null;
         return;
       }
     } catch (_) {
+      _recordFollowEvent('guest_follow_navigation_failed');
       final failed = retryCandidate;
       if (mounted && failed != null) _scheduleNavigationRetry(failed);
     } finally {
+      if (releasedOwner != null && mounted && _lobbyReturn == null) {
+        await ref
+            .read(watchPartyPlayerRouteHandoffProvider)
+            .abandonReleasedPlayer(releasedOwner);
+      }
       await _closePreparedWatchPartyTarget(ownedPrepared);
       _navigationScheduled = false;
       if (mounted && _queue.hasPending) {
@@ -580,6 +741,96 @@ class _WatchPartyMediaFollowScopeState
         scheduleMicrotask(_drainNavigation);
       }
     }
+  }
+
+  void _scheduleLobbyReturn() {
+    if (_lobbyReturnInFlight || _retryTimer != null) return;
+    _lobbyReturnInFlight = true;
+    scheduleMicrotask(() async {
+      final request = _lobbyReturn;
+      try {
+        if (request != null) await _returnToPartyLobby(request);
+      } finally {
+        _lobbyReturnInFlight = false;
+        if (mounted && _lobbyReturn != null && _lobbyReturn != request) {
+          _scheduleLobbyReturn();
+        }
+      }
+    });
+  }
+
+  bool _lobbyReturnIsCurrent(
+    ({WatchPartySession session, int revision}) request,
+  ) =>
+      _lobbyReturnMatchesMembership(request) &&
+      ref.read(watchPartyControllerProvider).connection ==
+          WatchPartyConnection.connected;
+
+  bool _lobbyReturnMatchesMembership(
+    ({WatchPartySession session, int revision}) request,
+  ) {
+    if (!mounted) return false;
+    final party = ref.read(watchPartyControllerProvider);
+    return identical(party.session, request.session) &&
+        party.session?.role == WatchPartyRole.guest &&
+        party.snapshot?.role == WatchPartyRole.guest &&
+        party.snapshot?.roomCode == request.session.roomCode &&
+        party.snapshot?.media == null &&
+        (party.snapshot?.revision ?? -1) >= request.revision;
+  }
+
+  Future<void> _returnToPartyLobby(
+    ({WatchPartySession session, int revision}) request,
+  ) async {
+    if (!_lobbyReturnIsCurrent(request)) return;
+    final handoff = ref.read(watchPartyPlayerRouteHandoffProvider);
+    final owner = handoff.activePlayerOwner;
+    try {
+      if (handoff.hasActivePlayer && !await handoff.releaseActivePlayer()) {
+        _scheduleLobbyReturnRetry(request);
+        return;
+      }
+      if (!_lobbyReturnIsCurrent(request) ||
+          (owner != null && !handoff.ownsPlayer(owner))) {
+        return;
+      }
+      if (widget.router.routeInformationProvider.value.uri.path !=
+          '/watch-together') {
+        final replacement = widget.routeReplacement;
+        if (replacement != null) {
+          await replacement('/watch-together');
+        } else {
+          // The decoder has been released. Replace the old resolver/player
+          // stack, not merely a dialog over a still-playing native surface.
+          widget.router.go('/watch-together');
+        }
+      }
+      if (mounted && _lobbyReturn == request) _lobbyReturn = null;
+      _recordFollowEvent('guest_returned_to_party_browsing');
+    } catch (_) {
+      _recordFollowEvent('guest_party_return_failed');
+      _scheduleLobbyReturnRetry(request);
+    } finally {
+      if (mounted && !_lobbyReturnMatchesMembership(request) && owner != null) {
+        await handoff.abandonReleasedPlayer(owner);
+      }
+    }
+  }
+
+  void _scheduleLobbyReturnRetry(
+    ({WatchPartySession session, int revision}) request,
+  ) {
+    if (!_lobbyReturnIsCurrent(request)) return;
+    _retryTimer?.cancel();
+    final delay = _lobbyReturnAttempts++ < 3
+        ? const Duration(milliseconds: 400)
+        : const Duration(seconds: 5);
+    _retryTimer = Timer(delay, () {
+      _retryTimer = null;
+      if (_lobbyReturn == request && _lobbyReturnIsCurrent(request)) {
+        _evaluate();
+      }
+    });
   }
 
   Future<PreparedNextEpisode?> _takePreparedTarget({
@@ -610,36 +861,55 @@ class _WatchPartyMediaFollowScopeState
         request,
       );
 
+  bool _requestIsCurrent(WatchPartyMediaFollowRequest request) =>
+      mounted &&
+      _planner.isCurrentTarget(request, ref.read(watchPartyControllerProvider));
+
+  bool _routeMatchesLivePlayer(WatchPartyMediaFollowRequest request) =>
+      _routeMatches(request) &&
+      !ref.read(watchPartyPlayerRouteHandoffProvider).activePlayerReleased;
+
   void _trackRouteReplacement(
     Future<void> navigation,
     WatchPartyMediaFollowRequest request, {
+    Object? releasedOwner,
     Future<void> Function()? onRejected,
   }) {
     // GoRouter's replacement future normally completes when the destination
     // later pops, so route acceptance is observed on the next frame instead
     // of awaiting that future.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _routeMatches(request)) _retryBudget.reset(request);
+      if (mounted && _routeMatchesLivePlayer(request)) {
+        _retryBudget.reset(request);
+      }
     });
     unawaited(
       navigation.then<void>(
         (_) {
-          if (mounted && _routeMatches(request)) _retryBudget.reset(request);
+          if (mounted && _routeMatchesLivePlayer(request)) {
+            _retryBudget.reset(request);
+          }
         },
         onError: (Object _, StackTrace _) async {
-          if (mounted && _routeMatches(request)) {
+          if (mounted && _routeMatchesLivePlayer(request)) {
             _retryBudget.reset(request);
             return;
           }
           await onRejected?.call();
-          if (mounted) _scheduleNavigationRetry(request);
+          if (_requestIsCurrent(request)) {
+            _scheduleNavigationRetry(request);
+          } else if (mounted && releasedOwner != null) {
+            await ref
+                .read(watchPartyPlayerRouteHandoffProvider)
+                .abandonReleasedPlayer(releasedOwner);
+          }
         },
       ),
     );
   }
 
   void _scheduleNavigationRetry(WatchPartyMediaFollowRequest request) {
-    if (!_planner.ownsTarget(request)) return;
+    if (!_requestIsCurrent(request)) return;
     final retryDelay = _retryBudget.nextDelay(request);
     final exhausted = retryDelay == null;
     final delay = retryDelay ?? _retryBudget.recoveryDelay;
@@ -650,6 +920,21 @@ class _WatchPartyMediaFollowScopeState
       if (exhausted) _retryBudget.reset(request);
       _evaluate();
     });
+  }
+
+  void _recordFollowEvent(
+    String event, [
+    Map<String, Object?> details = const {},
+  ]) {
+    unawaited(
+      TetoTvDatabase.instance
+          .recordDiagnosticEvent(
+            category: 'watch-party',
+            message: 'Watch Party guest follow',
+            details: {'event': event, ...details},
+          )
+          .catchError((_) {}),
+    );
   }
 
   @override

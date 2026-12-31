@@ -3,8 +3,10 @@ description: A TV-first anime tracking and playback client.
 publish_to: 'none'
 # Public and Beta artifacts built from the same source use one monotonically
 # increasing Android versionCode. The project default carries the Beta display
-# version; the Public universal APK overrides the build name to the 1.x line.
-version: 2.0.75+410052
+# version; Public overrides use 1.x, or 0.x for pre-launch testing.
+# Matching Public/Beta counterparts may share a code for explicit channel
+# switching; later releases must not use a lower Android code.
+version: 1.0.94+410094
 
 environment:
   sdk: ^3.12.2
@@ -26,11 +28,16 @@ dependencies:
   media_kit_libs_android_video:
     path: third_party/media_kit_libs_android_video
   media_kit_video: ^2.0.1
+  # Desktop libmpv runtime; never substitutes the source-built Android engine.
+  media_kit_libs_windows_video: 1.0.11
   qr_flutter: ^4.1.0
   cached_network_image: ^3.4.1
   flutter_cache_manager: ^3.4.2
   crypto: ^3.0.6
   cryptography: ^2.7.0
+  # Standard SRP-6a pairing: short codes authenticate a random session key,
+  # rather than becoming the account-transfer encryption key themselves.
+  pointycastle: 4.0.0
   xml: ^6.6.1
   # Streamed CBZ/ZIP support for the developer Manga Preview. Archives are
   # extracted with TetoTV's own traversal, symlink, entry-count, and size
@@ -39,6 +46,14 @@ dependencies:
   path: ^1.9.1
   path_provider: ^2.1.5
   sqflite: ^2.4.2
+  sqflite_common_ffi: ^2.3.6
+  file_selector_windows: 0.9.3+6
+  file_selector_platform_interface: 2.7.0
+  url_launcher_windows: 3.1.6
+  url_launcher_platform_interface: 2.3.2
+  # Windows-only official-provider trailer embeds; Android keeps its bridge.
+  webview_windows: 0.4.0
+  bonsoir: 7.1.5
   # Local compatibility and security patch: QuickJS 2026-06-04 is built from
   # pinned source, while the bridge preserves flutter_js's FFI ABI, bounded
   # execution, and addon sandbox memory limit.
@@ -54,7 +69,8 @@ dev_dependencies:
     sdk: flutter
   flutter_lints: ^6.0.0
   flutter_launcher_icons: ^0.14.3
-  sqflite_common_ffi: ^2.3.6
+  # Parse release workflows in offline tooling contract tests (already locked).
+  yaml: 3.1.4
 
 flutter_launcher_icons:
   android: "ic_launcher"
@@ -74,7 +90,6 @@ flutter:
     - assets/fonts/NotoSansDevanagari-OFL.txt
     - assets/fonts/OFL.txt
     - assets/legal/native/GPL-2.0.txt
-    - assets/legal/aniyomi/
     - assets/legal/native/GPL-3.0.txt
     - assets/legal/native/LGPL-2.1.txt
     - assets/legal/native/LGPL-3.0.txt
@@ -98,6 +113,7 @@ flutter:
     - assets/legal/native/LIBTORRENT_ED25519_LICENSE.txt
     - assets/legal/native/BOOST_LICENSE_1_0.txt
     - assets/legal/native/OPENSSL_LICENSE.txt
+    - assets/legal/native/OKHTTP_LICENSE.txt
     - assets/legal/native/ANDROIDX_MEDIA3_LICENSE.txt
     - assets/legal/native/LIBDATACHANNEL_LICENSE.txt
     - assets/legal/native/LIBJUICE_LICENSE.txt
@@ -110,20 +126,15 @@ flutter:
     - assets/legal/native/ANDROID_NDK_R28C_NOTICE_TOOLCHAIN.txt
     - assets/legal/native/DIRECT_TORRENT_NATIVE_NOTICE.txt
     - assets/legal/native/NATIVE_PLAYBACK_NOTICE.txt
-    - assets/typescript/sucrase.js
-    - assets/typescript/SUCRASE_LICENSE.txt
-    - assets/addon_runtime/linkedom.js
-    - assets/addon_runtime/LINKEDOM_LICENSE.txt
-    - assets/addon_runtime/CRYPTO_JS_LICENSE.txt
-    - assets/addon_runtime/ANDROID_JS_RUNTIMES_LICENSE.txt
-    - assets/addon_runtime/QUICKJS_LICENSE.txt
-    - assets/addon_runtime/JS_RUNTIME_NOTICES.txt
     - assets/subtitles/libass_smoke.ass
     - assets/videos/mpv_smoke.mp4
     - third_party/discord_social_sdk/License-Notices.txt
     - docs/PRIVACY.md
     - docs/THIRD_PARTY_NOTICES.md
   fonts:
+    - family: TetoCaptionNotoSans
+      fonts:
+        - asset: assets/fonts/NotoSans-Regular.ttf
     - family: TetoDevanagari
       fonts:
         - asset: assets/fonts/NotoSansDevanagari.ttf

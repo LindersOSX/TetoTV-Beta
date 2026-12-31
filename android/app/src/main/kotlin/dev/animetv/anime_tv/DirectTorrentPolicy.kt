@@ -63,12 +63,25 @@ private data class NativeEpisodeSpan(
     val season: Int? = null,
     val explicit: Boolean = false,
     val isSpecial: Boolean = false,
+    val compactChapter: Boolean = false,
 ) {
     fun contains(episode: Int): Boolean = episode in first..last
 }
 
 /** Pure, unit-testable policy kept separate from the native torrent session. */
 internal object DirectTorrentPolicy {
+    /** Windows device names/alternate streams are not ordinary media paths.
+     * Used only by the desktop host; Android's filesystem rules are unchanged. */
+    fun isSafeWindowsRelativePath(value: String): Boolean {
+        if (value.isEmpty() || value.length > 4096 || value.startsWith('/') || value.startsWith('\\')) return false
+        val segments = value.replace('\\', '/').split('/')
+        return segments.all { segment ->
+            segment.isNotEmpty() && segment != "." && segment != ".." &&
+                !segment.endsWith('.') && !segment.endsWith(' ') &&
+                segment.none { it.code < 32 || it in "<>:\"|?*" } &&
+                !Regex("^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\\..*)?$", RegexOption.IGNORE_CASE).matches(segment)
+        }
+    }
     private val videoExtensions = setOf(
         "mkv",
         "mp4",
@@ -188,6 +201,10 @@ internal object DirectTorrentPolicy {
         val matching = mutableListOf<NativeEpisodeSpan>()
         var matchedAbsolute = false
         for (span in spans) {
+            if (span.compactChapter && requestedSeason == null && labelSeason == null) {
+                bareNumberingWasAmbiguous = true
+                continue
+            }
             if (span.isSpecial && !requestedSpecial) continue
             val observedSeason = span.season ?: labelSeason
             if (
@@ -353,6 +370,21 @@ internal object DirectTorrentPolicy {
                 season = seasonInt(match.groupValues.getOrNull(1)),
                 explicit = true,
             )
+        }
+        collect(
+            Regex(
+                """\bcap[._\s]+([1-9]\d{2,3})(?:\s*[-~]\s*([1-9]\d{2,3}))?(?![\w]|\.\d|\s*[-~]\s*\d)""",
+                RegexOption.IGNORE_CASE,
+            ),
+        ) { match ->
+            val first = match.groupValues[1].toInt()
+            val last = match.groupValues[2].toIntOrNull() ?: first
+            val season = first / 100
+            if (first % 100 == 0 || last < first || last / 100 != season) {
+                null
+            } else {
+                NativeEpisodeSpan(first % 100, last % 100, season, compactChapter = true)
+            }
         }
         collect(
             Regex(

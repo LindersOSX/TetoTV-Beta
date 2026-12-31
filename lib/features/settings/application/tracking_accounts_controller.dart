@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:anime_tv/core/network/anilist_request_gate.dart';
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:anime_tv/features/auth/application/pairing_controller.dart';
@@ -14,6 +15,8 @@ import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:anime_tv/features/tracking/application/tracking_home_provider.dart';
+import 'package:anime_tv/features/tracking/application/my_list_controller.dart';
+import 'package:anime_tv/features/tracking/application/tracking_sync_service.dart';
 
 final trackingAccountsControllerProvider =
     StateNotifierProvider<TrackingAccountsController, TrackingAccountsState>((
@@ -106,15 +109,20 @@ class TrackingAccountsController extends StateNotifier<TrackingAccountsState> {
     this._ref,
     this._tokenService, {
     Dio? dio,
+    AniListRequestGate? requestGate,
     this.diagnosticRecorder,
-  }) : _dio =
-           dio ??
-           Dio(
-             BaseOptions(
-               connectTimeout: const Duration(seconds: 12),
-               receiveTimeout: const Duration(seconds: 20),
+  }) : _dio = withAniListRequestGate(
+         dio ??
+             Dio(
+               BaseOptions(
+                 connectTimeout: const Duration(seconds: 12),
+                 receiveTimeout: const Duration(seconds: 20),
+               ),
              ),
-           ),
+         gate:
+             requestGate ??
+             (dio == null ? AniListRequestGate.shared : AniListRequestGate()),
+       ),
        super(const TrackingAccountsState());
 
   final Ref _ref;
@@ -227,6 +235,8 @@ class TrackingAccountsController extends StateNotifier<TrackingAccountsState> {
     }
     if (!mounted) return;
     _ref.invalidate(trackingHomeProvider);
+    _ref.invalidate(trackingListProvider);
+    _ref.invalidate(pendingTrackingSyncProvider);
     await load();
   }
 
@@ -237,6 +247,8 @@ class TrackingAccountsController extends StateNotifier<TrackingAccountsState> {
   }) async {
     await _tokenService.save(provider, token);
     _ref.invalidate(trackingHomeProvider);
+    _ref.invalidate(trackingListProvider);
+    _ref.invalidate(pendingTrackingSyncProvider);
     if (refreshState) await load();
   }
 
@@ -254,6 +266,8 @@ class TrackingAccountsController extends StateNotifier<TrackingAccountsState> {
       expiresAt: expiresAt,
     );
     _ref.invalidate(trackingHomeProvider);
+    _ref.invalidate(trackingListProvider);
+    _ref.invalidate(pendingTrackingSyncProvider);
     if (refreshState) await load();
   }
 
@@ -274,6 +288,8 @@ class TrackingAccountsController extends StateNotifier<TrackingAccountsState> {
     if (!mounted) return;
     state = snapshot.state;
     _ref.invalidate(trackingHomeProvider);
+    _ref.invalidate(trackingListProvider);
+    _ref.invalidate(pendingTrackingSyncProvider);
   }
 
   Future<void> refreshAfterImport() => load();
@@ -294,6 +310,18 @@ class TrackingAccountsController extends StateNotifier<TrackingAccountsState> {
     }
   }
 
+  /// Read-only identity lookup for account selectors. It does not activate,
+  /// register, or replace a profile, and does not load the user's anime lists.
+  Future<String> readUsername(TrackingProvider provider, String token) async =>
+      (await _profile(provider, token)).username;
+
+  /// Read-only identity and avatar lookup. Unlike [load], this never registers
+  /// or activates a profile or writes credentials just to render an editor.
+  Future<TrackingAccountProfile> readProfile(
+    TrackingProvider provider,
+    String token,
+  ) => _profile(provider, token);
+
   Future<bool> switchProfile(StoredTrackingProfile profile) async {
     final generation = ++_loadGeneration;
     state = TrackingAccountsState(
@@ -308,6 +336,8 @@ class TrackingAccountsController extends StateNotifier<TrackingAccountsState> {
       await _tokenService.activateProfile(profile);
       if (!mounted || generation != _loadGeneration) return false;
       _ref.invalidate(trackingHomeProvider);
+      _ref.invalidate(trackingListProvider);
+      _ref.invalidate(pendingTrackingSyncProvider);
       await load();
       return true;
     } catch (error) {
@@ -600,20 +630,8 @@ _TrackingAccountFailure _safeTrackingAccountFailure(
   );
 }
 
-Duration _trackingRetryDelay(Headers? headers) {
-  final value = headers?.value('retry-after')?.trim();
-  var seconds = value == null ? null : int.tryParse(value);
-  if (seconds == null && value != null && value.length <= 80) {
-    try {
-      seconds = HttpDate.parse(
-        value,
-      ).difference(DateTime.now().toUtc()).inSeconds;
-    } catch (_) {
-      // Never display or diagnose an untrusted header value.
-    }
-  }
-  return Duration(seconds: (seconds ?? 60).clamp(1, 3600));
-}
+Duration _trackingRetryDelay(Headers? headers) =>
+    AniListRequestGate.retryDelay(headers);
 
 String? _nonEmptyString(Object? value) {
   if (value is! String) return null;

@@ -132,7 +132,7 @@ class PairingController extends StateNotifier<AsyncValue<PairingSession?>> {
     if (_polling || client == null) return;
     final session = state.valueOrNull;
     if (session == null || session.status != PairingStatus.pending) return;
-    if (_now().isAfter(session.expiresAt)) {
+    if (!_now().toUtc().isBefore(session.expiresAt.toUtc())) {
       _pollTimer?.cancel();
       state = AsyncData(session.copyWith(status: PairingStatus.expired));
       return;
@@ -195,9 +195,31 @@ class PairingController extends StateNotifier<AsyncValue<PairingSession?>> {
       if (!mounted || generation != _generation) return;
       _consecutivePollFailures++;
       _recordFailure('poll', error);
-      if (_now().toUtc().isAfter(session.expiresAt.toUtc())) {
+      if (!_now().toUtc().isBefore(session.expiresAt.toUtc())) {
         state = AsyncData(session.copyWith(status: PairingStatus.expired));
         _pollTimer?.cancel();
+      } else if (error is TrackingPairingServiceException &&
+          error.isTransientNetworkFailure) {
+        // A brief network switch must not discard a still-valid QR code.
+        // Keep retrying with a bounded delay, never beyond the session expiry.
+        state = AsyncData(
+          session.copyWith(
+            connectionIssue: error.reasonCode == 'dns_lookup_failed'
+                ? PairingConnectionIssue.dns
+                : PairingConnectionIssue.network,
+          ),
+        );
+        _schedulePoll(
+          generation,
+          session,
+          Duration(
+            seconds: switch (_consecutivePollFailures) {
+              1 => 8,
+              2 => 15,
+              _ => 30,
+            },
+          ),
+        );
       } else if (_consecutivePollFailures >= 3) {
         state = AsyncError(error, stackTrace);
         _pollTimer?.cancel();

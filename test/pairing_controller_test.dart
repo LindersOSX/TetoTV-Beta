@@ -14,6 +14,61 @@ void main() {
 
   tearDown(() => FlutterSecureStorage.setMockInitialValues({}));
 
+  test(
+    'repeated DNS failures preserve the code then recover without a new session',
+    () async {
+      FlutterSecureStorage.setMockInitialValues({
+        authBrokerUrlStorageKey: 'https://auth.example.test',
+      });
+      var clock = DateTime.utc(2026, 10, 7, 21);
+      final events = <Map<String, Object?>>[];
+      final client =
+          _FakePairingSessionClient(
+              provider: TrackingProvider.anilist,
+              now: clock,
+              pollResult: const PairingPollResult(
+                status: PairingStatus.pending,
+              ),
+            )
+            ..pollError = TrackingPairingServiceException(
+              reasonCode: 'dns_lookup_failed',
+              message: 'Check your network.',
+            );
+      final controller = PairingController(
+        TrackingProvider.anilist,
+        storage,
+        clientFactory: (_, {required baseUrl}) => client,
+        now: () => clock,
+        diagnosticRecorder: (details) async => events.add(details),
+      );
+      addTearDown(controller.dispose);
+      await controller.start();
+      final code = controller.state.valueOrNull!.deviceCode;
+      for (var i = 0; i < 4; i++) {
+        await controller.pollNow();
+        expect(controller.state.hasError, isFalse);
+        expect(controller.state.valueOrNull!.deviceCode, code);
+        expect(
+          controller.state.valueOrNull!.connectionIssue,
+          PairingConnectionIssue.dns,
+        );
+      }
+      expect(events, hasLength(4));
+      expect(
+        events.every((event) => event['reason_code'] == 'dns_lookup_failed'),
+        isTrue,
+      );
+      expect(events.toString(), isNot(contains(code)));
+      client.pollError = null;
+      await controller.pollNow();
+      expect(controller.state.valueOrNull!.connectionIssue, isNull);
+      expect(client.createCalls, 1);
+      clock = controller.state.valueOrNull!.expiresAt;
+      await controller.pollNow();
+      expect(controller.state.valueOrNull!.status, PairingStatus.expired);
+    },
+  );
+
   test('normalizes a secure broker origin', () {
     expect(
       normalizeAuthBrokerBaseUrl('  https://auth.example.com/  '),
@@ -48,13 +103,28 @@ void main() {
 
       final effective = await effectiveAuthBrokerBaseUrl(storage);
 
-      expect(effective, 'https://tetotv-bot.wisp.uno');
+      expect(effective, 'https://tetotv.wisp.uno');
       expect(
         await storage.read(key: authBrokerUrlStorageKey),
-        'https://tetotv-bot.wisp.uno',
+        'https://tetotv.wisp.uno',
       );
     },
   );
+
+  test('migrates the previous Wispbyte override to the new domain', () async {
+    FlutterSecureStorage.setMockInitialValues({
+      authBrokerUrlStorageKey: 'https://tetotv-bot.wisp.uno/',
+    });
+
+    expect(
+      await effectiveAuthBrokerBaseUrl(storage),
+      'https://tetotv.wisp.uno',
+    );
+    expect(
+      await storage.read(key: authBrokerUrlStorageKey),
+      'https://tetotv.wisp.uno',
+    );
+  });
 
   test('preserves an explicit non-retired HTTPS broker override', () async {
     FlutterSecureStorage.setMockInitialValues({
@@ -422,6 +492,7 @@ class _FakePairingSessionClient extends TrackingPairingClient {
   final PairingSession _session;
   PairingPollResult pollResult;
   Object? createError;
+  Object? pollError;
   int createCalls = 0;
   int acknowledgeCalls = 0;
 
@@ -436,7 +507,10 @@ class _FakePairingSessionClient extends TrackingPairingClient {
   }
 
   @override
-  Future<PairingPollResult> poll(PairingSession session) async => pollResult;
+  Future<PairingPollResult> poll(PairingSession session) async {
+    if (pollError case final error?) throw error;
+    return pollResult;
+  }
 
   @override
   Future<void> acknowledge(PairingSession session) async {

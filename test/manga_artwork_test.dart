@@ -4,8 +4,11 @@ import 'dart:typed_data';
 
 import 'package:anime_tv/core/theme/app_theme.dart';
 import 'package:anime_tv/features/manga/application/manga_hub_controller.dart';
+import 'package:anime_tv/features/manga/application/manga_cover_preferences.dart';
 import 'package:anime_tv/features/manga/data/manga_catalog_client.dart';
 import 'package:anime_tv/features/manga/data/manga_page_fetch_client.dart';
+import 'package:anime_tv/features/manga/data/manga_synopsis_client.dart';
+import 'package:anime_tv/features/manga/domain/manga_extension_models.dart';
 import 'package:anime_tv/features/manga/domain/manga_reader_models.dart';
 import 'package:anime_tv/features/manga/presentation/manga_artwork.dart';
 import 'package:flutter/material.dart';
@@ -23,6 +26,46 @@ void main() {
   tearDown(() {
     FlutterSecureStorage.setMockInitialValues(<String, String>{});
   });
+
+  testWidgets(
+    'remembered cover overrides a working source without forwarding its headers',
+    (tester) async {
+      final client = _RecordingPageClient((_) async => _onePixelPng);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            mangaPageFetchClientProvider.overrideWithValue(client),
+            mangaSynopsisClientProvider.overrideWithValue(
+              _CoverMetadataClient(),
+            ),
+            mangaCoverOverrideProvider(
+              mangaCoverIdentity('Chosen Manga', language: 'en'),
+            ).overrideWith((_) async => _publicCover),
+          ],
+          child: MaterialApp(
+            theme: AppTheme.dark,
+            home: const Scaffold(
+              body: SizedBox(
+                width: 160,
+                height: 220,
+                child: MangaArtwork(
+                  uri: null,
+                  fallbackTitle: 'Chosen Manga',
+                  fallbackLanguage: 'en',
+                  headers: {'Authorization': 'private'},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(client.resources.last.uri, _publicCover);
+      expect(client.resources.last.headers, isEmpty);
+      expect(find.byType(Image), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('shows a skeleton, then securely fetched bytes with sizing', (
     tester,
@@ -236,6 +279,84 @@ void main() {
     expect(find.byIcon(Icons.menu_book_rounded), findsOneWidget);
   });
 
+  for (final reason in ['http_forbidden', 'unsupported_image', 'missing']) {
+    testWidgets('recovers $reason covers with exact public manga artwork', (
+      tester,
+    ) async {
+      final metadata = _CoverMetadataClient();
+      final client = _RecordingPageClient((resource) async {
+        if (resource.uri.host == 'source.example') {
+          throw MangaPageFetchException(
+            'Source cover failed',
+            reasonCode: reason,
+          );
+        }
+        return _onePixelPng;
+      });
+      await _pumpArtwork(
+        tester,
+        client: client,
+        metadata: metadata,
+        child: MangaArtwork(
+          uri: reason == 'missing'
+              ? null
+              : Uri.parse('https://source.example/cover'),
+          headers: const {
+            'Authorization': 'must-not-leak',
+            'Referer': 'https://source.example/',
+          },
+          fallbackTitle: 'Steins;Gate',
+          fallbackSynonyms: const ['Steins Gate'],
+          fallbackYear: 2009,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(Image), findsOneWidget);
+      expect(metadata.lookups.single.title, 'Steins;Gate');
+      expect(metadata.lookups.single.id, isEmpty);
+      expect(metadata.lookups.single.year, 2009);
+      expect(metadata.lookups.single.synonyms, ['Steins Gate']);
+      expect(client.resources.last.uri, _publicCover);
+      expect(client.resources.last.headers, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('a working source cover never calls public recovery', (
+    tester,
+  ) async {
+    final metadata = _CoverMetadataClient();
+    await _pumpArtwork(
+      tester,
+      client: _RecordingPageClient((_) async => _onePixelPng),
+      metadata: metadata,
+      child: MangaArtwork(
+        uri: Uri.parse('https://source.example/cover'),
+        fallbackTitle: 'Steins;Gate',
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(metadata.lookups, isEmpty);
+    expect(find.byType(Image), findsOneWidget);
+  });
+
+  testWidgets('no exact cover match keeps the placeholder without throwing', (
+    tester,
+  ) async {
+    final metadata = _CoverMetadataClient()..cover = null;
+    final client = _RecordingPageClient((_) async => _onePixelPng);
+    await _pumpArtwork(
+      tester,
+      client: client,
+      metadata: metadata,
+      child: const MangaArtwork(uri: null, fallbackTitle: 'Unknown manga'),
+    );
+    await tester.pumpAndSettle();
+    expect(client.resources, isEmpty);
+    expect(find.byIcon(Icons.menu_book_rounded), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('an in-flight credential read can finish after widget disposal', (
     tester,
   ) async {
@@ -260,6 +381,30 @@ void main() {
 
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('a failed disposed cover cannot start metadata recovery', (
+    tester,
+  ) async {
+    final pending = Completer<Uint8List>();
+    final metadata = _CoverMetadataClient();
+    final client = _RecordingPageClient((_) => pending.future);
+    await _pumpArtwork(
+      tester,
+      client: client,
+      metadata: metadata,
+      child: MangaArtwork(
+        uri: Uri.parse('https://source.example/cover'),
+        fallbackTitle: 'Steins;Gate',
+      ),
+    );
+    await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+    pending.completeError(
+      const MangaPageFetchException('Forbidden', reasonCode: 'http_forbidden'),
+    );
+    await tester.pumpAndSettle();
+    expect(metadata.lookups, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 Future<void> _pumpArtwork(
@@ -267,10 +412,13 @@ Future<void> _pumpArtwork(
   required MangaPageFetchClient client,
   required Widget child,
   MangaSourceCredentialStore? credentials,
+  MangaSynopsisClient? metadata,
 }) => tester.pumpWidget(
   ProviderScope(
     overrides: <Override>[
       mangaPageFetchClientProvider.overrideWithValue(client),
+      if (metadata != null)
+        mangaSynopsisClientProvider.overrideWithValue(metadata),
       if (credentials != null)
         mangaSourceCredentialStoreProvider.overrideWithValue(credentials),
     ],
@@ -282,6 +430,20 @@ Future<void> _pumpArtwork(
     ),
   ),
 );
+
+final _publicCover = Uri.parse(
+  'https://s4.anilist.co/file/anilistcdn/media/manga/cover/large/test.jpg',
+);
+
+class _CoverMetadataClient extends MangaSynopsisClient {
+  Uri? cover = _publicCover;
+  final lookups = <MangaExtensionTitle>[];
+  @override
+  Future<Uri?> lookupArtwork(MangaExtensionTitle title) async {
+    lookups.add(title);
+    return cover;
+  }
+}
 
 class _RecordingPageClient extends MangaPageFetchClient {
   _RecordingPageClient(this._load);

@@ -36,6 +36,8 @@ class AnimeSummary {
     this.studios = const [],
     this.staff = const [],
     this.characters = const [],
+    this.hasJapaneseVoiceCast = false,
+    this.countryOfOrigin,
     this.metadataSource = CatalogMetadataSource.aniList,
   });
 
@@ -66,6 +68,10 @@ class AnimeSummary {
   final List<AnimeStudio> studios;
   final List<AnimePerson> staff;
   final List<AnimeCharacter> characters;
+
+  /// Positive catalog evidence only; false means unconfirmed, not unavailable.
+  final bool hasJapaneseVoiceCast;
+  final String? countryOfOrigin;
   final CatalogMetadataSource metadataSource;
 
   String displayTitle(TitleLanguagePreference preference) =>

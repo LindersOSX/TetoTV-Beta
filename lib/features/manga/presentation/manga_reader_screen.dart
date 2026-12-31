@@ -1,11 +1,25 @@
 import 'package:anime_tv/core/localization/teto_localizations.dart';
+import 'package:anime_tv/features/manga/domain/manga_page_bookmark.dart';
+import 'package:anime_tv/features/manga/application/manga_reader_rotation.dart';
+import 'package:anime_tv/features/manga/presentation/manga_reader_library_sheet.dart';
+import 'package:anime_tv/features/manga/presentation/manga_border_trim.dart';
 import 'dart:async';
+import 'package:flutter/gestures.dart';
+import 'package:anime_tv/core/platform/platform_capabilities.dart';
+import 'package:anime_tv/core/platform/windows_lifecycle.dart';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' show DisplayFeature, DisplayFeatureType;
 
+import 'package:anime_tv/core/layout/adaptive_layout.dart';
+import 'package:anime_tv/core/discord/manga_presence_artwork.dart';
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
+import 'package:anime_tv/core/tv/tv_focusable.dart';
+import 'package:anime_tv/core/tv/tv_navigation.dart';
+import 'package:anime_tv/core/widgets/teto_back_button.dart';
+import 'package:anime_tv/core/widgets/teto_dialog.dart';
 import 'package:anime_tv/features/discord/application/discord_presence_controller.dart';
 import 'package:anime_tv/features/manga/application/manga_discord_presence.dart';
 import 'package:anime_tv/features/manga/application/manga_hub_controller.dart';
@@ -18,6 +32,9 @@ import 'package:anime_tv/features/manga/domain/manga_reader_models.dart';
 import 'package:anime_tv/features/manga/domain/manga_spread_layout.dart';
 import 'package:anime_tv/features/manga/presentation/manga_reader_page_surface.dart';
 import 'package:anime_tv/features/manga/presentation/manga_reader_settings_sheet.dart';
+import 'package:anime_tv/features/manga/presentation/manga_chapter_end_dialog.dart';
+import 'package:anime_tv/features/manga/presentation/manga_page_picker.dart';
+import 'package:anime_tv/features/manga/presentation/manga_library_view.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -34,13 +51,22 @@ class MangaReaderScreen extends ConsumerStatefulWidget {
   ConsumerState<MangaReaderScreen> createState() => _MangaReaderScreenState();
 }
 
-class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
+class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen>
+    with WidgetsBindingObserver {
   final _spreadEngine = const MangaSpreadLayoutEngine();
   final _pageController = PageController();
   final _webtoonController = ScrollController();
   final _readerFocus = FocusNode(debugLabel: 'manga.reader');
   final _backFocus = FocusNode(debugLabel: 'manga.reader.back');
+  final _resumeFocus = FocusNode(debugLabel: 'manga.reader.resume');
   final _settingsFocus = FocusNode(debugLabel: 'manga.reader.settings');
+  final _pagesFocus = FocusNode(debugLabel: 'manga.reader.pages');
+  final _offlineFocus = FocusNode(debugLabel: 'manga.reader.offline');
+  final _libraryFocus = FocusNode(debugLabel: 'manga.reader.chapters');
+  final _rotationLease = MangaReaderRotationLease();
+  bool _offlineBusy = false;
+  bool _pagePickerOpen = false;
+  double _desktopWheel = 0;
   final _progressFocus = FocusNode(debugLabel: 'manga.reader.progress');
   final _zoomFocus = FocusNode(debugLabel: 'manga.reader.zoom');
   final _reloadFocus = FocusNode(debugLabel: 'manga.reader.reload');
@@ -52,10 +78,13 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
   late final MangaPageFetchClient _pageClient;
   int _preloadGeneration = 0;
   late MangaReaderRequest _request;
+  void Function()? _removeWindowsLifecycle;
   double _pageOffset = 0;
   bool _remoteZoomMode = false;
   bool _chapterLoading = false;
+  bool _endPanelOpen = false;
   int _chapterGeneration = 0;
+  bool _expiredPageRefreshAttempted = false;
   late final MangaDiscordPresenceCoordinator _discordPresenceCoordinator;
   late final MangaHubController _mangaHubController;
   MangaSpreadLayout? _layout;
@@ -77,6 +106,8 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
   bool _pageDimensionsFlushScheduled = false;
   Timer? _hudTimer;
   Timer? _progressTimer;
+  MangaReaderRequest? _presenceArtworkRequest;
+  String? _presenceArtworkUrl;
 
   MangaReaderSeriesKey get _seriesKey => MangaReaderSeriesKey(
     sourceId: _request.sourceId,
@@ -89,11 +120,17 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _readerFocus.addListener(_readerFocusChanged);
     _request = widget.request;
     _pageClient = ref.read(mangaPageFetchClientProvider);
     _pageOffset = _request.initialPageOffset;
     _backFocus.onKeyEvent = _handleTopChromeFocus;
+    _resumeFocus.onKeyEvent = _handleTopChromeFocus;
     _settingsFocus.onKeyEvent = _handleTopChromeFocus;
+    _libraryFocus.onKeyEvent = _handleTopChromeFocus;
+    _pagesFocus.onKeyEvent = _handleTopChromeFocus;
+    _offlineFocus.onKeyEvent = _handleTopChromeFocus;
     _zoomFocus.onKeyEvent = _handleTopChromeFocus;
     _reloadFocus.onKeyEvent = _handleTopChromeFocus;
     _previousChapterFocus.onKeyEvent = _handleTopChromeFocus;
@@ -103,6 +140,15 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
       mangaDiscordPresenceCoordinatorProvider,
     );
     _mangaHubController = ref.read(mangaHubControllerProvider.notifier);
+    if (PlatformCapabilities.windows) {
+      _removeWindowsLifecycle = WindowsLifecycle.instance.register(
+        onClose: () async {
+          await _flushDesktopProgress();
+          return true;
+        },
+        onSuspend: _flushDesktopProgress,
+      );
+    }
     _pageIndex = _request.initialPageIndex;
     _webtoonController.addListener(_observeWebtoonOffset);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -116,6 +162,9 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
 
   @override
   void dispose() {
+    _removeWindowsLifecycle?.call();
+    WidgetsBinding.instance.removeObserver(this);
+    _readerFocus.removeListener(_readerFocusChanged);
     _chapterGeneration++;
     _preloadGeneration++;
     _pageClient.cancelPrefetches(_prefetchOwner);
@@ -135,7 +184,12 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
       ..dispose();
     _readerFocus.dispose();
     _backFocus.dispose();
+    _resumeFocus.dispose();
     _settingsFocus.dispose();
+    _rotationLease.dispose();
+    _libraryFocus.dispose();
+    _pagesFocus.dispose();
+    _offlineFocus.dispose();
     _progressFocus.dispose();
     _zoomFocus.dispose();
     _reloadFocus.dispose();
@@ -156,9 +210,40 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
     unawaited(AndroidTvBridge.instance.setMangaKeepScreenAwake(enabled));
   }
 
+  void _readerFocusChanged() {
+    // PopScope follows primary focus, not aggregate descendant focus.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) return;
+    _progressTimer?.cancel();
+    unawaited(
+      _mangaHubController.saveProgress(
+        _request,
+        pageIndex: _pageIndex,
+        pageOffset: _pageOffset,
+        completed: _isChapterCompletedAtCurrentPosition(),
+      ),
+    );
+  }
+
+  Future<void> _flushDesktopProgress() async {
+    _progressTimer?.cancel();
+    await _mangaHubController.saveProgress(
+      _request,
+      pageIndex: _pageIndex,
+      pageOffset: _pageOffset,
+      completed: _isChapterCompletedAtCurrentPosition(),
+    );
+  }
+
   void _scheduleHudHide() {
     _hudTimer?.cancel();
-    if (!_hudVisible) return;
+    if (!_hudVisible || _endPanelOpen) return;
     _hudTimer = Timer(const Duration(seconds: 5), () {
       if (!mounted) return;
       if (_readerFocus.hasFocus && !_readerFocus.hasPrimaryFocus) {
@@ -182,14 +267,51 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
     _scheduleHudHide();
   }
 
-  void _focusChrome(FocusNode node) {
+  void _focusChrome(FocusNode node, {bool towardEnd = false}) {
     _showHud();
-    node.requestFocus();
+    if (node.canRequestFocus) {
+      requestTvFocusAndReveal(node, towardEnd: towardEnd);
+    } else {
+      // The hidden HUD excludes focus until the next frame has revealed it.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _hudVisible) {
+          requestTvFocusAndReveal(node, towardEnd: towardEnd);
+        }
+      });
+    }
   }
 
   void _focusReader() {
     _readerFocus.requestFocus();
-    _scheduleHudHide();
+    _hudTimer?.cancel();
+    if (_hudVisible) setState(() => _hudVisible = false);
+  }
+
+  Future<void> _showChapterEnd() async {
+    if (_endPanelOpen || _chapterLoading) return;
+    _endPanelOpen = true;
+    _hudTimer?.cancel();
+    final action = await showTetoDialog<MangaChapterEndAction>(
+      context: context,
+      builder: (_) => MangaChapterEndDialog(
+        title: _request.seriesTitle,
+        chapter: _request.chapterTitle,
+        hasNextChapter: _request.resolveNextChapter != null,
+      ),
+    );
+    _endPanelOpen = false;
+    if (!mounted) return;
+    if (action == MangaChapterEndAction.chapters) {
+      if (_request.resolveChapter != null && _request.chapters.isNotEmpty) {
+        await _openReaderLibrary();
+      } else {
+        _leaveReader();
+      }
+    } else if (action == MangaChapterEndAction.next) {
+      await _changeChapter(1);
+    } else {
+      _focusReader();
+    }
   }
 
   void _toggleRemoteZoom() {
@@ -224,11 +346,44 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
   }
 
   Future<void> _changeChapter(int direction) async {
-    if (_chapterLoading) return;
     final resolver = direction < 0
         ? _request.resolvePreviousChapter
         : _request.resolveNextChapter;
+    if (resolver != null) await _transitionChapter(resolver);
+  }
+
+  Future<void> _refreshChapter() async {
+    final request = _request;
+    final resolver = request.refreshChapter;
     if (resolver == null) return;
+    final index = _pageIndex, offset = _pageOffset;
+    await _transitionChapter(
+      () async => (await resolver()).recoveringPosition(request, index, offset),
+    );
+  }
+
+  void _recoverExpiredPageAccess(MangaReaderRequest request) {
+    if (!mounted ||
+        !identical(request, _request) ||
+        _expiredPageRefreshAttempted ||
+        _chapterLoading ||
+        _pagePickerOpen ||
+        _endPanelOpen ||
+        _pageZoomed ||
+        request.refreshChapter == null) {
+      return;
+    }
+    // Refresh the source's page list, not the same dead image URL. All pages
+    // share one attempt per opened chapter, including after an unsuccessful
+    // refresh. Persistent 410 responses must not create an endless retry loop.
+    _expiredPageRefreshAttempted = true;
+    unawaited(_refreshChapter());
+  }
+
+  Future<void> _transitionChapter(
+    Future<MangaReaderRequest?> Function() resolver,
+  ) async {
+    if (_chapterLoading || _pageZoomed) return;
     final generation = ++_chapterGeneration;
     _progressTimer?.cancel();
     setState(() => _chapterLoading = true);
@@ -242,24 +397,30 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
       );
       if (!saved) throw StateError('Reading position could not be saved');
       if (!mounted || generation != _chapterGeneration) return;
-      final next = await resolver();
+      final next = await resolver().timeout(const Duration(seconds: 30));
       if (!mounted || generation != _chapterGeneration) return;
       if (next == null) throw StateError('Chapter unavailable');
-      // A core source must not silently cross into the experimental Aniyomi
-      // runtime through a chapter callback. Opening an Aniyomi chapter again
-      // must pass through the guarded reader route so Developer Mode is
-      // checked at the boundary.
-      if (!_request.requiresDeveloperMode && next.requiresDeveloperMode) {
+      // Chapter callbacks cannot silently switch into the native runtime;
+      // reopening that source must acquire its own authorization and lease.
+      if (!_request.usesAniyomiRuntime && next.usesAniyomiRuntime) {
         throw StateError('Reader source boundary changed');
       }
-      if (_request.ownerKey != null && next.ownerKey != _request.ownerKey) {
-        throw StateError('Reader profile changed');
+      if (next.sourceId != _request.sourceId ||
+          next.publicationId != _request.publicationId ||
+          next.origin != _request.origin ||
+          next.ownerKey != _request.ownerKey ||
+          (_request.ownerKey != null &&
+              await _mangaHubController.ownerKey != _request.ownerKey)) {
+        throw StateError('Reader source or profile changed');
       }
+      if (!mounted || generation != _chapterGeneration) return;
       _cancelPositionSync();
       _preloadGeneration++;
       _pageClient.cancelPrefetches(_prefetchOwner);
       _remoteZoom.reset();
+      final sameChapter = _request.chapterId == next.chapterId;
       setState(() {
+        if (!sameChapter) _expiredPageRefreshAttempted = false;
         _request = next;
         _pageIndex = next.initialPageIndex;
         _pageOffset = next.initialPageOffset;
@@ -268,7 +429,7 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
         _layout = null;
         _layoutSignature = null;
         _webtoonGeometry = null;
-        _pageAspectRatios.clear();
+        if (!sameChapter) _pageAspectRatios.clear();
         _pendingPageAspectRatios.clear();
         _zoomedSurfaces.clear();
         _zoomGeneration++;
@@ -288,7 +449,7 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
           ),
           action: SnackBarAction(
             label: context.tr('Retry'),
-            onPressed: () => unawaited(_changeChapter(direction)),
+            onPressed: () => unawaited(_transitionChapter(resolver)),
           ),
         ),
       );
@@ -299,49 +460,147 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
     }
   }
 
-  KeyEventResult _handleTopChromeFocus(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
-      return KeyEventResult.ignored;
+  Future<void> _openReaderLibrary() async {
+    if (_pagePickerOpen || _chapterLoading) return;
+    _showHud();
+    _hudTimer?.cancel();
+    _pagePickerOpen = true;
+    final request = _request, index = _pageIndex, offset = _pageOffset;
+    try {
+      final owner = request.ownerKey ?? await _mangaHubController.ownerKey;
+      final store = ref.read(mangaStoreProvider);
+      Future<List<MangaPageBookmark>> read() => store.pageBookmarks(
+        ownerKey: owner,
+        sourceId: request.sourceId,
+        entryId: request.publicationId,
+      );
+      final marks = await read();
+      if (!mounted ||
+          !identical(request, _request) ||
+          await _mangaHubController.ownerKey != owner) {
+        return;
+      }
+      if (!mounted) return;
+      final selected = await showTetoDialog<MangaReaderDestination>(
+        context: context,
+        builder: (_) => MangaReaderLibrarySheet(
+          request: request,
+          pageIndex: index,
+          bookmarks: marks,
+          onToggleBookmark: () async {
+            if (!mounted || await _mangaHubController.ownerKey != owner) {
+              throw StateError('Reader profile changed.');
+            }
+            await store.togglePageBookmark(
+              ownerKey: owner,
+              sourceId: request.sourceId,
+              entryId: request.publicationId,
+              bookmark: MangaPageBookmark(
+                chapterId: request.chapterId,
+                chapterTitle: request.chapterTitle,
+                pageIndex: index,
+                pageCount: request.pages.length,
+                pageOffset: offset,
+              ),
+            );
+            return read();
+          },
+        ),
+      );
+      if (!mounted || selected == null) return;
+      if (selected.chapterId == request.chapterId &&
+          selected.bookmark == null) {
+        return;
+      }
+      await _transitionChapter(() async {
+        final next = selected.chapterId == request.chapterId
+            ? request
+            : await request.resolveChapter!(selected.chapterId);
+        if (next.chapterId != selected.chapterId) {
+          throw StateError('Chapter selection changed.');
+        }
+        final bookmark = selected.bookmark;
+        if (bookmark == null) return next;
+        if (next.chapterId != bookmark.chapterId ||
+            next.pages.length != bookmark.pageCount) {
+          throw StateError('Bookmark page order changed.');
+        }
+        return next.atPosition(bookmark.pageIndex, bookmark.pageOffset);
+      });
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              context.tr('Page bookmarks could not be opened. Try again.'),
+            ),
+          ),
+        );
+      }
+    } finally {
+      _pagePickerOpen = false;
+      if (mounted) _focusReader();
     }
-    if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
-      _focusChrome(_progressFocus);
-      return KeyEventResult.handled;
-    }
-    if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
-      _focusReader();
-      return KeyEventResult.handled;
-    }
-    if (event.logicalKey == LogicalKeyboardKey.arrowRight ||
-        event.logicalKey == LogicalKeyboardKey.arrowLeft) {
-      final nodes = [
-        _backFocus,
-        _settingsFocus,
-        _zoomFocus,
-        _reloadFocus,
-        if (_request.resolvePreviousChapter != null) _previousChapterFocus,
-        if (_request.resolveNextChapter != null) _nextChapterFocus,
-      ];
-      final index = nodes.indexOf(node);
-      final delta = event.logicalKey == LogicalKeyboardKey.arrowRight ? 1 : -1;
-      _focusChrome(nodes[(index + delta).clamp(0, nodes.length - 1)]);
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
   }
 
+  KeyEventResult _handleTopChromeFocus(FocusNode node, KeyEvent event) {
+    final topRow = node == _backFocus || node == _resumeFocus;
+    void horizontal(int delta) {
+      if (topRow) {
+        _focusChrome(delta > 0 ? _resumeFocus : _backFocus);
+        return;
+      }
+      final nodes = _readerControlNodes;
+      final index = nodes.indexOf(node);
+      if (index < 0) return;
+      _focusChrome(
+        nodes[(index + delta).clamp(0, nodes.length - 1)],
+        towardEnd: delta > 0,
+      );
+    }
+
+    return handleTvDirectionalFocusEvent(
+      event,
+      TvDirectionalFocusCallbacks(
+        left: () => horizontal(-1),
+        right: () => horizontal(1),
+        up: topRow
+            ? _focusReader
+            : () => _focusChrome(
+                _request.pages.length > 1 ? _progressFocus : _backFocus,
+              ),
+        down: topRow ? () => _focusChrome(_pageControlsFocus) : _focusReader,
+      ),
+    );
+  }
+
+  List<FocusNode> get _readerControlNodes => [
+    if (!_chapterLoading && _request.resolvePreviousChapter != null)
+      _previousChapterFocus,
+    if (!_chapterLoading && _request.resolveNextChapter != null)
+      _nextChapterFocus,
+    _zoomFocus,
+    if (!_chapterLoading) _reloadFocus,
+    _settingsFocus,
+    _libraryFocus,
+    if (_request.pages.length > 1) _pagesFocus,
+    if (_request.downloadNextChapters != null) _offlineFocus,
+  ];
+
+  FocusNode get _pageControlsFocus =>
+      _request.pages.length > 1 ? _progressFocus : _readerControlNodes.first;
+
   KeyEventResult _handleProgressFocus(FocusNode _, KeyEvent event) {
-    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
-      return KeyEventResult.ignored;
-    }
-    if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
-      _focusChrome(_backFocus);
-      return KeyEventResult.handled;
-    }
-    if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
-      _focusReader();
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
+    return handleTvDirectionalFocusEvent(
+      event,
+      TvDirectionalFocusCallbacks(
+        up: () => _focusChrome(_backFocus),
+        down: () => _focusChrome(_readerControlNodes.first),
+        // Slider's default keyboard step can skip many pages in a long chapter.
+        left: () => _goToPage(_pageIndex - 1, _preferences),
+        right: () => _goToPage(_pageIndex + 1, _preferences),
+      ),
+    );
   }
 
   KeyEventResult _handleKeys(KeyEvent event, MangaReaderPreferences prefs) {
@@ -382,36 +641,29 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
       return KeyEventResult.handled;
     }
     if (!_readerFocus.hasPrimaryFocus) {
-      if (key == LogicalKeyboardKey.arrowUp) {
-        if (_progressFocus.hasFocus) {
-          _focusChrome(_backFocus);
-        } else {
-          _focusReader();
-        }
-        return KeyEventResult.handled;
-      }
-      if (key == LogicalKeyboardKey.arrowDown) {
-        if (_progressFocus.hasFocus) {
-          _focusReader();
-        } else {
-          _focusChrome(_progressFocus);
-        }
-        return KeyEventResult.handled;
-      }
       return KeyEventResult.ignored;
     }
     if (key == LogicalKeyboardKey.arrowUp) {
-      _focusChrome(_backFocus);
+      if (prefs.mode != MangaReadingMode.paged) {
+        _moveBy(-1, prefs, remote: true);
+      } else {
+        _focusChrome(_backFocus);
+      }
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowDown) {
-      _focusChrome(_progressFocus);
+      if (prefs.mode != MangaReadingMode.paged) {
+        _moveBy(1, prefs, remote: true);
+      } else {
+        _focusChrome(_pageControlsFocus);
+      }
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.enter ||
         key == LogicalKeyboardKey.select ||
-        key == LogicalKeyboardKey.space) {
-      _toggleHud();
+        key == LogicalKeyboardKey.space ||
+        key == LogicalKeyboardKey.contextMenu) {
+      _focusChrome(_pageControlsFocus);
       return KeyEventResult.handled;
     }
     final forward = prefs.direction == MangaReadingDirection.rightToLeft
@@ -421,11 +673,11 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
         ? LogicalKeyboardKey.arrowRight
         : LogicalKeyboardKey.arrowLeft;
     if (key == forward || key == LogicalKeyboardKey.pageDown) {
-      _moveBy(1, prefs);
+      _moveBy(1, prefs, remote: true);
       return KeyEventResult.handled;
     }
     if (key == backward || key == LogicalKeyboardKey.pageUp) {
-      _moveBy(-1, prefs);
+      _moveBy(-1, prefs, remote: true);
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.home) {
@@ -447,12 +699,10 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
     return KeyEventResult.ignored;
   }
 
-  void _moveBy(int delta, MangaReaderPreferences prefs) {
+  void _moveBy(int delta, MangaReaderPreferences prefs, {bool remote = false}) {
     if (_chapterLoading) return;
-    if (delta > 0 &&
-        _isChapterCompletedAtCurrentPosition() &&
-        _request.resolveNextChapter != null) {
-      _focusChrome(_nextChapterFocus);
+    if (delta > 0 && _isChapterCompletedAtCurrentPosition()) {
+      unawaited(_showChapterEnd());
       return;
     }
     if (delta < 0 &&
@@ -464,7 +714,11 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
     }
     _cancelPositionSync();
     _resetZoom();
-    _showHud();
+    if (remote || !ref.read(isTelevisionProvider)) {
+      _focusReader();
+    } else {
+      _showHud();
+    }
     if (prefs.mode == MangaReadingMode.webtoon) {
       if (!_webtoonController.hasClients) return;
       final position = _webtoonController.position;
@@ -607,6 +861,10 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
     if (!mounted) return;
     final discord = ref.read(discordPresenceControllerProvider);
     final prefs = ref.read(mangaReaderPreferencesProvider);
+    final shareTitle = prefs.loaded && prefs.showDiscordTitle;
+    if (discord.enabled && discord.connected && shareTitle) {
+      _resolvePresenceArtwork();
+    }
     unawaited(
       _discordPresenceCoordinator.update(
         enabled: discord.enabled,
@@ -614,14 +872,43 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
         // Secure storage loads asynchronously. Fail closed until the saved
         // privacy preference is known so a previously hidden title cannot be
         // published during the reader's first frame.
-        shareTitle: prefs.loaded && prefs.showDiscordTitle,
+        shareTitle: shareTitle,
         title: _request.seriesTitle,
-        artworkUrl: _request.coverUri?.toString(),
+        artworkUrl:
+            safeMangaPresenceArtworkUrl(_request.coverUri?.toString()) ??
+            (identical(_presenceArtworkRequest, _request)
+                ? _presenceArtworkUrl
+                : null),
         chapterLabel: _request.chapterTitle,
         pageIndex: _pageIndex,
         pageCount: _request.pages.length,
       ),
     );
+  }
+
+  void _resolvePresenceArtwork() {
+    final request = _request;
+    final resolve = request.resolveDiscordArtwork;
+    if (resolve == null ||
+        identical(_presenceArtworkRequest, request) ||
+        safeMangaPresenceArtworkUrl(request.coverUri?.toString()) != null) {
+      return;
+    }
+    _presenceArtworkRequest = request;
+    _presenceArtworkUrl = null;
+    unawaited(() async {
+      try {
+        final artwork = safeMangaPresenceArtworkUrl(
+          await resolve().timeout(const Duration(seconds: 5)),
+        );
+        if (!mounted || !identical(request, _request)) return;
+        _presenceArtworkUrl = artwork;
+        // Re-read current privacy/connection settings after the async lookup.
+        _publishPresence();
+      } catch (_) {
+        // Optional artwork must not interrupt reading or publish capabilities.
+      }
+    }());
   }
 
   void _preloadNear(int pageIndex) {
@@ -753,6 +1040,7 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !identical(chapter, _request)) {
         _pageDimensionsFlushScheduled = false;
+        if (mounted) _schedulePageDimensionsFlush();
         return;
       }
       final prefs = _preferences;
@@ -843,13 +1131,23 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
       }
     });
     _applyKeepAwake(prefs.keepScreenAwake);
+    final display = View.of(context).display;
+    _rotationLease.apply(
+      prefs.rotation,
+      phone:
+          !ref.watch(isTelevisionProvider) &&
+          math.min(display.size.width, display.size.height) /
+                  display.devicePixelRatio <
+              600,
+    );
     final background = Color(prefs.background.colorValue);
 
     final canPop =
         Navigator.of(context).canPop() &&
         !_remoteZoomMode &&
         !_pageZoomed &&
-        !_chapterLoading;
+        !_chapterLoading &&
+        _readerFocus.hasPrimaryFocus;
     return PopScope(
       canPop: canPop,
       onPopInvokedWithResult: (didPop, _) {
@@ -860,18 +1158,69 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
         autofocus: true,
         onKeyEvent: (_, event) => _handleKeys(event, prefs),
         child: _ReaderReloadScope(
+          request: _request,
           requests: _reloadPages,
+          onExpiredPage: _recoverExpiredPageAccess,
+          onRefresh: _request.refreshChapter == null || _chapterLoading
+              ? null
+              : () => unawaited(_refreshChapter()),
           child: Scaffold(
             backgroundColor: background,
             body: Stack(
               fit: StackFit.expand,
               children: [
-                LayoutBuilder(
-                  builder: (context, constraints) => _buildReader(
-                    context,
-                    prefs,
-                    roots,
-                    Size(constraints.maxWidth, constraints.maxHeight),
+                NotificationListener<ScrollStartNotification>(
+                  onNotification: (notification) {
+                    if (notification.dragDetails != null && _hudVisible) {
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        if (mounted) _focusReader();
+                      });
+                    }
+                    return false;
+                  },
+                  child: AbsorbPointer(
+                    absorbing: _chapterLoading,
+                    child: Listener(
+                      onPointerSignal: (event) {
+                        if (!PlatformCapabilities.windows ||
+                            event is! PointerScrollEvent ||
+                            _chapterLoading) {
+                          return;
+                        }
+                        if (HardwareKeyboard.instance.isControlPressed) {
+                          GestureBinding.instance.pointerSignalResolver
+                              .register(event, (_) {
+                                setState(() {
+                                  _remoteZoomMode = true;
+                                  _hudVisible = false;
+                                });
+                                _remoteZoom.zoomBy(
+                                  event.scrollDelta.dy < 0 ? 1.1 : 1 / 1.1,
+                                );
+                              });
+                        } else if (prefs.mode == MangaReadingMode.paged &&
+                            !_pageZoomed &&
+                            !_remoteZoomMode) {
+                          GestureBinding.instance.pointerSignalResolver
+                              .register(event, (_) {
+                                _desktopWheel += event.scrollDelta.dy;
+                                if (_desktopWheel.abs() >= 80) {
+                                  final delta = _desktopWheel > 0 ? 1 : -1;
+                                  _desktopWheel = 0;
+                                  _moveBy(delta, prefs);
+                                }
+                              });
+                        }
+                      },
+                      child: LayoutBuilder(
+                        builder: (context, constraints) => _buildReader(
+                          context,
+                          prefs,
+                          roots,
+                          Size(constraints.maxWidth, constraints.maxHeight),
+                        ),
+                      ),
+                    ),
                   ),
                 ),
                 if (prefs.showPageNumber && !_hudVisible)
@@ -895,7 +1244,10 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
                                 vertical: 4,
                               ),
                               child: Text(
-                                '${_pageIndex + 1} / ${_request.pages.length}',
+                                context.tr('Page {value1} of {value2}', {
+                                  'value1': _pageIndex + 1,
+                                  'value2': _request.pages.length,
+                                }),
                                 style: Theme.of(context).textTheme.labelMedium
                                     ?.copyWith(color: Colors.white),
                               ),
@@ -915,11 +1267,27 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
                   onSettings: _openReaderSettings,
                   onPageChanged: (value) => _goToPage(value, prefs),
                   backFocusNode: _backFocus,
+                  resumeFocusNode: _resumeFocus,
+                  onResume: _focusReader,
+                  verticalReading: prefs.mode != MangaReadingMode.paged,
+                  television: ref.watch(isTelevisionProvider),
                   settingsFocusNode: _settingsFocus,
+                  libraryFocusNode: _libraryFocus,
+                  onLibrary: _openReaderLibrary,
+                  pagesFocusNode: _pagesFocus,
+                  onPages: _openPagePicker,
+                  offlineFocusNode: _offlineFocus,
+                  onOffline: _request.downloadNextChapters == null
+                      ? null
+                      : _openOfflineMenu,
                   progressFocusNode: _progressFocus,
                   zoomFocusNode: _zoomFocus,
                   reloadFocusNode: _reloadFocus,
                   onReload: () {
+                    if (_request.refreshChapter != null) {
+                      unawaited(_refreshChapter());
+                      return;
+                    }
                     _reloadPages.value = {
                       if (_presentedMode == MangaReadingMode.paged &&
                           _layout != null)
@@ -944,6 +1312,13 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
                   chapterLoading: _chapterLoading,
                   chapterCompleted: _isChapterCompletedAtCurrentPosition(),
                 ),
+                if (_chapterLoading)
+                  const Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    child: LinearProgressIndicator(),
+                  ),
                 if (_remoteZoomMode)
                   Positioned(
                     top: 12,
@@ -1284,18 +1659,131 @@ class _MangaReaderScreenState extends ConsumerState<MangaReaderScreen> {
 
   Future<void> _openReaderSettings() async {
     _showHud();
-    await showModalBottomSheet<void>(
+    await showTetoModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      backgroundColor: context.appPalette.surface,
+      backgroundColor: TetoBoxStyle.fill(context.appPalette),
+      shape: TetoBoxStyle.shape(context.appPalette),
       constraints: const BoxConstraints(maxWidth: 720),
       builder: (context) => MangaReaderSettingsSheet(
         seriesKey: _seriesKey,
         seriesTitle: _request.seriesTitle,
       ),
     );
-    if (mounted) _readerFocus.requestFocus();
+    if (mounted) {
+      if (ref.read(isTelevisionProvider)) {
+        _focusChrome(_settingsFocus, towardEnd: true);
+      } else {
+        _focusReader();
+      }
+    }
+  }
+
+  Future<void> _openOfflineMenu() async {
+    if (_offlineBusy) return;
+    final request = _request;
+    final download = request.downloadNextChapters;
+    if (download == null) return;
+    _offlineBusy = true;
+    _showHud();
+    _hudTimer?.cancel();
+    try {
+      final count = await showTetoDialog<int>(
+        context: context,
+        builder: (_) => MangaChoiceDialog<int>(
+          title: context.tr('Download next unread chapters'),
+          value: 2,
+          markSelection: false,
+          choices: {
+            2: context.tr('Next 2 unread chapters'),
+            5: context.tr('Next 5 unread chapters'),
+          },
+        ),
+      );
+      if (!mounted || !identical(request, _request) || count == null) return;
+      await download(count);
+      if (mounted && identical(request, _request)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              context.tr(
+                'Upcoming chapters added to Downloads. Already saved chapters are skipped.',
+              ),
+            ),
+          ),
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              context.tr(
+                'Some chapters could not be downloaded. Check Downloads to retry.',
+              ),
+            ),
+          ),
+        );
+      }
+    } finally {
+      _offlineBusy = false;
+      if (mounted) _focusChrome(_offlineFocus);
+    }
+  }
+
+  Future<void> _openPagePicker() async {
+    if (_pagePickerOpen || _chapterLoading || _request.pages.length < 2) return;
+    _pagePickerOpen = true;
+    _showHud();
+    _hudTimer?.cancel();
+    final request = _request;
+    try {
+      final roots = await ref.read(mangaStorageRootsProvider.future);
+      if (!mounted || !identical(request, _request)) return;
+      final selected = await showTetoModalBottomSheet<int>(
+        context: context,
+        useSafeArea: true,
+        backgroundColor: TetoBoxStyle.fill(context.appPalette),
+        shape: TetoBoxStyle.shape(context.appPalette),
+        builder: (_) => RepaintBoundary(
+          key: const ValueKey('manga-page-picker-preview'),
+          child: MangaPagePicker(
+            count: request.pages.length,
+            selected: _pageIndex,
+            thumbnailBuilder: (_, index) => _MangaPageView(
+              recoverExpiredAccess: false,
+              page: request.pages[index],
+              roots: roots,
+              fit: BoxFit.contain,
+              preferences: _preferences,
+            ),
+          ),
+        ),
+      );
+      if (mounted && identical(request, _request) && selected != null) {
+        _goToPage(selected, _preferences);
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              context.tr(
+                'Page previews are unavailable. Your reading position is unchanged.',
+              ),
+            ),
+          ),
+        );
+      }
+    } finally {
+      _pagePickerOpen = false;
+      if (mounted) {
+        _focusChrome(
+          _pagesFocus.context == null ? _settingsFocus : _pagesFocus,
+        );
+      }
+    }
   }
 }
 
@@ -1402,11 +1890,23 @@ class _SpreadView extends StatelessWidget {
 }
 
 class _ReaderReloadScope extends InheritedWidget {
-  const _ReaderReloadScope({required this.requests, required super.child});
+  const _ReaderReloadScope({
+    required this.request,
+    required this.requests,
+    required super.child,
+    this.onRefresh,
+    this.onExpiredPage,
+  });
+  final MangaReaderRequest request;
+  final VoidCallback? onRefresh;
+  final ValueChanged<MangaReaderRequest>? onExpiredPage;
   final ValueNotifier<Set<int>> requests;
   @override
   bool updateShouldNotify(_ReaderReloadScope oldWidget) =>
-      requests != oldWidget.requests;
+      request != oldWidget.request ||
+      requests != oldWidget.requests ||
+      onRefresh != oldWidget.onRefresh ||
+      onExpiredPage != oldWidget.onExpiredPage;
 }
 
 class _MangaPageView extends ConsumerStatefulWidget {
@@ -1416,6 +1916,7 @@ class _MangaPageView extends ConsumerStatefulWidget {
     required this.fit,
     required this.preferences,
     this.onImageInfo,
+    this.recoverExpiredAccess = true,
   });
 
   final MangaReaderPage page;
@@ -1423,6 +1924,7 @@ class _MangaPageView extends ConsumerStatefulWidget {
   final BoxFit fit;
   final MangaReaderPreferences preferences;
   final ValueChanged<MangaImageInfo>? onImageInfo;
+  final bool recoverExpiredAccess;
 
   @override
   ConsumerState<_MangaPageView> createState() => _MangaPageViewState();
@@ -1430,6 +1932,7 @@ class _MangaPageView extends ConsumerStatefulWidget {
 
 class _MangaPageViewState extends ConsumerState<_MangaPageView> {
   Future<Uint8List>? _remoteBytes;
+  Future<Uint8List>? _expiredFailureNotified;
   ValueNotifier<Set<int>>? _reloadRequests;
 
   @override
@@ -1478,6 +1981,22 @@ class _MangaPageViewState extends ConsumerState<_MangaPageView> {
 
   void _retryPage() => setState(_loadPage);
 
+  void _notifyExpiredPage(_ReaderReloadScope? scope) {
+    final future = _remoteBytes;
+    if (!widget.recoverExpiredAccess ||
+        future == null ||
+        identical(_expiredFailureNotified, future) ||
+        scope?.onExpiredPage == null) {
+      return;
+    }
+    _expiredFailureNotified = future;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && identical(future, _remoteBytes)) {
+        scope!.onExpiredPage!(scope.request);
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final page = widget.page;
@@ -1496,6 +2015,12 @@ class _MangaPageViewState extends ConsumerState<_MangaPageView> {
               builder: (context, snapshot) {
                 if (snapshot.hasError) {
                   final error = snapshot.error;
+                  final reload = context
+                      .dependOnInheritedWidgetOfExactType<_ReaderReloadScope>();
+                  final status = error is MangaPageFetchException
+                      ? error.statusCode
+                      : null;
+                  if (status == HttpStatus.gone) _notifyExpiredPage(reload);
                   return _PageFailure(
                     message: error is MangaPageFetchException
                         ? error.message
@@ -1503,11 +2028,15 @@ class _MangaPageViewState extends ConsumerState<_MangaPageView> {
                             "This manga page could not be loaded. Try again.",
                           ),
                     onRetry: _retryPage,
-                    hint:
-                        error is MangaPageFetchException &&
-                            (error.statusCode == 401 || error.statusCode == 403)
-                        ? 'If retry fails, return to the chapter list and reopen this chapter to refresh source access.'
-                        : 'Check your connection and retry this page. Your reading position is unchanged.',
+                    onRefresh: reload?.onRefresh,
+                    hint: switch (status) {
+                      HttpStatus.gone || HttpStatus.notFound =>
+                        'Refresh source access to get new page links. If it still fails, update this extension or choose another source.',
+                      HttpStatus.unauthorized || HttpStatus.forbidden =>
+                        'Refresh source access to reload this chapter without losing your page.',
+                      _ =>
+                        'Check your connection and retry this page. Your reading position is unchanged.',
+                    },
                   );
                 }
                 final bytes = snapshot.data;
@@ -1524,7 +2053,6 @@ class _MangaPageViewState extends ConsumerState<_MangaPageView> {
                     ),
                   );
                 }
-                widget.onImageInfo?.call(image);
                 return Image.memory(
                   bytes,
                   key: ValueKey('manga-page-${page.id}'),
@@ -1538,7 +2066,13 @@ class _MangaPageViewState extends ConsumerState<_MangaPageView> {
                       frame != null || sync
                       ? MangaReaderImageFilter(
                           preferences: widget.preferences,
-                          child: child,
+                          child: MangaBorderTrim(
+                            enabled: widget.preferences.trimBorders,
+                            info: image,
+                            fit: fit,
+                            onImageInfo: widget.onImageInfo,
+                            child: child,
+                          ),
                         )
                       : const Center(child: CircularProgressIndicator()),
                   errorBuilder: (context, error, stackTrace) => _PageFailure(
@@ -1664,7 +2198,13 @@ class _SafeLocalMangaImageState extends State<_SafeLocalMangaImage> {
         frameBuilder: (context, child, frame, sync) => frame != null || sync
             ? MangaReaderImageFilter(
                 preferences: widget.preferences,
-                child: child,
+                child: MangaBorderTrim(
+                  enabled: widget.preferences.trimBorders,
+                  info: info,
+                  fit: widget.fit,
+                  onImageInfo: widget.onImageInfo,
+                  child: child,
+                ),
               )
             : const Center(child: CircularProgressIndicator()),
         errorBuilder: (context, error, stackTrace) =>
@@ -1675,7 +2215,13 @@ class _SafeLocalMangaImageState extends State<_SafeLocalMangaImage> {
 }
 
 class _PageFailure extends StatelessWidget {
-  const _PageFailure({required this.message, this.onRetry, this.hint});
+  const _PageFailure({
+    required this.message,
+    this.onRetry,
+    this.onRefresh,
+    this.hint,
+  });
+  final VoidCallback? onRefresh;
 
   final String message;
   final VoidCallback? onRetry;
@@ -1683,7 +2229,8 @@ class _PageFailure extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Center(
-    child: Padding(
+    child: SingleChildScrollView(
+      primary: false,
       padding: const EdgeInsets.all(20),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -1705,6 +2252,15 @@ class _PageFailure extends StatelessWidget {
               context.tr(hint!),
               textAlign: TextAlign.center,
               style: Theme.of(context).textTheme.bodyMedium,
+            ),
+          ],
+          if (onRefresh != null) ...[
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              key: const ValueKey('manga-refresh-source'),
+              onPressed: onRefresh,
+              icon: const Icon(Icons.sync_rounded),
+              label: Text(context.tr('Refresh source access')),
             ),
           ],
           if (onRetry != null) ...[
@@ -1769,7 +2325,17 @@ class _ReaderChrome extends StatelessWidget {
     required this.onSettings,
     required this.onPageChanged,
     required this.backFocusNode,
+    required this.resumeFocusNode,
+    required this.onResume,
+    required this.verticalReading,
+    required this.television,
     required this.settingsFocusNode,
+    required this.libraryFocusNode,
+    required this.onLibrary,
+    required this.pagesFocusNode,
+    required this.onPages,
+    required this.offlineFocusNode,
+    required this.onOffline,
     required this.progressFocusNode,
     required this.zoomFocusNode,
     required this.reloadFocusNode,
@@ -1792,7 +2358,17 @@ class _ReaderChrome extends StatelessWidget {
   final VoidCallback onSettings;
   final ValueChanged<int> onPageChanged;
   final FocusNode backFocusNode;
+  final FocusNode resumeFocusNode;
+  final VoidCallback onResume;
+  final bool verticalReading;
+  final bool television;
   final FocusNode settingsFocusNode;
+  final FocusNode libraryFocusNode;
+  final VoidCallback onLibrary;
+  final FocusNode pagesFocusNode;
+  final VoidCallback onPages;
+  final FocusNode offlineFocusNode;
+  final VoidCallback? onOffline;
   final FocusNode progressFocusNode;
   final FocusNode zoomFocusNode;
   final FocusNode reloadFocusNode;
@@ -1814,167 +2390,491 @@ class _ReaderChrome extends StatelessWidget {
       child: IgnorePointer(
         ignoring: !visible,
         child: AnimatedOpacity(
+          key: const ValueKey('manga-reader-hud-opacity'),
           duration: const Duration(milliseconds: 160),
           opacity: visible ? 1 : 0,
-          child: Column(
-            children: [
-              Container(
-                padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [Color(0xE6000000), Color(0x00000000)],
-                  ),
-                ),
-                child: SafeArea(
-                  bottom: false,
-                  child: Row(
-                    children: [
-                      IconButton(
-                        key: const ValueKey('manga-reader-back'),
-                        focusNode: backFocusNode,
-                        tooltip: context.tr("Back to Manga"),
-                        onPressed: onBack,
-                        icon: const Icon(Icons.arrow_back_rounded),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: Theme.of(context).textTheme.titleLarge,
+          child: SafeArea(
+            child: Padding(
+              padding: EdgeInsets.all(television ? 16 : 8),
+              child: LayoutBuilder(
+                builder: (context, constraints) => Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    Align(
+                      alignment: Alignment.topCenter,
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxHeight: constraints.maxHeight * .42,
+                        ),
+                        child: SingleChildScrollView(
+                          child: Container(
+                            key: const ValueKey('manga-reader-title-panel'),
+                            padding: const EdgeInsets.all(8),
+                            decoration: _readerPanel(context),
+                            child: Row(
+                              children: [
+                                TetoBackButton(
+                                  key: const ValueKey('manga-reader-back'),
+                                  focusNode: backFocusNode,
+                                  tooltip: context.tr('Back to Manga'),
+                                  onPressed: onBack,
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        title,
+                                        maxLines: television ? 2 : 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .titleLarge
+                                            ?.copyWith(
+                                              fontWeight: FontWeight.w800,
+                                            ),
+                                      ),
+                                      const SizedBox(height: 3),
+                                      Text(
+                                        chapter,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodyMedium
+                                            ?.copyWith(
+                                              color:
+                                                  context.appPalette.mutedText,
+                                            ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                _ReaderAction(
+                                  key: const ValueKey('manga-reader-resume'),
+                                  focusNode: resumeFocusNode,
+                                  label: context.tr('Resume reading'),
+                                  caption: context.tr('Resume'),
+                                  icon: Icons.auto_stories_rounded,
+                                  onPressed: onResume,
+                                  showCaption: television,
+                                ),
+                              ],
                             ),
-                            Text(
-                              chapter,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: Theme.of(context).textTheme.bodyMedium,
-                            ),
-                          ],
+                          ),
                         ),
                       ),
-                      IconButton(
-                        key: const ValueKey('manga-reader-settings'),
-                        focusNode: settingsFocusNode,
-                        tooltip: context.tr("Reader settings"),
-                        onPressed: onSettings,
-                        icon: const Icon(Icons.tune_rounded),
-                      ),
-                      IconButton(
-                        key: const ValueKey('manga-reader-zoom'),
-                        focusNode: zoomFocusNode,
-                        tooltip: context.tr('Zoom and pan'),
-                        onPressed: onZoom,
-                        icon: const Icon(Icons.zoom_in_rounded),
-                      ),
-                      IconButton(
-                        key: const ValueKey('manga-reader-reload'),
-                        focusNode: reloadFocusNode,
-                        tooltip: context.tr('Reload page'),
-                        onPressed: chapterLoading ? null : onReload,
-                        icon: const Icon(Icons.refresh_rounded),
-                      ),
-                      if (onPreviousChapter != null)
-                        IconButton(
-                          key: const ValueKey('manga-reader-previous-chapter'),
-                          focusNode: previousChapterFocusNode,
-                          tooltip: context.tr('Previous chapter'),
-                          onPressed: chapterLoading ? null : onPreviousChapter,
-                          icon: const Icon(Icons.skip_previous_rounded),
+                    ),
+                    Align(
+                      alignment: Alignment.bottomCenter,
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxHeight: constraints.maxHeight * .56,
                         ),
-                      if (onNextChapter != null)
-                        IconButton(
-                          key: const ValueKey('manga-reader-next-chapter'),
-                          focusNode: nextChapterFocusNode,
-                          tooltip: context.tr('Next chapter'),
-                          onPressed: chapterLoading ? null : onNextChapter,
-                          icon: const Icon(Icons.skip_next_rounded),
+                        child: SingleChildScrollView(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (chapterLoading)
+                                const Padding(
+                                  padding: EdgeInsets.all(12),
+                                  child: LinearProgressIndicator(),
+                                )
+                              else if (chapterCompleted)
+                                Padding(
+                                  padding: const EdgeInsets.only(bottom: 12),
+                                  child: Material(
+                                    color: context.appPalette.surface,
+                                    shape: TetoBoxStyle.shape(
+                                      context.appPalette,
+                                    ),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 16,
+                                        vertical: 8,
+                                      ),
+                                      child: onNextChapter != null
+                                          ? Text(
+                                              key: const ValueKey(
+                                                'manga-reader-end-next',
+                                              ),
+                                              context.tr(
+                                                'Chapter complete • Next chapter',
+                                              ),
+                                            )
+                                          : Text(
+                                              context.tr('Chapter complete'),
+                                            ),
+                                    ),
+                                  ),
+                                ),
+                              Container(
+                                key: const ValueKey(
+                                  'manga-reader-controls-panel',
+                                ),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 10,
+                                ),
+                                decoration: _readerPanel(context),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Icon(
+                                          Icons.menu_book_rounded,
+                                          size: 20,
+                                          color:
+                                              context.appPalette.accentBright,
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Semantics(
+                                          key: const ValueKey(
+                                            'manga-reader-position-semantics',
+                                          ),
+                                          liveRegion: true,
+                                          label: context.tr(
+                                            'Page {value1} of {value2}',
+                                            {
+                                              'value1': page,
+                                              'value2': pageCount,
+                                            },
+                                          ),
+                                          excludeSemantics: true,
+                                          child: Text(
+                                            '$page / $pageCount',
+                                            style: const TextStyle(
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: ListenableBuilder(
+                                            listenable: progressFocusNode,
+                                            builder: (context, _) =>
+                                                AnimatedContainer(
+                                                  key: const ValueKey(
+                                                    'manga-reader-progress-focus',
+                                                  ),
+                                                  duration: const Duration(
+                                                    milliseconds: 120,
+                                                  ),
+                                                  decoration: BoxDecoration(
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                          TetoBoxStyle.radius,
+                                                        ),
+                                                    border: Border.all(
+                                                      width: 2,
+                                                      color:
+                                                          progressFocusNode
+                                                              .hasFocus
+                                                          ? context
+                                                                .appPalette
+                                                                .focusRing
+                                                          : Colors.transparent,
+                                                    ),
+                                                  ),
+                                                  child: Slider(
+                                                    key: const ValueKey(
+                                                      'manga-reader-progress',
+                                                    ),
+                                                    focusNode:
+                                                        progressFocusNode,
+                                                    value: (page - 1)
+                                                        .toDouble(),
+                                                    min: 0,
+                                                    max: math
+                                                        .max(1, pageCount - 1)
+                                                        .toDouble(),
+                                                    divisions: pageCount > 1
+                                                        ? pageCount - 1
+                                                        : null,
+                                                    label: context.tr(
+                                                      'Page {value1}',
+                                                      {'value1': page},
+                                                    ),
+                                                    onChanged: pageCount > 1
+                                                        ? (value) =>
+                                                              onPageChanged(
+                                                                value.round(),
+                                                              )
+                                                        : null,
+                                                  ),
+                                                ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 4),
+                                    _ReaderActionStrip(
+                                      television: television,
+                                      children: [
+                                        if (onPreviousChapter != null)
+                                          _ReaderAction(
+                                            key: const ValueKey(
+                                              'manga-reader-previous-chapter',
+                                            ),
+                                            focusNode: previousChapterFocusNode,
+                                            label: context.tr(
+                                              'Previous chapter',
+                                            ),
+                                            caption: context.tr('Previous'),
+                                            icon: Icons.skip_previous_rounded,
+                                            onPressed: chapterLoading
+                                                ? null
+                                                : onPreviousChapter,
+                                            showCaption: television,
+                                          ),
+                                        if (onNextChapter != null)
+                                          _ReaderAction(
+                                            key: const ValueKey(
+                                              'manga-reader-next-chapter',
+                                            ),
+                                            focusNode: nextChapterFocusNode,
+                                            label: context.tr('Next chapter'),
+                                            caption: context.tr('Next'),
+                                            icon: Icons.skip_next_rounded,
+                                            onPressed: chapterLoading
+                                                ? null
+                                                : onNextChapter,
+                                            showCaption: television,
+                                          ),
+                                        _ReaderAction(
+                                          key: const ValueKey(
+                                            'manga-reader-zoom',
+                                          ),
+                                          focusNode: zoomFocusNode,
+                                          label: context.tr('Zoom and pan'),
+                                          caption: context.tr('Zoom'),
+                                          icon: Icons.zoom_in_rounded,
+                                          onPressed: onZoom,
+                                          showCaption: television,
+                                        ),
+                                        _ReaderAction(
+                                          key: const ValueKey(
+                                            'manga-reader-reload',
+                                          ),
+                                          focusNode: reloadFocusNode,
+                                          label: context.tr('Reload page'),
+                                          caption: context.tr('Reload'),
+                                          icon: Icons.refresh_rounded,
+                                          onPressed: chapterLoading
+                                              ? null
+                                              : onReload,
+                                          showCaption: television,
+                                        ),
+                                        _ReaderAction(
+                                          key: const ValueKey(
+                                            'manga-reader-settings',
+                                          ),
+                                          focusNode: settingsFocusNode,
+                                          label: context.tr('Reader settings'),
+                                          caption: context.tr('Settings'),
+                                          icon: Icons.tune_rounded,
+                                          onPressed: onSettings,
+                                          showCaption: television,
+                                        ),
+                                        _ReaderAction(
+                                          key: const ValueKey(
+                                            'manga-reader-library',
+                                          ),
+                                          focusNode: libraryFocusNode,
+                                          label: context.tr(
+                                            'Chapters & bookmarks',
+                                          ),
+                                          caption: context.tr('Chapters'),
+                                          icon: Icons
+                                              .collections_bookmark_outlined,
+                                          onPressed: chapterLoading
+                                              ? null
+                                              : onLibrary,
+                                          showCaption: television,
+                                        ),
+                                        if (pageCount > 1)
+                                          _ReaderAction(
+                                            key: const ValueKey(
+                                              'manga-reader-pages',
+                                            ),
+                                            focusNode: pagesFocusNode,
+                                            label: context.tr('Jump to page'),
+                                            caption: context.tr('Pages'),
+                                            icon: Icons.view_carousel_rounded,
+                                            onPressed: onPages,
+                                            showCaption: television,
+                                          ),
+                                        if (onOffline != null)
+                                          _ReaderAction(
+                                            key: const ValueKey(
+                                              'manga-reader-download-ahead',
+                                            ),
+                                            focusNode: offlineFocusNode,
+                                            label: context.tr(
+                                              'Download next unread chapters',
+                                            ),
+                                            caption: context.tr('Offline'),
+                                            icon: Icons
+                                                .download_for_offline_rounded,
+                                            onPressed: onOffline,
+                                            showCaption: television,
+                                          ),
+                                      ],
+                                    ),
+                                    if (television) ...[
+                                      const SizedBox(height: 10),
+                                      Row(
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        children: [
+                                          Icon(
+                                            verticalReading
+                                                ? Icons.unfold_more_rounded
+                                                : Icons.swap_horiz_rounded,
+                                            size: 18,
+                                            color: context.appPalette.mutedText,
+                                          ),
+                                          const SizedBox(width: 6),
+                                          Flexible(
+                                            child: Text(
+                                              verticalReading
+                                                  ? context.tr(
+                                                      'Scroll • OK Controls • Back Close',
+                                                    )
+                                                  : context.tr(
+                                                      'Pages • OK Controls • Back Close',
+                                                    ),
+                                              style: Theme.of(context)
+                                                  .textTheme
+                                                  .labelMedium
+                                                  ?.copyWith(
+                                                    color: context
+                                                        .appPalette
+                                                        .mutedText,
+                                                  ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                    ],
-                  ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              const Spacer(),
-              if (chapterLoading)
-                const Padding(
-                  padding: EdgeInsets.all(12),
-                  child: LinearProgressIndicator(),
-                )
-              else if (chapterCompleted)
-                Center(
-                  child: Material(
-                    color: Colors.black87,
-                    borderRadius: BorderRadius.circular(12),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 8,
-                      ),
-                      child: onNextChapter != null
-                          ? TextButton.icon(
-                              key: const ValueKey('manga-reader-end-next'),
-                              onPressed: onNextChapter,
-                              icon: const Icon(Icons.skip_next_rounded),
-                              label: Text(
-                                context.tr('Chapter complete • Next chapter'),
-                              ),
-                            )
-                          : Text(
-                              context.tr('Chapter complete'),
-                              style: const TextStyle(color: Colors.white),
-                            ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+BoxDecoration _readerPanel(BuildContext context) =>
+    TetoBoxStyle.translucentPanelDecoration(context.appPalette);
+
+class _ReaderActionStrip extends StatelessWidget {
+  const _ReaderActionStrip({required this.television, required this.children});
+  final bool television;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => SingleChildScrollView(
+    key: const ValueKey('manga-reader-action-strip'),
+    scrollDirection: Axis.horizontal,
+    clipBehavior: Clip.none,
+    padding: const EdgeInsets.all(3),
+    child: Row(
+      children: [
+        for (var index = 0; index < children.length; index++) ...[
+          children[index],
+          if (index != children.length - 1)
+            SizedBox(width: television ? 10 : 8),
+        ],
+      ],
+    ),
+  );
+}
+
+class _ReaderAction extends StatelessWidget {
+  const _ReaderAction({
+    required this.focusNode,
+    required this.label,
+    required this.icon,
+    required this.onPressed,
+    this.caption,
+    this.showCaption,
+    super.key,
+  });
+  final FocusNode focusNode;
+  final String label;
+  final String? caption;
+  final bool? showCaption;
+  final IconData icon;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) => Tooltip(
+    message: label,
+    child: TvFocusable(
+      focusNode: focusNode,
+      enabled: onPressed != null,
+      onPressed: onPressed ?? () {},
+      focusScale: 1,
+      borderRadius: BorderRadius.circular(12),
+      child: Semantics(
+        label: label,
+        button: true,
+        excludeSemantics: true,
+        child: Container(
+          constraints: BoxConstraints(
+            minWidth: 48,
+            minHeight: 48,
+            maxWidth: math.min(
+              MediaQuery.sizeOf(context).width * .45,
+              190 * MediaQuery.textScalerOf(context).scale(1),
+            ),
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+          decoration: TetoBoxStyle.translucentControlDecoration(
+            context.appPalette,
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                icon,
+                size: 22,
+                color: onPressed == null
+                    ? context.appPalette.mutedText
+                    : context.appPalette.primaryText,
+              ),
+              if (showCaption ?? MediaQuery.sizeOf(context).width >= 720) ...[
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    caption ?? label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: onPressed == null
+                          ? context.appPalette.mutedText
+                          : null,
                     ),
                   ),
                 ),
-              Container(
-                padding: const EdgeInsets.fromLTRB(22, 26, 22, 10),
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [Color(0x00000000), Color(0xE6000000)],
-                  ),
-                ),
-                child: SafeArea(
-                  top: false,
-                  child: Row(
-                    children: [
-                      Semantics(
-                        key: const ValueKey('manga-reader-position-semantics'),
-                        liveRegion: true,
-                        label: context.tr("Page {value1} of {value2}", {
-                          'value1': page,
-                          'value2': pageCount,
-                        }),
-                        excludeSemantics: true,
-                        child: Text('$page / $pageCount'),
-                      ),
-                      const SizedBox(width: 14),
-                      Expanded(
-                        child: Slider(
-                          key: const ValueKey('manga-reader-progress'),
-                          focusNode: progressFocusNode,
-                          value: (page - 1).toDouble(),
-                          min: 0,
-                          max: math.max(1, pageCount - 1).toDouble(),
-                          divisions: pageCount > 1 ? pageCount - 1 : null,
-                          label: context.tr("Page {value1}", {'value1': page}),
-                          onChanged: pageCount > 1
-                              ? (value) => onPageChanged(value.round())
-                              : null,
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      const Icon(Icons.menu_book_rounded, size: 20),
-                    ],
-                  ),
-                ),
-              ),
+              ],
             ],
           ),
         ),

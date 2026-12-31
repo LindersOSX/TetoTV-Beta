@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'package:anime_tv/core/config/feature_availability.dart';
+import 'package:anime_tv/core/platform/platform_capabilities.dart';
 
 import 'package:anime_tv/core/localization/app_language.dart';
 import 'package:anime_tv/features/auth/application/pairing_controller.dart';
 import 'package:anime_tv/features/auth/domain/tracking_provider.dart';
 import 'package:anime_tv/core/preferences/caption_language.dart';
+import 'package:anime_tv/core/preferences/caption_position.dart';
 import 'package:anime_tv/core/preferences/playback_audio_preference.dart';
 import 'package:anime_tv/features/settings/application/setup_progress_controller.dart';
 import 'package:anime_tv/features/streaming/domain/debrid_service.dart';
@@ -19,9 +22,20 @@ const _trackingProviderKey = 'settings_selected_tracking_provider';
 const _captionTextColorKey = 'appearance_caption_text_color';
 const _captionBackgroundColorKey = 'appearance_caption_background_color';
 const _captionTextSizeKey = 'appearance_caption_text_size';
+const _captionOutlineColorKey = 'appearance_caption_outline_color';
+const _captionOutlineWidthKey = 'appearance_caption_outline_width';
+const _captionPositionKey = 'appearance_caption_position_v1';
 const _thumbnailScaleKey = 'appearance_thumbnail_scale';
 const _interfaceScaleKey = 'appearance_interface_scale';
 const _contentDensityKey = 'appearance_content_density';
+const _contentDensityScaleKey = 'appearance_content_density_scale';
+const _homeLayoutCompactnessKey = 'appearance_home_layout_compactness';
+const _navigationChromeScaleKey = 'navigation_chrome_scale';
+const _expandNavigationLabelsKey = 'navigation_expand_labels_on_focus';
+const navigationLabelExpansionMigrationKey =
+    'navigation_expand_labels_default_migration_2026_10_01';
+const _reduceMotionKey = 'appearance_reduce_motion';
+const _blurEffectsKey = 'appearance_blur_effects';
 const _seekBackSecondsKey = 'player_seek_back_seconds';
 const _seekForwardSecondsKey = 'player_seek_forward_seconds';
 const _builtInKeyboardKey = 'input_use_built_in_keyboard';
@@ -44,12 +58,18 @@ const _showHeroKey = 'home_show_featured_hero';
 const _showPosterMetadataKey = 'home_show_poster_metadata';
 const _showCardSubtitlesKey = 'home_show_card_subtitles';
 const _trackerUpdateThresholdKey = 'tracking_episode_update_threshold';
+// Retired playback-start migration. Acknowledge it without replacing saved
+// timing choices; new/unconfigured installs now default to 75% watched.
+const trackerPlaybackStartMigration1080Key =
+    'tracking_playback_start_migration_1_0_80';
 const _interfaceModeKey = 'appearance_interface_mode';
 const _navigationSoundsKey = 'audio_navigation_sounds';
 const _clickSoundsKey = 'audio_click_sounds';
 const _defaultLandingPageKey = 'navigation_default_landing_page';
 const _preferredPlayerKey = 'player_preferred_engine';
 const _media3SurfaceViewEnabledKey = 'player_media3_surface_view_enabled';
+const playerMedia3SurfaceMigration277Key =
+    'player_media3_surface_migration_2_0_77';
 const _preferredAudioKey = 'player_preferred_audio';
 const _preferredAudioLanguageKey = 'player_preferred_audio_language';
 const _preferredCaptionsKey = 'player_preferred_captions';
@@ -75,12 +95,16 @@ const _showTitleStyleKey = 'appearance_show_title_style';
 const _subEpisodeNotificationsKey = 'notifications_calendar_sub_releases';
 const _dubEpisodeNotificationsKey = 'notifications_calendar_dub_releases';
 const _offlineDownloadsEnabledKey = 'streaming_offline_downloads_enabled';
+const _defaultDownloadsViewKey = 'downloads_default_view';
 const mangaReaderEnabledStorageKey = 'features_manga_reader_enabled';
+
+enum DownloadsView { local, debrid }
 
 /// AniList and MyAnimeList only accept a whole number of completed episodes.
 /// This setting controls how much of the current episode must be watched before
-/// TetoTV records that episode number on the connected trackers.
+/// TetoTV records that episode number and Watching status on connected trackers.
 enum TrackerUpdateThreshold {
+  playbackStart,
   halfway,
   threeQuarters,
   nearlyFinished,
@@ -89,6 +113,7 @@ enum TrackerUpdateThreshold {
 
 extension TrackerUpdateThresholdLabel on TrackerUpdateThreshold {
   String get displayName => switch (this) {
+    TrackerUpdateThreshold.playbackStart => 'When playback starts',
     TrackerUpdateThreshold.halfway => 'After 50%',
     TrackerUpdateThreshold.threeQuarters => 'After 75%',
     TrackerUpdateThreshold.nearlyFinished => 'After 90%',
@@ -96,17 +121,20 @@ extension TrackerUpdateThresholdLabel on TrackerUpdateThreshold {
   };
 
   String get description => switch (this) {
+    TrackerUpdateThreshold.playbackStart =>
+      'Update watch status and episode progress when playback starts.',
     TrackerUpdateThreshold.halfway =>
       'Mark the episode watched once half of it has played.',
     TrackerUpdateThreshold.threeQuarters =>
-      'Mark the episode watched after three quarters has played.',
+      'Update watch status and episode progress after 75% watched (default).',
     TrackerUpdateThreshold.nearlyFinished =>
-      'Mark the episode watched near the end (recommended).',
+      'Mark the episode watched near the end.',
     TrackerUpdateThreshold.episodeEnd =>
       'Only mark the episode watched after playback finishes.',
   };
 
   double get watchedFraction => switch (this) {
+    TrackerUpdateThreshold.playbackStart => 0,
     TrackerUpdateThreshold.halfway => .5,
     TrackerUpdateThreshold.threeQuarters => .75,
     TrackerUpdateThreshold.nearlyFinished => .9,
@@ -121,6 +149,9 @@ bool trackerUpdateThresholdReached({
   bool playbackEnded = false,
 }) {
   if (playbackEnded) return true;
+  if (threshold == TrackerUpdateThreshold.playbackStart) {
+    return position > Duration.zero;
+  }
   if (duration <= Duration.zero || position < Duration.zero) return false;
   if (threshold == TrackerUpdateThreshold.episodeEnd) return false;
   return position.inMilliseconds / duration.inMilliseconds >=
@@ -439,16 +470,25 @@ class SettingsPreferences {
     this.captionTextColor = 0xFFFFFFFF,
     this.captionBackgroundColor = 0x00000000,
     this.captionTextSize = 34,
+    this.captionOutlineColor = 0xFF000000,
+    this.captionOutlineWidth = 2.5,
+    this.captionPosition = const CaptionPosition(),
     this.thumbnailScale = 1,
     this.interfaceScale = 1,
     this.contentDensity = ContentDensity.standard,
+    this.contentDensityScale,
+    this.homeLayoutCompactness,
+    this.navigationChromeScale,
+    this.expandNavigationLabelsOnFocus = true,
+    this.reduceMotion = false,
+    this.blurEffectsEnabled = true,
     this.seekBackSeconds = 10,
     this.seekForwardSeconds = 10,
     // Fresh installs start with TetoTV's D-pad keyboard. First-time setup asks
     // explicitly, and existing installations keep their saved/migrated choice.
     this.useBuiltInKeyboard = true,
     this.debridStreamsEnabled = true,
-    this.webStreamsEnabled = true,
+    bool webStreamsEnabled = true,
     this.directTorrentStreamingEnabled = false,
     this.autoSkipIntros = false,
     this.autoSkipOutros = false,
@@ -461,9 +501,10 @@ class SettingsPreferences {
     this.showDiscover = true,
     this.showCalendar = true,
     this.showWatchTogether = true,
-    this.mangaReaderEnabled = true,
+    bool mangaReaderEnabled = true,
     this.showDownloads = true,
     this.offlineDownloadsEnabled = true,
+    this.defaultDownloadsView = DownloadsView.local,
     this.showSettings = true,
     this.topNavigationOrder = defaultTopNavigationOrder,
     this.settingsEntryPlacement = SettingsEntryPlacement.topNavigation,
@@ -471,7 +512,7 @@ class SettingsPreferences {
     this.showHero = true,
     this.showPosterMetadata = true,
     this.showCardSubtitles = true,
-    this.trackerUpdateThreshold = TrackerUpdateThreshold.nearlyFinished,
+    this.trackerUpdateThreshold = TrackerUpdateThreshold.threeQuarters,
     this.interfaceMode = InterfaceMode.automatic,
     this.navigationSounds = true,
     this.clickSounds = true,
@@ -510,7 +551,8 @@ class SettingsPreferences {
     this.subEpisodeNotificationsEnabled = false,
     this.dubEpisodeNotificationsEnabled = false,
     this.loaded = false,
-  });
+  }) : webStreamsPreferenceEnabled = webStreamsEnabled,
+       mangaReaderPreferenceEnabled = mangaReaderEnabled;
 
   final DebridService debridProvider;
   final AppLanguage interfaceLanguage;
@@ -519,14 +561,38 @@ class SettingsPreferences {
   final int captionTextColor;
   final int captionBackgroundColor;
   final double captionTextSize;
+  final int captionOutlineColor;
+  final double captionOutlineWidth;
+  final CaptionPosition captionPosition;
   final double thumbnailScale;
   final double interfaceScale;
   final ContentDensity contentDensity;
+
+  /// Continuous Display Studio values. Null preserves an older saved preset.
+  final double? contentDensityScale;
+  final double? homeLayoutCompactness;
+  final double? navigationChromeScale;
+  final bool expandNavigationLabelsOnFocus;
+  final bool reduceMotion;
+  final bool blurEffectsEnabled;
+  double get effectiveContentDensityScale =>
+      contentDensityScale ?? contentDensity.spacingScale;
+  double get effectiveHomeLayoutCompactness =>
+      homeLayoutCompactness ?? (homeLayout == HomeLayout.compact ? 1 : 0);
+  double get effectiveNavigationChromeScale =>
+      navigationChromeScale ??
+      switch (navigationChromeSize) {
+        NavigationChromeSize.small => .8,
+        NavigationChromeSize.medium => 1,
+        NavigationChromeSize.large => 1.25,
+      };
   final int seekBackSeconds;
   final int seekForwardSeconds;
   final bool useBuiltInKeyboard;
   final bool debridStreamsEnabled;
-  final bool webStreamsEnabled;
+  final bool webStreamsPreferenceEnabled;
+  bool get webStreamsEnabled =>
+      FeatureAvailability.webStreams && webStreamsPreferenceEnabled;
   final bool directTorrentStreamingEnabled;
   final bool autoSkipIntros;
   final bool autoSkipOutros;
@@ -539,9 +605,12 @@ class SettingsPreferences {
   final bool showDiscover;
   final bool showCalendar;
   final bool showWatchTogether;
-  final bool mangaReaderEnabled;
+  final bool mangaReaderPreferenceEnabled;
+  bool get mangaReaderEnabled =>
+      FeatureAvailability.manga && mangaReaderPreferenceEnabled;
   final bool showDownloads;
   final bool offlineDownloadsEnabled;
+  final DownloadsView defaultDownloadsView;
   final bool showSettings;
   final List<TopNavigationDestination> topNavigationOrder;
   final SettingsEntryPlacement settingsEntryPlacement;
@@ -609,9 +678,18 @@ class SettingsPreferences {
     int? captionTextColor,
     int? captionBackgroundColor,
     double? captionTextSize,
+    int? captionOutlineColor,
+    double? captionOutlineWidth,
+    CaptionPosition? captionPosition,
     double? thumbnailScale,
     double? interfaceScale,
     ContentDensity? contentDensity,
+    double? contentDensityScale,
+    double? homeLayoutCompactness,
+    double? navigationChromeScale,
+    bool? expandNavigationLabelsOnFocus,
+    bool? reduceMotion,
+    bool? blurEffectsEnabled,
     int? seekBackSeconds,
     int? seekForwardSeconds,
     bool? useBuiltInKeyboard,
@@ -632,6 +710,7 @@ class SettingsPreferences {
     bool? mangaReaderEnabled,
     bool? showDownloads,
     bool? offlineDownloadsEnabled,
+    DownloadsView? defaultDownloadsView,
     bool? showSettings,
     List<TopNavigationDestination>? topNavigationOrder,
     SettingsEntryPlacement? settingsEntryPlacement,
@@ -678,14 +757,24 @@ class SettingsPreferences {
     captionBackgroundColor:
         captionBackgroundColor ?? this.captionBackgroundColor,
     captionTextSize: captionTextSize ?? this.captionTextSize,
+    captionOutlineColor: captionOutlineColor ?? this.captionOutlineColor,
+    captionOutlineWidth: captionOutlineWidth ?? this.captionOutlineWidth,
+    captionPosition: captionPosition ?? this.captionPosition,
     thumbnailScale: thumbnailScale ?? this.thumbnailScale,
     interfaceScale: interfaceScale ?? this.interfaceScale,
     contentDensity: contentDensity ?? this.contentDensity,
+    contentDensityScale: contentDensityScale ?? this.contentDensityScale,
+    homeLayoutCompactness: homeLayoutCompactness ?? this.homeLayoutCompactness,
+    navigationChromeScale: navigationChromeScale ?? this.navigationChromeScale,
+    expandNavigationLabelsOnFocus:
+        expandNavigationLabelsOnFocus ?? this.expandNavigationLabelsOnFocus,
+    reduceMotion: reduceMotion ?? this.reduceMotion,
+    blurEffectsEnabled: blurEffectsEnabled ?? this.blurEffectsEnabled,
     seekBackSeconds: seekBackSeconds ?? this.seekBackSeconds,
     seekForwardSeconds: seekForwardSeconds ?? this.seekForwardSeconds,
     useBuiltInKeyboard: useBuiltInKeyboard ?? this.useBuiltInKeyboard,
     debridStreamsEnabled: debridStreamsEnabled ?? this.debridStreamsEnabled,
-    webStreamsEnabled: webStreamsEnabled ?? this.webStreamsEnabled,
+    webStreamsEnabled: webStreamsEnabled ?? webStreamsPreferenceEnabled,
     directTorrentStreamingEnabled:
         directTorrentStreamingEnabled ?? this.directTorrentStreamingEnabled,
     autoSkipIntros: autoSkipIntros ?? this.autoSkipIntros,
@@ -699,10 +788,11 @@ class SettingsPreferences {
     showDiscover: showDiscover ?? this.showDiscover,
     showCalendar: showCalendar ?? this.showCalendar,
     showWatchTogether: showWatchTogether ?? this.showWatchTogether,
-    mangaReaderEnabled: mangaReaderEnabled ?? this.mangaReaderEnabled,
+    mangaReaderEnabled: mangaReaderEnabled ?? mangaReaderPreferenceEnabled,
     showDownloads: showDownloads ?? this.showDownloads,
     offlineDownloadsEnabled:
         offlineDownloadsEnabled ?? this.offlineDownloadsEnabled,
+    defaultDownloadsView: defaultDownloadsView ?? this.defaultDownloadsView,
     showSettings: showSettings ?? this.showSettings,
     topNavigationOrder: topNavigationOrder ?? this.topNavigationOrder,
     settingsEntryPlacement:
@@ -769,14 +859,14 @@ class SettingsPreferences {
     TopNavigationDestination.downloads =>
       offlineDownloadsEnabled && showDownloads,
     TopNavigationDestination.manga => mangaReaderEnabled,
-    // Settings is the permanent recovery path for navigation customization.
-    TopNavigationDestination.settings => true,
+    // The profile menu remains the permanent recovery path when hidden here.
+    TopNavigationDestination.settings => showSettings,
   };
 
   /// Settings is always available so every other destination can be hidden.
   bool canHideTopNavigationDestination(TopNavigationDestination destination) {
     return switch (destination) {
-      TopNavigationDestination.settings => false,
+      TopNavigationDestination.settings => true,
       _ => true,
     };
   }
@@ -1028,6 +1118,23 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
       // hides core Manga while preserving the user's library, downloads, and
       // reader progress. Developer Mode is only required for Aniyomi.
       _safeRead(mangaReaderEnabledStorageKey),
+      // Retired 2.0.77 migration: acknowledge it without resetting saved engines
+      // or renderers. A missing marker is not permission to overwrite MPV.
+      _safeRead(playerMedia3SurfaceMigration277Key),
+      _safeRead(_contentDensityScaleKey),
+      _safeRead(_homeLayoutCompactnessKey),
+      _safeRead(_navigationChromeScaleKey),
+      // Append-only: older saved preference positions must remain stable.
+      _safeRead(_expandNavigationLabelsKey),
+      _safeRead(_reduceMotionKey),
+      _safeRead(navigationLabelExpansionMigrationKey),
+      _safeRead(_blurEffectsKey),
+      _safeRead(_defaultDownloadsViewKey),
+      _safeRead(trackerPlaybackStartMigration1080Key),
+      // Append-only: do not shift any existing preference storage positions.
+      _safeRead(_captionOutlineColorKey),
+      _safeRead(_captionOutlineWidthKey),
+      _safeRead(_captionPositionKey),
     ]);
 
     bool canRestoreRevision(String key) {
@@ -1068,7 +1175,22 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
     }
     if (canRestore(_captionTextSizeKey, 4)) {
       restored = restored.copyWith(
-        captionTextSize: _parseDouble(valueAt(4), 34).clamp(18, 60),
+        captionTextSize: _parseDouble(valueAt(4), 34).clamp(12, 60),
+      );
+    }
+    if (canRestore(_captionOutlineColorKey, 76)) {
+      restored = restored.copyWith(
+        captionOutlineColor: _parseInt(valueAt(76), 0xFF000000),
+      );
+    }
+    if (canRestore(_captionOutlineWidthKey, 77)) {
+      restored = restored.copyWith(
+        captionOutlineWidth: _parseDouble(valueAt(77), 2.5).clamp(0, 8),
+      );
+    }
+    if (canRestore(_captionPositionKey, 78)) {
+      restored = restored.copyWith(
+        captionPosition: CaptionPosition.decode(valueAt(78)),
       );
     }
     if (canRestore(_thumbnailScaleKey, 5)) {
@@ -1157,7 +1279,7 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
       restored = restored.copyWith(
         trackerUpdateThreshold: TrackerUpdateThreshold.values.firstWhere(
           (threshold) => threshold.name == valueAt(23),
-          orElse: () => TrackerUpdateThreshold.nearlyFinished,
+          orElse: () => TrackerUpdateThreshold.threeQuarters,
         ),
       );
     }
@@ -1294,11 +1416,9 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
     if (canRestore(_showHomeKey, 36)) {
       restored = restored.copyWith(showHome: valueAt(36) != 'false');
     }
-    final repairHiddenSettings =
-        canRestore(_showSettingsKey, 37) && valueAt(37) == 'false';
-    // Settings is now the permanent recovery path. Ignore and repair a hidden
-    // value left by an older build instead of briefly hiding it at startup.
-    restored = restored.copyWith(showSettings: true);
+    if (canRestore(_showSettingsKey, 37)) {
+      restored = restored.copyWith(showSettings: valueAt(37) != 'false');
+    }
     if (canRestore(_topNavigationOrderKey, 38)) {
       restored = restored.copyWith(
         topNavigationOrder: _parseTopNavigationOrder(valueAt(38)),
@@ -1311,6 +1431,11 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
           valueAt(39),
           SettingsEntryPlacement.topNavigation,
         ),
+        // An old Profile-menu-only selection should keep its hidden rail
+        // button, but Settings is now present in the profile menu either way.
+        showSettings: valueAt(39) == SettingsEntryPlacement.profileMenu.name
+            ? false
+            : restored.showSettings,
       );
     }
     if (canRestore(_navigationChromeSizeKey, 40)) {
@@ -1321,6 +1446,34 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
           NavigationChromeSize.medium,
         ),
       );
+    }
+    // New continuous values are append-only. A missing key retains the exact
+    // legacy preset through the effective getters above.
+    if (canRestore(_contentDensityScaleKey, 67) && valueAt(67) != null) {
+      restored = restored.copyWith(
+        contentDensityScale: _parseDouble(valueAt(67), 1).clamp(.75, 1.25),
+      );
+    }
+    if (canRestore(_homeLayoutCompactnessKey, 68) && valueAt(68) != null) {
+      restored = restored.copyWith(
+        homeLayoutCompactness: _parseDouble(valueAt(68), 0).clamp(0, 1),
+      );
+    }
+    if (canRestore(_navigationChromeScaleKey, 69) && valueAt(69) != null) {
+      restored = restored.copyWith(
+        navigationChromeScale: _parseDouble(valueAt(69), 1).clamp(.8, 1.25),
+      );
+    }
+    if (canRestore(_expandNavigationLabelsKey, 70)) {
+      restored = restored.copyWith(
+        expandNavigationLabelsOnFocus: valueAt(70) != 'false',
+      );
+    }
+    if (canRestore(_reduceMotionKey, 71)) {
+      restored = restored.copyWith(reduceMotion: valueAt(71) == 'true');
+    }
+    if (canRestore(_blurEffectsKey, 73)) {
+      restored = restored.copyWith(blurEffectsEnabled: valueAt(73) != 'false');
     }
     if (canRestore(_autoPickSourceEnabledKey, 41)) {
       restored = restored.copyWith(
@@ -1442,6 +1595,15 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
         offlineDownloadsEnabled: valueAt(57) != 'false',
       );
     }
+    if (canRestore(_defaultDownloadsViewKey, 74)) {
+      restored = restored.copyWith(
+        defaultDownloadsView: _enumByName(
+          DownloadsView.values,
+          valueAt(74),
+          DownloadsView.local,
+        ),
+      );
+    }
     if (canRestore(_preferredCaptionsKey, 58)) {
       restored = restored.copyWith(
         preferredCaptionMode: _enumByName(
@@ -1494,12 +1656,31 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
       if (canRestore(interfaceLanguageChosenStorageKey, 63) ||
           hasChosenLanguage) {
         restored = restored.copyWith(
-          languageChoiceCompleted: values[63] == 'true' || hasChosenLanguage,
+          languageChoiceCompleted:
+              values[63] == 'true' ||
+              (values[63] != 'false' && hasChosenLanguage),
         );
       }
     }
     if (canRestore(mangaReaderEnabledStorageKey, 65)) {
       restored = restored.copyWith(mangaReaderEnabled: valueAt(65) != 'false');
+    }
+    final acknowledgePlayerMigration =
+        canRestore(playerMedia3SurfaceMigration277Key, 66) &&
+        valueAt(66) != 'true' &&
+        !identical(values[28], _preferenceReadFailed) &&
+        !identical(values[61], _preferenceReadFailed);
+    final acknowledgeTrackerTimingMigration =
+        canRestore(trackerPlaybackStartMigration1080Key, 75) &&
+        valueAt(75) != 'true' &&
+        canRestore(_trackerUpdateThresholdKey, 23);
+    final migrateNavigationExpansion =
+        canRestore(navigationLabelExpansionMigrationKey, 72) &&
+        valueAt(72) != 'true' &&
+        !identical(values[70], _preferenceReadFailed);
+    if (migrateNavigationExpansion &&
+        canRestoreRevision(_expandNavigationLabelsKey)) {
+      restored = restored.copyWith(expandNavigationLabelsOnFocus: true);
     }
     if (restored.preferredPlayer == PreferredPlayer.external &&
         (!restored.externalPlayerEnabled ||
@@ -1509,18 +1690,35 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
     state = restored.copyWith(loaded: true);
     _initialLoadComplete = true;
     _preloadMutations.clear();
-    if (repairHiddenSettings ||
-        repairRetiredInterfaceMode ||
-        persistFreshCrashReportingDefault) {
+    if (repairRetiredInterfaceMode ||
+        persistFreshCrashReportingDefault ||
+        acknowledgePlayerMigration ||
+        acknowledgeTrackerTimingMigration ||
+        migrateNavigationExpansion) {
       await _enqueueStorage(() async {
-        if (repairHiddenSettings) {
-          await _write(_showSettingsKey, 'true');
-        }
         if (repairRetiredInterfaceMode) {
           await _write(_interfaceModeKey, InterfaceMode.automatic.name);
         }
         if (persistFreshCrashReportingDefault) {
           await _write(_anonymousCrashReportingKey, 'true');
+        }
+        if (acknowledgePlayerMigration) {
+          await _write(playerMedia3SurfaceMigration277Key, 'true');
+        }
+        if (acknowledgeTrackerTimingMigration &&
+            canRestoreRevision(_trackerUpdateThresholdKey) &&
+            canRestoreRevision(trackerPlaybackStartMigration1080Key)) {
+          // Retire the old forced-default migration without changing a saved
+          // threshold. Concurrent explicit choices still win over this batch.
+          await _write(trackerPlaybackStartMigration1080Key, 'true');
+        }
+        if (migrateNavigationExpansion) {
+          if (canRestoreRevision(_expandNavigationLabelsKey)) {
+            await _write(_expandNavigationLabelsKey, 'true');
+          }
+          // Commit the marker only after the default is persisted. Future
+          // explicit opt-outs survive reloads, restarts, and later updates.
+          await _write(navigationLabelExpansionMigrationKey, 'true');
         }
       });
     }
@@ -1555,10 +1753,11 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
   Future<void> setInterfaceLanguage(
     AppLanguage value, {
     bool updateMediaPreferences = true,
+    bool completeChoice = true,
   }) => _update(
     state.copyWith(
       interfaceLanguage: value,
-      languageChoiceCompleted: true,
+      languageChoiceCompleted: completeChoice || state.languageChoiceCompleted,
       preferredAudio: updateMediaPreferences
           ? PlaybackAudioPreference.dub
           : null,
@@ -1574,7 +1773,8 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
     ),
     {
       interfaceLanguageStorageKey: value.code,
-      interfaceLanguageChosenStorageKey: 'true',
+      interfaceLanguageChosenStorageKey:
+          completeChoice || state.languageChoiceCompleted ? 'true' : 'false',
       if (updateMediaPreferences) ...{
         _preferredAudioKey: PlaybackAudioPreference.dub.name,
         _preferredAudioLanguageKey: value.mediaLanguage,
@@ -1582,6 +1782,12 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
         _preferredCaptionLanguageKey: value.mediaLanguage,
       },
     },
+  );
+
+  /// Finish first-run guidance without reapplying language/audio defaults.
+  Future<void> completeLanguageChoice() => _update(
+    state.copyWith(languageChoiceCompleted: true),
+    {interfaceLanguageChosenStorageKey: 'true'},
   );
 
   Future<void> setTrackingProvider(TrackingProvider value) => _update(
@@ -1599,10 +1805,31 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
     {_captionBackgroundColorKey: value.toString()},
   );
 
-  Future<void> setCaptionTextSize(double value) => _update(
-    state.copyWith(captionTextSize: value),
-    {_captionTextSizeKey: value.toString()},
+  Future<void> setCaptionTextSize(double value) {
+    final size = value.isFinite ? value.clamp(12.0, 60.0) : 34.0;
+    return _update(state.copyWith(captionTextSize: size), {
+      _captionTextSizeKey: size.toString(),
+    });
+  }
+
+  Future<void> setCaptionOutlineColor(int value) => _update(
+    state.copyWith(captionOutlineColor: value),
+    {_captionOutlineColorKey: value.toString()},
   );
+
+  Future<void> setCaptionOutlineWidth(double value) {
+    final width = value.isFinite ? value.clamp(0.0, 8.0) : 2.5;
+    return _update(state.copyWith(captionOutlineWidth: width), {
+      _captionOutlineWidthKey: width.toString(),
+    });
+  }
+
+  Future<void> setCaptionPosition(CaptionPosition value) {
+    final position = CaptionPosition.decode(value.encode());
+    return _update(state.copyWith(captionPosition: position), {
+      _captionPositionKey: position.encode(),
+    });
+  }
 
   Future<void> setThumbnailScale(double value) => _update(
     state.copyWith(thumbnailScale: value),
@@ -1615,8 +1842,51 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
   );
 
   Future<void> setContentDensity(ContentDensity value) => _update(
-    state.copyWith(contentDensity: value),
-    {_contentDensityKey: value.name},
+    state.copyWith(
+      contentDensity: value,
+      contentDensityScale: value.spacingScale,
+    ),
+    {
+      _contentDensityKey: value.name,
+      _contentDensityScaleKey: value.spacingScale.toString(),
+    },
+  );
+
+  Future<void> setContentDensityScale(double value) {
+    final scale = value.clamp(.75, 1.25);
+    return _update(state.copyWith(contentDensityScale: scale), {
+      _contentDensityScaleKey: scale.toString(),
+    });
+  }
+
+  Future<void> setHomeLayoutCompactness(double value) {
+    final compactness = value.clamp(0.0, 1.0);
+    return _update(state.copyWith(homeLayoutCompactness: compactness), {
+      _homeLayoutCompactnessKey: compactness.toString(),
+    });
+  }
+
+  Future<void> setNavigationChromeScale(double value) {
+    final scale = value.clamp(.8, 1.25);
+    return _update(state.copyWith(navigationChromeScale: scale), {
+      _navigationChromeScaleKey: scale.toString(),
+    });
+  }
+
+  Future<void> setExpandNavigationLabelsOnFocus(bool value) =>
+      _update(state.copyWith(expandNavigationLabelsOnFocus: value), {
+        _expandNavigationLabelsKey: value.toString(),
+        navigationLabelExpansionMigrationKey: 'true',
+      });
+
+  Future<void> setBlurEffectsEnabled(bool value) => _update(
+    state.copyWith(blurEffectsEnabled: value),
+    {_blurEffectsKey: value.toString()},
+  );
+
+  Future<void> setReduceMotion(bool value) => _update(
+    state.copyWith(reduceMotion: value),
+    {_reduceMotionKey: value.toString()},
   );
 
   Future<void> setShowTitleStyle(ShowTitleStyle value) => _update(
@@ -1644,10 +1914,12 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
     {_debridStreamsEnabledKey: value.toString()},
   );
 
-  Future<void> setWebStreamsEnabled(bool value) => _update(
-    state.copyWith(webStreamsEnabled: value),
-    {_webStreamsEnabledKey: value.toString()},
-  );
+  Future<void> setWebStreamsEnabled(bool value) {
+    if (!FeatureAvailability.webStreams) return Future<void>.value();
+    return _update(state.copyWith(webStreamsEnabled: value), {
+      _webStreamsEnabledKey: value.toString(),
+    });
+  }
 
   Future<void> setDirectTorrentStreamingEnabled(bool value) => _update(
     state.copyWith(directTorrentStreamingEnabled: value),
@@ -1669,8 +1941,16 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
     {_showFillerIndicatorsKey: value.toString()},
   );
 
-  Future<void> setHomeLayout(HomeLayout value) =>
-      _update(state.copyWith(homeLayout: value), {_homeLayoutKey: value.name});
+  Future<void> setHomeLayout(HomeLayout value) => _update(
+    state.copyWith(
+      homeLayout: value,
+      homeLayoutCompactness: value == HomeLayout.compact ? 1 : 0,
+    ),
+    {
+      _homeLayoutKey: value.name,
+      _homeLayoutCompactnessKey: value == HomeLayout.compact ? '1' : '0',
+    },
+  );
 
   Future<void> setShowSearch(bool value) => setTopNavigationDestinationVisible(
     TopNavigationDestination.search,
@@ -1717,6 +1997,11 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
     {_offlineDownloadsEnabledKey: value.toString()},
   );
 
+  Future<void> setDefaultDownloadsView(DownloadsView value) => _update(
+    state.copyWith(defaultDownloadsView: value),
+    {_defaultDownloadsViewKey: value.name},
+  );
+
   Future<void> setShowSettings(bool value) =>
       setTopNavigationDestinationVisible(
         TopNavigationDestination.settings,
@@ -1727,6 +2012,10 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
     TopNavigationDestination destination,
     bool visible,
   ) {
+    if (destination == TopNavigationDestination.manga &&
+        !FeatureAvailability.manga) {
+      return Future<void>.value();
+    }
     if (!visible && !state.canHideTopNavigationDestination(destination)) {
       return Future<void>.value();
     }
@@ -1751,6 +2040,7 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
       ),
       TopNavigationDestination.settings => state.copyWith(
         showSettings: visible,
+        settingsEntryPlacement: SettingsEntryPlacement.topNavigation,
       ),
     };
     final visibilityKey = switch (destination) {
@@ -1770,6 +2060,8 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
         : state.defaultLandingPage;
     return _update(next.copyWith(defaultLandingPage: nextLandingPage), {
       visibilityKey: visible.toString(),
+      if (destination == TopNavigationDestination.settings)
+        _settingsEntryPlacementKey: SettingsEntryPlacement.topNavigation.name,
       if (nextLandingPage != state.defaultLandingPage)
         _defaultLandingPageKey: nextLandingPage.name,
     });
@@ -1798,13 +2090,35 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
   }
 
   Future<void> setSettingsEntryPlacement(SettingsEntryPlacement value) =>
-      _update(state.copyWith(settingsEntryPlacement: value), {
-        _settingsEntryPlacementKey: value.name,
-      });
+      _update(
+        state.copyWith(
+          settingsEntryPlacement: value,
+          showSettings: value == SettingsEntryPlacement.topNavigation,
+        ),
+        {
+          _settingsEntryPlacementKey: value.name,
+          _showSettingsKey: (value == SettingsEntryPlacement.topNavigation)
+              .toString(),
+        },
+      );
 
   Future<void> setNavigationChromeSize(NavigationChromeSize value) => _update(
-    state.copyWith(navigationChromeSize: value),
-    {_navigationChromeSizeKey: value.name},
+    state.copyWith(
+      navigationChromeSize: value,
+      navigationChromeScale: switch (value) {
+        NavigationChromeSize.small => .8,
+        NavigationChromeSize.medium => 1,
+        NavigationChromeSize.large => 1.25,
+      },
+    ),
+    {
+      _navigationChromeSizeKey: value.name,
+      _navigationChromeScaleKey: switch (value) {
+        NavigationChromeSize.small => '.8',
+        NavigationChromeSize.medium => '1',
+        NavigationChromeSize.large => '1.25',
+      },
+    },
   );
 
   Future<void> setShowHero(bool value) => _update(
@@ -1825,6 +2139,7 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
   Future<void> setTrackerUpdateThreshold(TrackerUpdateThreshold value) =>
       _update(state.copyWith(trackerUpdateThreshold: value), {
         _trackerUpdateThresholdKey: value.name,
+        trackerPlaybackStartMigration1080Key: 'true',
       });
 
   Future<void> setSubEpisodeNotificationsEnabled(bool value) => _update(
@@ -1857,10 +2172,11 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
     {_defaultLandingPageKey: value.name},
   );
 
-  Future<void> setPreferredPlayer(PreferredPlayer value) => _update(
-    state.copyWith(preferredPlayer: value),
-    {_preferredPlayerKey: value.name},
-  );
+  Future<void> setPreferredPlayer(PreferredPlayer value) =>
+      _update(state.copyWith(preferredPlayer: value), {
+        _preferredPlayerKey: value.name,
+        playerMedia3SurfaceMigration277Key: 'true',
+      });
 
   /// SurfaceView opts the next video into Media3. Later explicit player
   /// choices remain independent, and disabling only restores TextureView.
@@ -1872,6 +2188,7 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
     {
       _media3SurfaceViewEnabledKey: value.toString(),
       if (value) _preferredPlayerKey: PreferredPlayer.media3.name,
+      playerMedia3SurfaceMigration277Key: 'true',
     },
   );
 
@@ -1901,6 +2218,9 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
   }
 
   Future<void> fallBackToBuiltInPlayerAndClearExternalPlayer() {
+    final fallback = PlatformCapabilities.windows
+        ? PreferredPlayer.mpv
+        : PreferredPlayer.media3;
     const keys = [
       _preferredPlayerKey,
       _externalPlayerPackageKey,
@@ -1908,11 +2228,11 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
     ];
     _markMutated(keys);
     state = state.copyWith(
-      preferredPlayer: PreferredPlayer.media3,
+      preferredPlayer: fallback,
       clearSelectedExternalPlayer: true,
     );
     return _enqueueStorage(() async {
-      await _write(_preferredPlayerKey, PreferredPlayer.media3.name);
+      await _write(_preferredPlayerKey, fallback.name);
       await _delete(_externalPlayerPackageKey);
       await _delete(_externalPlayerLabelKey);
     });
@@ -2155,6 +2475,10 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
       _topNavigationOrderKey,
       _settingsEntryPlacementKey,
       _navigationChromeSizeKey,
+      _contentDensityScaleKey,
+      _homeLayoutCompactnessKey,
+      _navigationChromeScaleKey,
+      _expandNavigationLabelsKey,
       _showHeroKey,
       _showPosterMetadataKey,
       _showCardSubtitlesKey,
@@ -2176,6 +2500,10 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
       topNavigationOrder: defaults.topNavigationOrder,
       settingsEntryPlacement: defaults.settingsEntryPlacement,
       navigationChromeSize: defaults.navigationChromeSize,
+      contentDensityScale: defaults.effectiveContentDensityScale,
+      homeLayoutCompactness: defaults.effectiveHomeLayoutCompactness,
+      navigationChromeScale: defaults.effectiveNavigationChromeScale,
+      expandNavigationLabelsOnFocus: defaults.expandNavigationLabelsOnFocus,
       showHero: defaults.showHero,
       showPosterMetadata: defaults.showPosterMetadata,
       showCardSubtitles: defaults.showCardSubtitles,
@@ -2209,6 +2537,12 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
       _topNavigationOrderKey,
       _settingsEntryPlacementKey,
       _navigationChromeSizeKey,
+      _contentDensityScaleKey,
+      _homeLayoutCompactnessKey,
+      _navigationChromeScaleKey,
+      _expandNavigationLabelsKey,
+      _reduceMotionKey,
+      _blurEffectsKey,
       _showHeroKey,
       _showPosterMetadataKey,
       _showCardSubtitlesKey,
@@ -2235,6 +2569,12 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
       topNavigationOrder: defaults.topNavigationOrder,
       settingsEntryPlacement: defaults.settingsEntryPlacement,
       navigationChromeSize: defaults.navigationChromeSize,
+      contentDensityScale: defaults.effectiveContentDensityScale,
+      homeLayoutCompactness: defaults.effectiveHomeLayoutCompactness,
+      navigationChromeScale: defaults.effectiveNavigationChromeScale,
+      expandNavigationLabelsOnFocus: defaults.expandNavigationLabelsOnFocus,
+      reduceMotion: defaults.reduceMotion,
+      blurEffectsEnabled: defaults.blurEffectsEnabled,
       showHero: defaults.showHero,
       showPosterMetadata: defaults.showPosterMetadata,
       showCardSubtitles: defaults.showCardSubtitles,
@@ -2260,9 +2600,18 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
       _captionTextColorKey,
       _captionBackgroundColorKey,
       _captionTextSizeKey,
+      _captionOutlineColorKey,
+      _captionOutlineWidthKey,
+      _captionPositionKey,
       _thumbnailScaleKey,
       _interfaceScaleKey,
       _contentDensityKey,
+      _contentDensityScaleKey,
+      _homeLayoutCompactnessKey,
+      _navigationChromeScaleKey,
+      _expandNavigationLabelsKey,
+      _reduceMotionKey,
+      _blurEffectsKey,
       _interfaceModeKey,
       _seekBackSecondsKey,
       _seekForwardSecondsKey,
@@ -2283,9 +2632,18 @@ class SettingsPreferencesController extends StateNotifier<SettingsPreferences> {
       captionTextColor: defaults.captionTextColor,
       captionBackgroundColor: defaults.captionBackgroundColor,
       captionTextSize: defaults.captionTextSize,
+      captionOutlineColor: defaults.captionOutlineColor,
+      captionOutlineWidth: defaults.captionOutlineWidth,
+      captionPosition: defaults.captionPosition,
       thumbnailScale: defaults.thumbnailScale,
       interfaceScale: defaults.interfaceScale,
       contentDensity: defaults.contentDensity,
+      contentDensityScale: defaults.effectiveContentDensityScale,
+      homeLayoutCompactness: defaults.effectiveHomeLayoutCompactness,
+      navigationChromeScale: defaults.effectiveNavigationChromeScale,
+      expandNavigationLabelsOnFocus: defaults.expandNavigationLabelsOnFocus,
+      reduceMotion: defaults.reduceMotion,
+      blurEffectsEnabled: defaults.blurEffectsEnabled,
       interfaceMode: defaults.interfaceMode,
       seekBackSeconds: defaults.seekBackSeconds,
       seekForwardSeconds: defaults.seekForwardSeconds,

@@ -2,8 +2,21 @@
 // ignore_for_file: prefer_initializing_formals
 import 'dart:async';
 
+import 'package:anime_tv/core/discord/manga_presence_artwork.dart';
+import 'package:anime_tv/core/diagnostics/aniyomi_failure_details.dart';
+import 'package:anime_tv/features/aniyomi/data/windows_aniyomi_runtime.dart';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+
+// Mirror the shared Android/Windows native scheduling policy. The worker's
+// hard deadline and per-request isolation remain independent of this budget.
+const aniyomiCatalogOperations = {'search', 'details', 'seasons', 'episodes'};
+int aniyomiOperationBudgetLimitMs(Object? operation) => operation == 'pages'
+    ? 25000
+    : aniyomiCatalogOperations.contains(operation)
+    ? 15000
+    : 10000;
 
 /// Fixed errors only: native/provider exceptions can contain credentials.
 class AniyomiFailure implements Exception {
@@ -15,6 +28,9 @@ class AniyomiFailure implements Exception {
     this.brokerRedirectCount,
     this.brokerResponseSizeBucket,
     this.brokerStatusClass,
+    this.brokerReason,
+    this.brokerStatusCode,
+    this.capabilityCode,
   });
   final String code;
   final String? stage;
@@ -23,6 +39,9 @@ class AniyomiFailure implements Exception {
   final int? brokerRedirectCount;
   final String? brokerResponseSizeBucket;
   final String? brokerStatusClass;
+  final String? brokerReason;
+  final int? brokerStatusCode;
+  final String? capabilityCode;
   factory AniyomiFailure.fromNative(Map<dynamic, dynamic>? raw) =>
       AniyomiFailure(
         _nativeErrorCodes.contains(raw?['error'])
@@ -53,6 +72,17 @@ class AniyomiFailure implements Exception {
             _nativeBrokerStatusClasses.contains(raw?['broker_status_class'])
             ? raw!['broker_status_class'] as String
             : null,
+        brokerReason: _nativeBrokerReasons.contains(raw?['broker_reason'])
+            ? raw!['broker_reason'] as String
+            : null,
+        brokerStatusCode: aniyomiDiagnosticHttpStatus(
+          raw?['broker_status_code'],
+          raw?['broker_status_class'],
+        ),
+        capabilityCode:
+            aniyomiDiagnosticCapabilityCodes.contains(raw?['capability_code'])
+            ? raw!['capability_code'] as String
+            : null,
       );
   Map<String, Object?> get brokerDiagnosticFields => {
     if (_nativeBrokerFailures.contains(brokerFailure))
@@ -63,6 +93,14 @@ class AniyomiFailure implements Exception {
       'broker_response_size_bucket': brokerResponseSizeBucket,
     if (_nativeBrokerStatusClasses.contains(brokerStatusClass))
       'broker_status_class': brokerStatusClass,
+    if (_nativeBrokerReasons.contains(brokerReason))
+      'broker_reason': brokerReason,
+    'broker_status_code': ?aniyomiDiagnosticHttpStatus(
+      brokerStatusCode,
+      brokerStatusClass,
+    ),
+    if (aniyomiDiagnosticCapabilityCodes.contains(capabilityCode))
+      'capability_code': capabilityCode,
   };
   Map<String, Object?> get diagnosticFields => {
     'code': _nativeErrorCodes.contains(code) ? code : 'native_failure',
@@ -73,6 +111,8 @@ class AniyomiFailure implements Exception {
   @override
   String toString() => 'AniyomiFailure($code)';
 }
+
+const _nativeBrokerReasons = aniyomiBrokerDiagnosticReasons;
 
 /// One scheduled native request and the only cancellation capability that may
 /// stop it. Every dispatched request receives an opaque scheduling ID so its
@@ -126,6 +166,7 @@ const _nativeCauses = {
   'security_denied',
   'invalid_input',
   'io',
+  'http_access_denied',
   'timeout',
   'execution',
 };
@@ -176,6 +217,15 @@ const _nativeErrorCodes = {
   'extension_failed',
   'unsupported_api',
   'no_sources',
+  'manga_chapter_state_expired',
+  'manga_browser_recipe_unsupported',
+  'manga_browser_unavailable',
+  'manga_browser_load_failed',
+  'manga_browser_timeout',
+  'manga_browser_no_pages',
+  'manga_browser_verification_required',
+  'manga_browser_navigation_blocked',
+  'manga_browser_cancelled',
   'image_capability_invalid',
   'image_busy',
   'image_response_too_large',
@@ -204,6 +254,7 @@ const _nativeBrokerResponseSizeBuckets = {
 };
 const _nativeBrokerStatusClasses = {'none', '1xx', '2xx', '3xx', '4xx', '5xx'};
 const _diagnosticOperations = {
+  'audioSupport',
   'sources',
   'search',
   'details',
@@ -218,8 +269,9 @@ typedef AniyomiSchedulerDiagnostic = void Function(Map<String, Object?> fields);
 
 /// In-memory authority to fetch one native-owned Aniyomi manga image.
 ///
-/// The URL, provider headers and cookie jar are deliberately unavailable to
-/// Dart. Even debug rendering redacts the random native token.
+/// Transport headers and cookies are deliberately unavailable to Dart. A
+/// separate opt-in presence operation can project a public cover URL only.
+/// Even debug rendering redacts the random native token.
 final class AniyomiImageCapability {
   AniyomiImageCapability._({
     required AniyomiGateway gateway,
@@ -238,6 +290,17 @@ final class AniyomiImageCapability {
 
   Future<Uint8List> load() => _gateway._loadImage(this);
 
+  Future<String?> discordArtwork() async {
+    _gateway.check(_generation);
+    final data = await _gateway._invoke('discordArtwork', {
+      'extensionId': _extensionId,
+      'capability': _token,
+    });
+    _gateway.check(_generation);
+    final artwork = data['artworkUrl'];
+    return safeMangaPresenceArtworkUrl(artwork is String ? artwork : null);
+  }
+
   @override
   String toString() => 'AniyomiImageCapability(<redacted>)';
 }
@@ -248,16 +311,29 @@ class AniyomiGateway {
   AniyomiGateway({
     MethodChannel channel = const MethodChannel('dev.animetv.anime_tv/aniyomi'),
     bool? supportedPlatform,
-    this.requestTimeout = const Duration(seconds: 10),
+    this.requestTimeout = const Duration(seconds: 15),
+    this.pageRequestTimeout = const Duration(seconds: 25),
     this.onSchedulerDiagnostic,
+    Future<Map<String, dynamic>> Function(String, Map<String, dynamic>)?
+    desktopInvoke,
   }) : _channel = channel,
+       _desktopInvoke =
+           desktopInvoke ??
+           (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows
+               ? WindowsAniyomiRuntime.instance.invoke
+               : null),
        supportedPlatform =
            supportedPlatform ??
-           (!kIsWeb && defaultTargetPlatform == TargetPlatform.android);
+           (!kIsWeb &&
+               (defaultTargetPlatform == TargetPlatform.android ||
+                   defaultTargetPlatform == TargetPlatform.windows));
 
   final MethodChannel _channel;
+  final Future<Map<String, dynamic>> Function(String, Map<String, dynamic>)?
+  _desktopInvoke;
   final bool supportedPlatform;
   final Duration requestTimeout;
+  final Duration pageRequestTimeout;
   final AniyomiSchedulerDiagnostic? onSchedulerDiagnostic;
   bool _enabled = false;
   bool _closed = false;
@@ -270,6 +346,7 @@ class AniyomiGateway {
   int _queued = 0;
   int get generation => _generation;
   bool get enabled => _enabled && !_closed && supportedPlatform;
+  bool get idle => _queued == 0;
 
   void check(int generation) {
     if (!enabled || generation != _generation) {
@@ -317,6 +394,15 @@ class AniyomiGateway {
       startRequest(arguments).result;
 
   AniyomiRequestHandle startRequest(Map<String, dynamic> arguments) {
+    if (arguments['operation'] != 'audioSupport') {
+      // Optional badge inspection never takes precedence over real source
+      // discovery/search/playback. Cancel only the metadata request we own.
+      for (final work in [..._waiting, ..._running.values]) {
+        if (work.arguments['operation'] == 'audioSupport') {
+          unawaited(_cancelRequest(work));
+        }
+      }
+    }
     if (_queued >= 24) {
       _emitImmediateFailure(arguments, 'worker_busy');
       return AniyomiRequestHandle(
@@ -326,10 +412,17 @@ class AniyomiGateway {
     }
     final access = _generation;
     final requestedMs = arguments['timeoutMs'];
+    final operation = arguments['operation'];
+    final maximumMs =
+        (operation == 'pages' ? pageRequestTimeout : requestTimeout)
+            .inMilliseconds
+            .clamp(1, aniyomiOperationBudgetLimitMs(operation));
     final budget = Duration(
       milliseconds: requestedMs is int
-          ? requestedMs.clamp(1, requestTimeout.inMilliseconds)
-          : requestTimeout.inMilliseconds,
+          ? requestedMs.clamp(1, maximumMs)
+          : operation == 'pages'
+          ? maximumMs
+          : maximumMs.clamp(1, 10000),
     );
     final watch = Stopwatch()..start();
     final work = _AniyomiQueuedRequest(
@@ -397,7 +490,11 @@ class AniyomiGateway {
       work.nativeActive = true;
       work.executionStarted = work.watch.elapsed;
       final nativeArguments = Map<String, dynamic>.from(work.arguments)
-        ..['requestId'] = work.id;
+        ..['requestId'] = work.id
+        ..['timeoutMs'] = remaining.inMilliseconds.clamp(
+          1,
+          aniyomiOperationBudgetLimitMs(work.arguments['operation']),
+        );
       final result = await Future.any<Map<String, dynamic>>([
         _invoke('request', nativeArguments),
         work.cancelSignal.future.then<Map<String, dynamic>>(
@@ -575,7 +672,9 @@ class AniyomiGateway {
     Map<String, dynamic> args,
   ) async {
     try {
-      final raw = await _channel.invokeMapMethod<String, dynamic>(method, args);
+      final raw = _desktopInvoke != null
+          ? await _desktopInvoke(method, args)
+          : await _channel.invokeMapMethod<String, dynamic>(method, args);
       if (raw?['ok'] != true) {
         throw AniyomiFailure.fromNative(raw);
       }
@@ -649,10 +748,13 @@ class AniyomiGateway {
     await _configuration;
     check(capability._generation);
     try {
-      final raw = await _channel.invokeMethod<Object?>('fetchImage', {
+      final arguments = <String, dynamic>{
         'extensionId': capability._extensionId,
         'capability': capability._token,
-      });
+      };
+      final raw = _desktopInvoke != null
+          ? await _desktopInvoke('fetchImage', arguments)
+          : await _channel.invokeMethod<Object?>('fetchImage', arguments);
       if (raw is! Map || raw['ok'] != true) {
         throw AniyomiFailure.fromNative(raw is Map ? raw : null);
       }

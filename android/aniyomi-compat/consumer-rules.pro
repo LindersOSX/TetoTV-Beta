@@ -29,4 +29,10 @@
 # Loaded parent-first by exact name for extension DEX bytecode that bundles a
 # worker-local NanoHTTPD helper. Never broaden this to all aniyomi.lib classes.
 -keep class aniyomi.lib.m3u8server.M3u8ServerManager { *; }
+# Socket-free legacy ABI types referenced only by externally loaded DEX.
+-keep class fi.iki.elonen.NanoHTTPD { *; }
+-keep class fi.iki.elonen.NanoHTTPD$* { *; }
+-keep interface fi.iki.elonen.NanoHTTPD$* { *; }
 -keepattributes Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations,AnnotationDefault
+# Only this reviewed adapter is shared; extension subclasses/factories remain APK-owned.
+-keep class keiyoushi.source.KeiSource { *; }

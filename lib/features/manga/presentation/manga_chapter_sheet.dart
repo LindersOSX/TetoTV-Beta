@@ -1,14 +1,21 @@
 import 'dart:async';
 
+import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
+import 'package:anime_tv/core/tv/tv_navigation.dart';
 import 'package:anime_tv/features/manga/application/manga_extension_controller.dart';
 import 'package:anime_tv/features/manga/application/manga_continue_policy.dart';
 import 'package:anime_tv/features/manga/data/manga_store.dart';
+import 'package:anime_tv/features/manga/data/manga_synopsis_client.dart';
 import 'package:anime_tv/features/manga/domain/manga_extension_models.dart';
+import 'package:anime_tv/features/manga/domain/manga_chapter_access_exception.dart';
 import 'package:anime_tv/features/manga/presentation/manga_artwork.dart';
+import 'package:anime_tv/features/manga/presentation/manga_details_header.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -24,6 +31,9 @@ class MangaChapterSheet extends ConsumerStatefulWidget {
     required this.onDownloadMany,
     required this.onLibrary,
     this.expectedController,
+    this.fullScreen = false,
+    this.metadata,
+    this.downloads = const [],
     super.key,
   });
 
@@ -40,6 +50,9 @@ class MangaChapterSheet extends ConsumerStatefulWidget {
   onDownloadMany;
   final Future<bool> Function() onLibrary;
   final MangaExtensionController? expectedController;
+  final bool fullScreen;
+  final MangaExtensionMetadata? Function()? metadata;
+  final List<MangaDownloadJob> downloads;
 
   @override
   ConsumerState<MangaChapterSheet> createState() => _MangaChapterSheetState();
@@ -61,10 +74,149 @@ class _MangaChapterSheetState extends ConsumerState<MangaChapterSheet> {
   bool _descending = false;
   bool _unreadOnly = false;
   bool _bookmarksOnly = false;
+  bool _showOptions = false;
   String? _operationError;
   final Set<String> _statusBusy = {};
   int _loadGeneration = 0;
   int _historyGeneration = 0;
+  final _scrollController = ScrollController();
+  final _closeFocus = FocusNode(debugLabel: 'manga.chapters.close');
+  final _synopsisFocus = FocusNode(debugLabel: 'manga.chapters.synopsis');
+  final _continueFocus = FocusNode(debugLabel: 'manga.chapters.continue');
+  final _libraryFocus = FocusNode(debugLabel: 'manga.chapters.library');
+  final _optionsFocus = FocusNode(debugLabel: 'manga.chapters.options');
+  final _optionFocus = [
+    for (var i = 0; i < 5; i++)
+      FocusNode(debugLabel: 'manga.chapters.option.$i'),
+  ];
+  final _rowFocus = <String, FocusNode>{};
+  final _rowKeys = <String, GlobalKey>{};
+  final _listKey = GlobalKey();
+  List<MangaExtensionChapter> _visibleChapters = const [];
+  bool _mountingRow = false;
+  MangaExtensionMetadata? _metadata;
+  bool _descriptionLoading = false;
+  int _descriptionGeneration = 0;
+  bool _focusedInitialAction = false;
+
+  void _focusInitialAction() {
+    if (!widget.fullScreen ||
+        _focusedInitialAction ||
+        _loading ||
+        _historyLoading ||
+        !ref.read(isTelevisionProvider)) {
+      return;
+    }
+    _focusedInitialAction = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_sameProfile &&
+          _continueFocus.context != null &&
+          _continueChapter != null) {
+        requestTvFocusAndReveal(_continueFocus);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _descriptionGeneration++;
+    _scrollController.dispose();
+    _closeFocus.dispose();
+    _synopsisFocus.dispose();
+    _continueFocus.dispose();
+    _libraryFocus.dispose();
+    _optionsFocus.dispose();
+    for (final node in _optionFocus) {
+      node.dispose();
+    }
+    for (final node in _rowFocus.values) {
+      node.dispose();
+    }
+    super.dispose();
+  }
+
+  FocusNode _chapterFocus(MangaExtensionChapter chapter, int action) =>
+      _rowFocus.putIfAbsent(
+        '${chapter.id}\n$action',
+        () => FocusNode(debugLabel: 'manga.chapters.${chapter.id}.$action'),
+      );
+
+  void _focusChapter(int index, int action, {int? from}) {
+    if (_mountingRow || index < 0 || index >= _visibleChapters.length) return;
+    final node = _chapterFocus(_visibleChapters[index], action);
+    if (node.context == null && _scrollController.hasClients) {
+      final row = from == null
+          ? _listKey.currentContext?.findRenderObject()
+          : _rowKeys[_visibleChapters[from].id]?.currentContext
+                ?.findRenderObject();
+      if (row == null) return;
+      final offset = RenderAbstractViewport.of(
+        row,
+      ).getOffsetToReveal(row, 0).offset;
+      final delta = from != null && row is RenderBox
+          ? (index - from) * row.size.height
+          : 0.0;
+      _mountingRow = true;
+      _scrollController.jumpTo(
+        (offset + delta).clamp(0.0, _scrollController.position.maxScrollExtent),
+      );
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _mountingRow = false;
+        if (mounted) {
+          requestTvFocusAndReveal(
+            node,
+            towardEnd: from == null || index > from,
+          );
+        }
+      });
+    } else {
+      requestTvFocusAndReveal(node, towardEnd: from == null || index > from);
+    }
+  }
+
+  KeyEventResult _chapterNavigation(int index, int action, KeyEvent event) =>
+      handleTvDirectionalFocusEvent(
+        event,
+        TvDirectionalFocusCallbacks(
+          left: () => _focusChapter(index, (action - 1).clamp(0, 3)),
+          right: () => _focusChapter(index, (action + 1).clamp(0, 3)),
+          up: () {
+            if (index == 0) {
+              requestTvFocusAndReveal(
+                _continueChapter == null ? _closeFocus : _continueFocus,
+              );
+            } else {
+              _focusChapter(index - 1, action, from: index);
+            }
+          },
+          down: () => _focusChapter(index + 1, action, from: index),
+        ),
+      );
+
+  KeyEventResult _optionNavigation(int index, KeyEvent event) =>
+      handleTvDirectionalFocusEvent(
+        event,
+        TvDirectionalFocusCallbacks(
+          left: () => requestTvFocusAndReveal(
+            _optionFocus[index == 0 || index == 3 ? index : index - 1],
+          ),
+          right: () => requestTvFocusAndReveal(
+            _optionFocus[index == 2 || index == 4 ? index : index + 1],
+          ),
+          up: () => requestTvFocusAndReveal(
+            index < 3
+                ? [
+                    _libraryFocus,
+                    _continueChapter == null ? _libraryFocus : _continueFocus,
+                    _optionsFocus,
+                  ][index]
+                : _optionFocus[index - 3],
+          ),
+          down: () => index < 3
+              ? requestTvFocusAndReveal(_optionFocus[index == 0 ? 3 : 4])
+              : _focusChapter(0, 0),
+        ),
+      );
 
   @override
   void initState() {
@@ -73,6 +225,7 @@ class _MangaChapterSheetState extends ConsumerState<MangaChapterSheet> {
         widget.expectedController ??
         ref.read(mangaExtensionControllerProvider.notifier);
     _inLibrary = widget.initiallyInLibrary;
+    _metadata = widget.title.metadata;
     unawaited(_loadChapters());
     unawaited(_refreshHistory());
   }
@@ -118,14 +271,52 @@ class _MangaChapterSheetState extends ConsumerState<MangaChapterSheet> {
       if (!_sameProfile || generation != _loadGeneration) return;
       setState(() {
         _ordered = List.unmodifiable(orderedMangaChapters(chapters));
+        _metadata = widget.metadata?.call() ?? widget.title.metadata;
         _loading = false;
       });
+      _focusInitialAction();
+      unawaited(_loadDescription());
     } catch (_) {
       if (!mounted || generation != _loadGeneration) return;
       setState(() {
         _loading = false;
         _loadFailed = true;
       });
+      unawaited(_loadDescription());
+    }
+  }
+
+  Future<void> _loadDescription() async {
+    if (!_sameProfile ||
+        _descriptionLoading ||
+        _metadata?.description?.trim().isNotEmpty == true) {
+      return;
+    }
+    final generation = ++_descriptionGeneration;
+    setState(() => _descriptionLoading = true);
+    try {
+      final result = await ref
+          .read(mangaSynopsisClientProvider)
+          .lookup(widget.title);
+      if (!_sameProfile || generation != _descriptionGeneration) return;
+      if (_metadata?.description?.trim().isNotEmpty != true && result != null) {
+        setState(
+          () => _metadata = MangaExtensionMetadata(
+            description: result.description,
+            descriptionSource: result.descriptionSource,
+            author: _metadata?.author,
+            artist: _metadata?.artist,
+            genre: _metadata?.genre,
+            statusLabel: _metadata?.statusLabel,
+          ),
+        );
+      }
+    } catch (_) {
+      // Description lookup must never block chapters, reveal URLs, or change identity.
+    } finally {
+      if (_sameProfile && generation == _descriptionGeneration) {
+        setState(() => _descriptionLoading = false);
+      }
     }
   }
 
@@ -148,6 +339,7 @@ class _MangaChapterSheetState extends ConsumerState<MangaChapterSheet> {
         _lastRead = results[1] as MangaReadingProgress?;
         _historyLoading = false;
       });
+      _focusInitialAction();
     } catch (_) {
       if (!mounted || generation != _historyGeneration) return;
       setState(() {
@@ -202,6 +394,7 @@ class _MangaChapterSheetState extends ConsumerState<MangaChapterSheet> {
 
   Future<void> _read(MangaExtensionChapter chapter) async {
     if (_openBusy || !_checkProfile()) return;
+    final returnFocus = FocusManager.instance.primaryFocus;
     setState(() {
       _openBusy = true;
       _operationError = null;
@@ -209,15 +402,23 @@ class _MangaChapterSheetState extends ConsumerState<MangaChapterSheet> {
     try {
       await widget.onRead(chapter, _ordered);
       if (_sameProfile) await _refreshHistory();
-    } catch (_) {
+    } catch (error) {
       if (mounted) {
         setState(() {
-          _operationError =
-              'This chapter could not be opened. Check the source and try again.';
+          _operationError = error is MangaChapterAccessException
+              ? error.message
+              : 'This chapter could not be opened. Check the source and try again.';
         });
       }
     } finally {
-      if (mounted) setState(() => _openBusy = false);
+      if (mounted) {
+        setState(() => _openBusy = false);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (_sameProfile && returnFocus?.context != null) {
+            requestTvFocusAndReveal(returnFocus!);
+          }
+        });
+      }
     }
   }
 
@@ -236,11 +437,12 @@ class _MangaChapterSheetState extends ConsumerState<MangaChapterSheet> {
       } else {
         await widget.onDownload(chapters.first);
       }
-    } catch (_) {
+    } catch (error) {
       if (mounted) {
         setState(() {
-          _operationError =
-              'Downloads could not be queued. Check the source and try again.';
+          _operationError = error is MangaChapterAccessException
+              ? error.message
+              : 'Downloads could not be queued. Check the source and try again.';
         });
       }
     } finally {
@@ -300,15 +502,30 @@ class _MangaChapterSheetState extends ConsumerState<MangaChapterSheet> {
     final displayed = _descending
         ? filtered.reversed.toList(growable: false)
         : filtered;
+    _visibleChapters = displayed;
+    final television = ref.watch(isTelevisionProvider);
     final next = _continueChapter;
     return SafeArea(
       child: Align(
         alignment: Alignment.bottomCenter,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1120, maxHeight: 900),
+          constraints: widget.fullScreen
+              ? const BoxConstraints.expand()
+              : const BoxConstraints(maxWidth: 1120, maxHeight: 900),
           child: Material(
-            color: context.appPalette.surface,
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
+            color: widget.fullScreen
+                ? context.appPalette.background
+                : TetoBoxStyle.fill(context.appPalette),
+            shape: widget.fullScreen
+                ? null
+                : RoundedRectangleBorder(
+                    borderRadius: const BorderRadius.vertical(
+                      top: Radius.circular(TetoBoxStyle.radius),
+                    ),
+                    side: BorderSide(
+                      color: TetoBoxStyle.outline(context.appPalette),
+                    ),
+                  ),
             clipBehavior: Clip.antiAlias,
             child: FocusTraversalGroup(
               policy: ReadingOrderTraversalPolicy(),
@@ -329,25 +546,64 @@ class _MangaChapterSheetState extends ConsumerState<MangaChapterSheet> {
                       padding: const EdgeInsets.fromLTRB(20, 14, 14, 10),
                       child: Row(
                         children: [
-                          Expanded(
-                            child: Text(
-                              context.tr('Chapters'),
-                              style: Theme.of(context).textTheme.titleLarge,
+                          if (!widget.fullScreen)
+                            Expanded(
+                              child: Text(
+                                context.tr(
+                                  widget.fullScreen ? 'Manga' : 'Chapters',
+                                ),
+                                style: Theme.of(context).textTheme.titleLarge,
+                              ),
                             ),
-                          ),
                           _ChapterAction(
-                            label: context.tr('Close'),
-                            icon: Icons.close_rounded,
+                            label: context.tr(
+                              widget.fullScreen ? 'Back' : 'Close',
+                            ),
+                            icon: widget.fullScreen
+                                ? Icons.arrow_back_rounded
+                                : Icons.close_rounded,
+                            focusNode: _closeFocus,
+                            onKeyEvent: television
+                                ? (_, event) => handleTvDirectionalFocusEvent(
+                                    event,
+                                    TvDirectionalFocusCallbacks(
+                                      down: () => requestTvFocusAndReveal(
+                                        _synopsisFocus.context != null
+                                            ? _synopsisFocus
+                                            : next == null
+                                            ? _libraryFocus
+                                            : _continueFocus,
+                                      ),
+                                      right: () {},
+                                      up: () {},
+                                    ),
+                                  )
+                                : null,
                             autofocus:
                                 _loading || _loadFailed || _ordered.isEmpty,
                             onPressed: () => Navigator.of(context).maybePop(),
                           ),
+                          if (widget.fullScreen) ...[
+                            const SizedBox(width: 16),
+                            Icon(
+                              Icons.menu_book_rounded,
+                              color: context.appPalette.accentBright,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                context.tr('Manga'),
+                                style: Theme.of(context).textTheme.titleLarge,
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                     ),
                     Expanded(
                       child: CustomScrollView(
                         key: const ValueKey('manga-chapter-scroll'),
+                        controller: _scrollController,
                         slivers: [
                           SliverToBoxAdapter(
                             child: Padding(
@@ -375,6 +631,40 @@ class _MangaChapterSheetState extends ConsumerState<MangaChapterSheet> {
                                         icon: _inLibrary
                                             ? Icons.library_add_check_rounded
                                             : Icons.library_add_rounded,
+                                        focusNode: _libraryFocus,
+                                        onKeyEvent: television
+                                            ? (
+                                                _,
+                                                event,
+                                              ) => handleTvDirectionalFocusEvent(
+                                                event,
+                                                TvDirectionalFocusCallbacks(
+                                                  down: () => _showOptions
+                                                      ? requestTvFocusAndReveal(
+                                                          _optionFocus[0],
+                                                        )
+                                                      : _focusChapter(0, 0),
+                                                  up: () =>
+                                                      requestTvFocusAndReveal(
+                                                        _synopsisFocus
+                                                                    .context !=
+                                                                null
+                                                            ? _synopsisFocus
+                                                            : _closeFocus,
+                                                      ),
+                                                  left: () {},
+                                                  right: next == null
+                                                      ? () =>
+                                                            requestTvFocusAndReveal(
+                                                              _optionsFocus,
+                                                            )
+                                                      : () =>
+                                                            requestTvFocusAndReveal(
+                                                              _continueFocus,
+                                                            ),
+                                                ),
+                                              )
+                                            : null,
                                         onPressed: _libraryBusy
                                             ? null
                                             : _toggleLibrary,
@@ -384,13 +674,92 @@ class _MangaChapterSheetState extends ConsumerState<MangaChapterSheet> {
                                           key: const ValueKey(
                                             'manga-chapter-continue',
                                           ),
-                                          label: context.tr('Continue reading'),
+                                          label: _lastRead == null
+                                              ? context.tr('Read now')
+                                              : '${context.tr('Continue reading')} · ${context.tr('Ch. {chapter}', {'chapter': next.chapter})}',
                                           icon: Icons.auto_stories_rounded,
                                           prominent: true,
                                           autofocus: true,
+                                          focusNode: _continueFocus,
+                                          onKeyEvent: television
+                                              ? (
+                                                  _,
+                                                  event,
+                                                ) => handleTvDirectionalFocusEvent(
+                                                  event,
+                                                  TvDirectionalFocusCallbacks(
+                                                    down: () => _showOptions
+                                                        ? requestTvFocusAndReveal(
+                                                            _optionFocus[1],
+                                                          )
+                                                        : _focusChapter(0, 0),
+                                                    up: () =>
+                                                        requestTvFocusAndReveal(
+                                                          _synopsisFocus
+                                                                      .context !=
+                                                                  null
+                                                              ? _synopsisFocus
+                                                              : _closeFocus,
+                                                        ),
+                                                    left: () =>
+                                                        requestTvFocusAndReveal(
+                                                          _libraryFocus,
+                                                        ),
+                                                    right: () =>
+                                                        requestTvFocusAndReveal(
+                                                          _optionsFocus,
+                                                        ),
+                                                  ),
+                                                )
+                                              : null,
                                           onPressed: _openBusy
                                               ? null
                                               : () => _read(next),
+                                        ),
+                                      if (!_loading &&
+                                          !_loadFailed &&
+                                          _ordered.isNotEmpty)
+                                        _ChapterAction(
+                                          key: const ValueKey(
+                                            'manga-chapter-options',
+                                          ),
+                                          label: context.tr('Chapter options'),
+                                          icon: Icons.tune_rounded,
+                                          selected: _showOptions,
+                                          focusNode: _optionsFocus,
+                                          onPressed: () => setState(
+                                            () => _showOptions = !_showOptions,
+                                          ),
+                                          onKeyEvent: television
+                                              ? (
+                                                  _,
+                                                  event,
+                                                ) => handleTvDirectionalFocusEvent(
+                                                  event,
+                                                  TvDirectionalFocusCallbacks(
+                                                    left: () =>
+                                                        requestTvFocusAndReveal(
+                                                          next == null
+                                                              ? _libraryFocus
+                                                              : _continueFocus,
+                                                        ),
+                                                    right: () {},
+                                                    up: () =>
+                                                        requestTvFocusAndReveal(
+                                                          _synopsisFocus
+                                                                      .context !=
+                                                                  null
+                                                              ? _synopsisFocus
+                                                              : _closeFocus,
+                                                        ),
+                                                    down: () => _showOptions
+                                                        ? requestTvFocusAndReveal(
+                                                            _optionFocus[2],
+                                                          )
+                                                        : _focusChapter(0, 0),
+                                                  ),
+                                                )
+                                              : null,
                                         ),
                                     ],
                                   ),
@@ -434,89 +803,144 @@ class _MangaChapterSheetState extends ConsumerState<MangaChapterSheet> {
                                   if (!_loading &&
                                       !_loadFailed &&
                                       _ordered.isNotEmpty) ...[
-                                    const SizedBox(height: 20),
-                                    Wrap(
-                                      spacing: 10,
-                                      runSpacing: 10,
-                                      children: [
-                                        _ChapterAction(
-                                          key: const ValueKey(
-                                            'manga-chapter-sort',
-                                          ),
-                                          label: context.tr(
-                                            _descending
-                                                ? 'Descending'
-                                                : 'Ascending',
-                                          ),
-                                          icon: Icons.sort_rounded,
-                                          onPressed: () => setState(
-                                            () => _descending = !_descending,
-                                          ),
-                                        ),
-                                        _ChapterAction(
-                                          key: const ValueKey(
-                                            'manga-chapter-unread-filter',
-                                          ),
-                                          label: context.tr('Unread only'),
-                                          icon: Icons.visibility_off_outlined,
-                                          selected: _unreadOnly,
-                                          onPressed: _statusAvailable
-                                              ? () => setState(
-                                                  () => _unreadOnly =
-                                                      !_unreadOnly,
-                                                )
-                                              : null,
-                                        ),
-                                        _ChapterAction(
-                                          key: const ValueKey(
-                                            'manga-chapter-bookmarks-filter',
-                                          ),
-                                          label: context.tr('Bookmarks only'),
-                                          icon: Icons.bookmarks_outlined,
-                                          selected: _bookmarksOnly,
-                                          onPressed: _statusAvailable
-                                              ? () => setState(
-                                                  () => _bookmarksOnly =
-                                                      !_bookmarksOnly,
-                                                )
-                                              : null,
-                                        ),
-                                      ],
-                                    ),
-                                    const SizedBox(height: 12),
-                                    Wrap(
-                                      spacing: 10,
-                                      runSpacing: 10,
-                                      children: [
-                                        for (final count in [5, 10])
+                                    if (_showOptions) ...[
+                                      const SizedBox(height: 16),
+                                      Wrap(
+                                        spacing: 10,
+                                        runSpacing: 10,
+                                        children: [
                                           _ChapterAction(
-                                            key: ValueKey(
-                                              'manga-chapter-download-$count',
+                                            key: const ValueKey(
+                                              'manga-chapter-sort',
                                             ),
                                             label: context.tr(
-                                              count == 5
-                                                  ? 'Download next 5 unread'
-                                                  : 'Download next 10 unread',
+                                              _descending
+                                                  ? 'Descending'
+                                                  : 'Ascending',
                                             ),
-                                            icon: Icons
-                                                .download_for_offline_outlined,
-                                            onPressed:
-                                                _downloadBusy ||
-                                                    !_statusAvailable ||
-                                                    next == null
-                                                ? null
-                                                : () => _download(
-                                                    _nextUnread(count),
-                                                    batch: true,
-                                                  ),
+                                            icon: Icons.sort_rounded,
+                                            focusNode: _optionFocus[0],
+                                            onKeyEvent: television
+                                                ? (_, event) =>
+                                                      _optionNavigation(
+                                                        0,
+                                                        event,
+                                                      )
+                                                : null,
+                                            onPressed: () => setState(
+                                              () => _descending = !_descending,
+                                            ),
+                                          ),
+                                          _ChapterAction(
+                                            key: const ValueKey(
+                                              'manga-chapter-unread-filter',
+                                            ),
+                                            label: context.tr('Unread only'),
+                                            icon: Icons.visibility_off_outlined,
+                                            selected: _unreadOnly,
+                                            focusNode: _optionFocus[1],
+                                            onKeyEvent: television
+                                                ? (_, event) =>
+                                                      _optionNavigation(
+                                                        1,
+                                                        event,
+                                                      )
+                                                : null,
+                                            onPressed: _statusAvailable
+                                                ? () => setState(
+                                                    () => _unreadOnly =
+                                                        !_unreadOnly,
+                                                  )
+                                                : null,
+                                          ),
+                                          _ChapterAction(
+                                            key: const ValueKey(
+                                              'manga-chapter-bookmarks-filter',
+                                            ),
+                                            label: context.tr('Bookmarks only'),
+                                            icon: Icons.bookmarks_outlined,
+                                            selected: _bookmarksOnly,
+                                            focusNode: _optionFocus[2],
+                                            onKeyEvent: television
+                                                ? (_, event) =>
+                                                      _optionNavigation(
+                                                        2,
+                                                        event,
+                                                      )
+                                                : null,
+                                            onPressed: _statusAvailable
+                                                ? () => setState(
+                                                    () => _bookmarksOnly =
+                                                        !_bookmarksOnly,
+                                                  )
+                                                : null,
+                                          ),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 12),
+                                      Wrap(
+                                        spacing: 10,
+                                        runSpacing: 10,
+                                        children: [
+                                          for (final count in [5, 10])
+                                            _ChapterAction(
+                                              key: ValueKey(
+                                                'manga-chapter-download-$count',
+                                              ),
+                                              label: context.tr(
+                                                count == 5
+                                                    ? 'Download next 5 unread'
+                                                    : 'Download next 10 unread',
+                                              ),
+                                              icon: Icons
+                                                  .download_for_offline_outlined,
+                                              focusNode:
+                                                  _optionFocus[count == 5
+                                                      ? 3
+                                                      : 4],
+                                              onKeyEvent: television
+                                                  ? (_, event) =>
+                                                        _optionNavigation(
+                                                          count == 5 ? 3 : 4,
+                                                          event,
+                                                        )
+                                                  : null,
+                                              onPressed:
+                                                  _downloadBusy ||
+                                                      !_statusAvailable ||
+                                                      next == null
+                                                  ? null
+                                                  : () => _download(
+                                                      _nextUnread(count),
+                                                      batch: true,
+                                                    ),
+                                            ),
+                                        ],
+                                      ),
+                                    ],
+                                    const SizedBox(height: 12),
+                                    Wrap(
+                                      spacing: 12,
+                                      runSpacing: 4,
+                                      children: [
+                                        Text(
+                                          context.tr('{count} chapters', {
+                                            'count': displayed.length,
+                                          }),
+                                        ),
+                                        if (_unreadOnly)
+                                          _badge(
+                                            context,
+                                            'Unread only',
+                                            Icons.visibility_off_outlined,
+                                          ),
+                                        if (_bookmarksOnly)
+                                          _badge(
+                                            context,
+                                            'Bookmarks only',
+                                            Icons.bookmarks_outlined,
                                           ),
                                       ],
-                                    ),
-                                    const SizedBox(height: 12),
-                                    Text(
-                                      context.tr('{count} chapters', {
-                                        'count': displayed.length,
-                                      }),
                                     ),
                                     if (_statusAvailable && next == null)
                                       Text(context.tr('All chapters read')),
@@ -555,13 +979,14 @@ class _MangaChapterSheetState extends ConsumerState<MangaChapterSheet> {
                               ),
                             ),
                           SliverPadding(
+                            key: _listKey,
                             padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
                             sliver: SliverList.builder(
                               itemCount: _loading || _loadFailed
                                   ? 0
                                   : displayed.length,
                               itemBuilder: (context, index) =>
-                                  _chapterRow(context, displayed[index]),
+                                  _chapterRow(context, displayed[index], index),
                             ),
                           ),
                         ],
@@ -577,44 +1002,39 @@ class _MangaChapterSheetState extends ConsumerState<MangaChapterSheet> {
     );
   }
 
-  Widget _header(BuildContext context) => Row(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      ClipRRect(
-        borderRadius: BorderRadius.circular(10),
-        child: SizedBox(
-          width: 70,
-          height: 100,
-          child: MangaArtwork(
-            uri: widget.title.image,
-            headers: widget.title.imageHeaders,
-            cacheWidth: 220,
-          ),
+  Widget _header(BuildContext context) => MangaDetailsHeader(
+    title: widget.title.title,
+    cover: MangaArtwork(
+      uri: widget.title.image,
+      resource: widget.title.imageResource,
+      headers: widget.title.imageHeaders,
+      fallbackTitle: widget.title.title,
+      fallbackLanguage: widget.title.language,
+      fallbackSynonyms: widget.title.synonyms,
+      fallbackYear: widget.title.year,
+      cacheWidth: 450,
+    ),
+    subtitle:
+        '${widget.title.providerName} • ${widget.title.language.toUpperCase()}'
+        '${widget.title.year == null ? '' : ' • ${widget.title.year}'}'
+        '${_metadata?.statusLabel == null ? '' : ' • ${context.tr(_metadata!.statusLabel!)}'}',
+    description: _metadata?.description,
+    descriptionLoading: _loading || _descriptionLoading,
+    descriptionSource: _metadata?.descriptionSource,
+    author: _metadata?.author,
+    artist: _metadata?.artist,
+    genre: _metadata?.genre,
+    synopsisFocusNode: _synopsisFocus,
+    onSynopsisKeyEvent: (_, event) => handleTvDirectionalFocusEvent(
+      event,
+      TvDirectionalFocusCallbacks(
+        up: () => requestTvFocusAndReveal(_closeFocus),
+        down: () => requestTvFocusAndReveal(
+          _continueChapter == null ? _libraryFocus : _continueFocus,
         ),
       ),
-      const SizedBox(width: 14),
-      Expanded(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              widget.title.title,
-              maxLines: 3,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.titleLarge,
-            ),
-            const SizedBox(height: 8),
-            Text(
-              '${widget.title.providerName} • ${widget.title.language.toUpperCase()}'
-              '${widget.title.year == null ? '' : ' • ${widget.title.year}'}',
-              style: TextStyle(color: context.appPalette.mutedText),
-            ),
-          ],
-        ),
-      ),
-    ],
+    ),
   );
-
   Widget _message(
     BuildContext context,
     String message, {
@@ -634,8 +1054,24 @@ class _MangaChapterSheetState extends ConsumerState<MangaChapterSheet> {
     ],
   );
 
-  Widget _chapterRow(BuildContext context, MangaExtensionChapter chapter) {
+  Widget _chapterRow(
+    BuildContext context,
+    MangaExtensionChapter chapter,
+    int index,
+  ) {
+    final television = ref.watch(isTelevisionProvider);
+    FocusOnKeyEventCallback? navigation(int action) => television
+        ? (_, event) => _chapterNavigation(index, action, event)
+        : null;
     final progress = _progress(chapter);
+    final downloaded = widget.downloads.any(
+      (job) =>
+          job.sourceId == mangaExtensionSourceId(widget.title.providerId) &&
+          job.entryId ==
+              mangaExtensionEntryId(widget.title.providerId, widget.title.id) &&
+          job.chapterId == _chapterKey(chapter) &&
+          job.status == MangaDownloadJobStatus.completed,
+    );
     final read = progress?.completed ?? false;
     final bookmarked = progress?.bookmarked ?? false;
     final busy = _statusBusy.contains(chapter.id) || !_statusAvailable;
@@ -673,6 +1109,8 @@ class _MangaChapterSheetState extends ConsumerState<MangaChapterSheet> {
               ),
             if (_statusAvailable && bookmarked)
               _badge(context, 'Bookmarked', Icons.bookmark_rounded),
+            if (downloaded)
+              _badge(context, 'Downloaded', Icons.download_done_rounded),
             if (_statusAvailable && !read && (progress?.pageCount ?? 0) > 0)
               Text(
                 context.tr('Page {page} of {total}', {
@@ -694,18 +1132,25 @@ class _MangaChapterSheetState extends ConsumerState<MangaChapterSheet> {
           label: context.tr('Read'),
           icon: Icons.auto_stories_rounded,
           prominent: true,
+          focusNode: _chapterFocus(chapter, 0),
+          onKeyEvent: navigation(0),
           onPressed: _openBusy ? null : () => _read(chapter),
         ),
         _ChapterAction(
           key: ValueKey('manga-chapter-download-${chapter.id}'),
           label: context.tr('Download'),
           icon: Icons.download_rounded,
+          focusNode: _chapterFocus(chapter, 1),
+          onKeyEvent: navigation(1),
           onPressed: _downloadBusy ? null : () => _download([chapter]),
         ),
         _ChapterAction(
           key: ValueKey('manga-chapter-status-${chapter.id}'),
           label: context.tr(read ? 'Mark unread' : 'Mark read'),
           icon: read ? Icons.remove_done_rounded : Icons.done_all_rounded,
+          compact: television,
+          focusNode: _chapterFocus(chapter, 2),
+          onKeyEvent: navigation(2),
           onPressed: busy ? null : () => _setStatus(chapter, bookmark: false),
         ),
         _ChapterAction(
@@ -714,37 +1159,44 @@ class _MangaChapterSheetState extends ConsumerState<MangaChapterSheet> {
           icon: bookmarked
               ? Icons.bookmark_remove_outlined
               : Icons.bookmark_add_outlined,
+          compact: television,
+          focusNode: _chapterFocus(chapter, 3),
+          onKeyEvent: navigation(3),
           onPressed: busy ? null : () => _setStatus(chapter, bookmark: true),
         ),
       ],
     );
-    return Container(
-      key: ValueKey('manga-chapter-row-${chapter.id}'),
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: context.appPalette.primaryText.withValues(alpha: .035),
-        border: Border.all(
-          color: context.appPalette.primaryText.withValues(alpha: .1),
+    return KeyedSubtree(
+      key: _rowKeys.putIfAbsent(chapter.id, () => GlobalKey()),
+      child: Container(
+        key: ValueKey('manga-chapter-row-${chapter.id}'),
+        margin: const EdgeInsets.only(bottom: 10),
+        padding: EdgeInsets.all(television ? 12 : 14),
+        decoration: BoxDecoration(
+          color: context.appPalette.primaryText.withValues(alpha: .035),
+          border: Border.all(
+            color: context.appPalette.primaryText.withValues(alpha: .1),
+          ),
+          borderRadius: BorderRadius.circular(14),
         ),
-        borderRadius: BorderRadius.circular(14),
-      ),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          if (constraints.maxWidth < 900) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [info, const SizedBox(height: 14), actions],
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            if (constraints.maxWidth < (television ? 700 : 900) ||
+                MediaQuery.textScalerOf(context).scale(1) > 1.5) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [info, const SizedBox(height: 14), actions],
+              );
+            }
+            return Row(
+              children: [
+                Expanded(child: info),
+                const SizedBox(width: 20),
+                if (television) actions else Expanded(flex: 3, child: actions),
+              ],
             );
-          }
-          return Row(
-            children: [
-              Expanded(flex: 2, child: info),
-              const SizedBox(width: 20),
-              Expanded(flex: 3, child: actions),
-            ],
-          );
-        },
+          },
+        ),
       ),
     );
   }
@@ -770,6 +1222,9 @@ class _ChapterAction extends StatelessWidget {
     this.prominent = false,
     this.selected = false,
     this.autofocus = false,
+    this.compact = false,
+    this.focusNode,
+    this.onKeyEvent,
     super.key,
   });
   final String label;
@@ -778,6 +1233,9 @@ class _ChapterAction extends StatelessWidget {
   final bool prominent;
   final bool selected;
   final bool autofocus;
+  final bool compact;
+  final FocusNode? focusNode;
+  final FocusOnKeyEventCallback? onKeyEvent;
 
   @override
   Widget build(BuildContext context) {
@@ -785,51 +1243,64 @@ class _ChapterAction extends StatelessWidget {
     final foreground = active
         ? contrastForeground(context.appPalette.accent)
         : context.appPalette.primaryText;
-    return Semantics(
-      selected: selected,
-      child: TvFocusable(
-        autofocus: autofocus,
-        enabled: onPressed != null,
-        focusScale: 1.015,
-        onPressed: onPressed ?? () {},
-        onFocusChanged: (focused) {
-          if (focused) {
-            unawaited(
-              Scrollable.ensureVisible(
-                context,
-                duration: const Duration(milliseconds: 140),
-                alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
-              ),
-            );
-          }
-        },
-        child: AnimatedOpacity(
-          duration: const Duration(milliseconds: 100),
-          opacity: onPressed == null ? .45 : 1,
-          child: Container(
-            constraints: const BoxConstraints(minHeight: 46),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            decoration: BoxDecoration(
-              color: active
-                  ? context.appPalette.accent
-                  : context.appPalette.primaryText.withValues(alpha: .065),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(icon, size: 19, color: foreground),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    label,
-                    style: TextStyle(
-                      color: foreground,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
+    return Tooltip(
+      message: label,
+      child: Semantics(
+        label: compact ? label : null,
+        button: compact,
+        excludeSemantics: compact,
+        selected: selected,
+        child: TvFocusable(
+          autofocus: autofocus,
+          focusNode: focusNode,
+          onKeyEvent: onKeyEvent,
+          enabled: onPressed != null,
+          focusScale: 1.015,
+          borderRadius: BorderRadius.circular(TetoBoxStyle.radius),
+          onPressed: onPressed ?? () {},
+          onFocusChanged: (focused) {
+            if (focused) {
+              unawaited(
+                Scrollable.ensureVisible(
+                  context,
+                  duration: const Duration(milliseconds: 140),
+                  alignmentPolicy:
+                      ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
                 ),
-              ],
+              );
+            }
+          },
+          child: AnimatedOpacity(
+            duration: const Duration(milliseconds: 100),
+            opacity: onPressed == null ? .45 : 1,
+            child: Container(
+              constraints: const BoxConstraints(minHeight: 46, minWidth: 46),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: active
+                  ? TetoBoxStyle.decoration(
+                      context.appPalette,
+                      color: context.appPalette.accent,
+                    )
+                  : TetoBoxStyle.translucentControlDecoration(
+                      context.appPalette,
+                    ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(icon, size: 19, color: foreground),
+                  if (!compact) const SizedBox(width: 8),
+                  if (!compact)
+                    Flexible(
+                      child: Text(
+                        label,
+                        style: TextStyle(
+                          color: foreground,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
           ),
         ),

@@ -1,12 +1,20 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:anime_tv/core/config/app_config.dart';
 import 'package:anime_tv/core/diagnostics/diagnostic_stack.dart';
+import 'package:anime_tv/core/diagnostics/diagnostic_incident_bus.dart';
+import 'package:anime_tv/core/diagnostics/incident_classification.dart';
+import 'package:anime_tv/core/diagnostics/crash_diagnostic_attachment.dart';
+import 'package:anime_tv/core/diagnostics/explicit_diagnostics_reporter.dart'
+    show maximumExplicitDiagnosticsCharacters;
+import 'package:anime_tv/core/diagnostics/report_operating_system.dart';
 import 'package:anime_tv/core/diagnostics/ui_diagnostic_context.dart';
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
-import 'package:anime_tv/features/catalog/domain/catalog_availability_exception.dart';
+import 'package:anime_tv/features/marketplace/domain/web_provider_search_cancelled.dart';
 import 'package:anime_tv/features/settings/application/settings_preferences_controller.dart';
+import 'package:anime_tv/features/settings/application/crash_diagnostics_collector.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -22,6 +30,8 @@ class AnonymousCrashReport {
     required this.androidSdk,
     required this.abi,
     required this.deviceClass,
+    this.operatingSystem,
+    this.advancedDiagnostics,
   });
 
   final String reportId;
@@ -34,26 +44,64 @@ class AnonymousCrashReport {
   final int androidSdk;
   final String abi;
   final String deviceClass;
+  final ReportOperatingSystem? operatingSystem;
+  final String? advancedDiagnostics;
+
+  IncidentClassification get classification =>
+      IncidentClassification.fromReport(kind, stack, message: message);
+
+  AnonymousCrashReport withAdvancedDiagnostics(String? value) =>
+      AnonymousCrashReport(
+        reportId: reportId,
+        kind: kind,
+        message: message,
+        stack: stack,
+        occurredAt: occurredAt,
+        appVersion: appVersion,
+        buildNumber: buildNumber,
+        androidSdk: androidSdk,
+        abi: abi,
+        deviceClass: deviceClass,
+        operatingSystem: operatingSystem,
+        advancedDiagnostics: value,
+      );
 
   Map<String, Object?> toLocalJson() => {
     'report_id': reportId,
-    ...toWireJson(),
+    ...toWireJson(includeDiagnostics: false),
+    ...?operatingSystem?.toStoredJson(),
   };
 
-  Map<String, Object?> toWireJson() => {
-    'schema_version': 1,
+  Map<String, Object?> toWireJson({bool includeDiagnostics = true}) => {
+    'schema_version': operatingSystem?.name == 'windows' ? 2 : 1,
     // Unique to this crash only. This is not an installation or device ID; it
     // makes a broker retry idempotent if the first response is lost.
     'event_id': reportId,
     'kind': kind,
     'message': message,
-    'stack': stack,
+    // Keep the deployed broker's closed envelope compatible. OS metadata is
+    // explicit in its existing trace field; local pending records also keep
+    // structured fields so an OS/app upgrade cannot relabel an older crash.
+    'stack': operatingSystem == null
+        ? stack
+        : redactDiagnosticStack(
+            '${operatingSystem!.summary}\n${stack.split('\n').where((line) => !line.startsWith('operating_system=')).join('\n')}',
+          ),
     'occurred_at': occurredAt.toUtc().toIso8601String(),
     'app_version': appVersion,
     'build_number': buildNumber,
-    'android_sdk': androidSdk,
+    if (operatingSystem?.name == 'windows') ...{
+      'os_name': 'windows',
+      'os_version': operatingSystem!.version,
+      'os_build': operatingSystem!.build,
+    } else
+      'android_sdk': androidSdk,
     'abi': abi,
-    'device_class': deviceClass,
+    'device_class': operatingSystem?.name == 'windows'
+        ? 'desktop'
+        : deviceClass,
+    if (includeDiagnostics && advancedDiagnostics != null)
+      'advanced_diagnostics': advancedDiagnostics,
   };
 }
 
@@ -102,7 +150,16 @@ class BrokerAnonymousCrashReportClient implements AnonymousCrashReportClient {
 
   @override
   Future<void> send(AnonymousCrashReport report) async {
-    await _dio.post<void>('/v1/crash-reports', data: report.toWireJson());
+    // New reports never silently downgrade to the retired basic-only format.
+    // An outdated/unavailable receiver leaves the crash pending for retry.
+    await _dio.post<void>(
+      '/v1/crash-reports',
+      data: report.toWireJson(),
+      options: Options(
+        sendTimeout: const Duration(seconds: 20),
+        receiveTimeout: const Duration(seconds: 15),
+      ),
+    );
   }
 }
 
@@ -163,11 +220,22 @@ class AnonymousCrashReporter {
     this._client,
     this._platform, {
     UiDiagnosticContext? uiDiagnostics,
-  }) : _uiDiagnostics = uiDiagnostics ?? UiDiagnosticContext.instance;
+    CrashDiagnosticsCollector? diagnosticsCollector,
+    Duration diagnosticsTimeout = const Duration(seconds: 5),
+  }) : _uiDiagnostics = uiDiagnostics ?? UiDiagnosticContext.instance,
+       // Keep injection names public while implementation fields stay private.
+       // ignore: prefer_initializing_formals
+       _diagnosticsCollector = diagnosticsCollector,
+       // ignore: prefer_initializing_formals
+       _diagnosticsTimeout = diagnosticsTimeout;
 
   final AnonymousCrashReportClient _client;
   final AnonymousCrashPlatform _platform;
   final UiDiagnosticContext _uiDiagnostics;
+  final CrashDiagnosticsCollector? _diagnosticsCollector;
+  final Duration _diagnosticsTimeout;
+  int _reportingConsentRevision = 0;
+
   bool _enabled = false;
   bool _enabledStateInitialized = false;
   bool _disposed = false;
@@ -176,11 +244,14 @@ class AnonymousCrashReporter {
   DateTime? _lastSignatureAt;
   final Map<String, DateTime> _handledSignatures = {};
   final List<DateTime> _handledReportTimes = [];
+  final Map<String, DateTime> _recentErrorSignatures = {};
+  final List<DateTime> _errorReportTimes = [];
 
   void setEnabled(bool value) {
     if (_disposed || (_enabledStateInitialized && value == _enabled)) return;
     _enabledStateInitialized = true;
     _enabled = value;
+    _reportingConsentRevision++;
     _enqueue(() async {
       try {
         await _platform.setEnabled(value);
@@ -200,20 +271,53 @@ class AnonymousCrashReporter {
     required Object error,
     StackTrace? stack,
     String? frameworkLibrary,
+    IncidentClassification? classification,
   }) {
     if (_disposed ||
         !_enabled ||
-        _isExpectedArtworkNetworkFailure(error, stack)) {
+        error is WebProviderSearchCancelled ||
+        (error is DioException && error.type == DioExceptionType.cancel)) {
       return Future<void>.value();
     }
     final message = _redactAnonymousDiagnosticValue(
       stripDiagnosticControls(error.toString()),
       maximum: 500,
     );
-    final safeStack = _redactStack(stack?.toString() ?? '', maximum: 4000);
+    final safeStack = _redactStack(
+      stack?.toString() ?? '',
+      maximum: 4000,
+    ).split('\n').where((line) => !line.startsWith('incident_v1 ')).join('\n');
+    final assessment =
+        classification ??
+        (const {'native', 'java', 'anr'}.contains(kind)
+            ? IncidentClassification.fromReport(kind, safeStack)
+            : IncidentClassification.error(
+                _isExpectedArtworkNetworkFailure(
+                      error,
+                      stack,
+                      frameworkLibrary: frameworkLibrary,
+                    )
+                    ? IncidentImpact.cosmetic
+                    : IncidentImpact.unhandled,
+                handling: 'unhandled',
+              ));
     final signature =
         '$kind|$message|${safeStack.split('\n').firstOrNull ?? ''}';
     final now = DateTime.now();
+    if (assessment.type == 'error') {
+      _recentErrorSignatures.removeWhere(
+        (_, time) => now.difference(time) >= const Duration(seconds: 30),
+      );
+      _errorReportTimes.removeWhere(
+        (time) => now.difference(time) >= const Duration(minutes: 1),
+      );
+      if (_recentErrorSignatures.containsKey(signature) ||
+          _errorReportTimes.length >= 20) {
+        return Future<void>.value();
+      }
+      _recentErrorSignatures[signature] = now;
+      _errorReportTimes.add(now);
+    }
     if (_lastSignature == signature &&
         _lastSignatureAt != null &&
         now.difference(_lastSignatureAt!) < const Duration(seconds: 30)) {
@@ -225,12 +329,20 @@ class AnonymousCrashReporter {
     // an older report is delivered or native device capabilities are queried.
     // The compact closed-schema context uses the existing v1 stack field.
     final capturedStack = _redactStack(
+      '${assessment.marker}\n'
       '${diagnosticErrorCategory(error, frameworkLibrary: frameworkLibrary)}\n'
-      '${_uiDiagnostics.crashSummary()}\n$safeStack',
+      // Keep compact observed failure evidence ahead of the large UI/frame
+      // snapshot, so a busy screen cannot truncate the actionable stage/code.
+      '${assessment.handling == 'observed' ? '$safeStack\n' : ''}'
+      '${_uiDiagnostics.crashSummary()}'
+      '${assessment.handling == 'observed' ? '' : '\n$safeStack'}',
       maximum: 4000,
     );
     return _enqueue(() async {
       try {
+        // The native upload slot is singular. Do not overwrite an undelivered
+        // crash with a later recoverable error; durable diagnostic history can
+        // still supply subsequent evidence in the advanced attachment.
         if (!_enabled || !await _flushPending()) return;
         final report = await _createReport(
           reportId: 'dart-${now.microsecondsSinceEpoch}',
@@ -249,19 +361,18 @@ class AnonymousCrashReporter {
     });
   }
 
-  /// Reports an unexpected error that the app caught and presented without
-  /// terminating. Expected control-flow failures are intentionally excluded,
+  /// Reports errors the app caught without terminating, including recoverable
+  /// network/service failures. Normal cancellation/empty control flow is excluded,
   /// and a small rolling quota prevents a broken endpoint or rebuild loop from
   /// flooding the private Discord diagnostics channel.
   Future<void> recordHandled({
     required AnonymousErrorArea area,
     required Object error,
     StackTrace? stack,
+    IncidentImpact? impact,
+    String handling = 'handled',
   }) {
-    if (_disposed ||
-        !_enabled ||
-        _isExpectedArtworkNetworkFailure(error, stack) ||
-        !_isUnexpectedHandledError(error)) {
+    if (_disposed || !_enabled || !_isUnexpectedHandledError(error)) {
       return Future<void>.value();
     }
     final now = DateTime.now();
@@ -291,8 +402,39 @@ class AnonymousCrashReporter {
       kind: 'platform',
       error: 'Handled ${area.label} error (${error.runtimeType}): $safeError',
       stack: stack,
+      classification: IncidentClassification.error(
+        impact ??
+            (_isExpectedArtworkNetworkFailure(error, stack)
+                ? IncidentImpact.cosmetic
+                : area == AnonymousErrorArea.playback ||
+                      error is Error ||
+                      (area == AnonymousErrorArea.updates &&
+                          error is FormatException)
+                ? IncidentImpact.blocked
+                : IncidentImpact.retryable),
+        handling: handling,
+      ),
     );
   }
+
+  Future<void> recordDiagnosticFailure(
+    DiagnosticIncident incident,
+  ) => recordHandled(
+    area: AnonymousErrorArea.applicationState,
+    error: 'Observed ${incident.component} failure: ${incident.message}',
+    stack: StackTrace.fromString(
+      'component=${redactDiagnosticValue(incident.component, maximum: 48)}\n'
+      '${incident.context == null ? '' : jsonEncode(sanitizeDiagnosticContext(incident.context, component: incident.component))}',
+    ),
+    impact:
+        RegExp(r'artwork|image').hasMatch(incident.component) &&
+            incident.severity != 'fatal'
+        ? IncidentImpact.cosmetic
+        : incident.severity == 'error' || incident.severity == 'fatal'
+        ? IncidentImpact.blocked
+        : IncidentImpact.retryable,
+    handling: 'observed',
+  );
 
   void _pruneHandledReports(DateTime now) {
     const window = Duration(minutes: 10);
@@ -309,12 +451,76 @@ class AnonymousCrashReporter {
       await _platform.clear();
       return true;
     }
-    return _sendStored(report);
+    return _sendStored(report, recovered: true);
   }
 
-  Future<bool> _sendStored(AnonymousCrashReport report) async {
+  Future<bool> _sendStored(
+    AnonymousCrashReport report, {
+    bool recovered = false,
+  }) async {
     try {
-      await _client.send(report);
+      if (!_enabled || _disposed) return false;
+      final consentRevision = _reportingConsentRevision;
+      final trigger = CrashDiagnosticTrigger(
+        eventId: report.reportId,
+        occurredAt: report.occurredAt,
+        appVersion: report.appVersion,
+        buildNumber: report.buildNumber,
+        recovered: recovered,
+        kind: report.kind,
+        message: report.message,
+        stack: report.stack,
+        operatingSystem: report.operatingSystem?.toJson(),
+        deviceClass: report.deviceClass,
+        abi: report.abi,
+        androidSdk: report.operatingSystem?.name == 'windows'
+            ? null
+            : report.androidSdk,
+      );
+      String attachment;
+      if (_diagnosticsCollector != null) {
+        try {
+          attachment = await _diagnosticsCollector(
+            trigger,
+          ).timeout(_diagnosticsTimeout);
+          if (attachment.length > maximumExplicitDiagnosticsCharacters) {
+            throw const FormatException('Crash diagnostics exceed the limit');
+          }
+          final data = jsonDecode(attachment) as Map;
+          if (data['schema'] != 'tetotv-crash-diagnostics-v1' ||
+              data['reportMode'] != 'advanced') {
+            throw const FormatException('Invalid crash diagnostic attachment');
+          }
+          // Even a partial collector result must retain the complete bounded
+          // exception details; this is now the only report document.
+          data['crashContext'] = trigger.toJson();
+          attachment = jsonEncode(data);
+          if (attachment.length > maximumExplicitDiagnosticsCharacters) {
+            throw const FormatException('Crash diagnostics exceed the limit');
+          }
+        } on TimeoutException {
+          attachment = unavailableCrashDiagnostics(
+            trigger,
+            'collection_timed_out',
+          );
+        } catch (_) {
+          attachment = unavailableCrashDiagnostics(
+            trigger,
+            'collection_failed',
+          );
+        }
+      } else {
+        attachment = unavailableCrashDiagnostics(
+          trigger,
+          'collector_unavailable',
+        );
+      }
+      if (!_enabled ||
+          _disposed ||
+          consentRevision != _reportingConsentRevision) {
+        return false;
+      }
+      await _client.send(report.withAdvancedDiagnostics(attachment));
       await _platform.acknowledge(report.reportId);
       return true;
     } catch (_) {
@@ -335,6 +541,7 @@ class AnonymousCrashReporter {
     String? deviceClass,
     String? appVersion,
     int? buildNumber,
+    ReportOperatingSystem? operatingSystem,
   }) async {
     final values = await Future.wait<Object>([
       _platform.appVersion().catchError((_) => const AppVersionInfo.unknown()),
@@ -357,6 +564,8 @@ class AnonymousCrashReporter {
       occurredAt: occurredAt,
       appVersion: _safeVersion(appVersion ?? version.name),
       buildNumber: (buildNumber ?? version.code).clamp(1, 999999999),
+      operatingSystem:
+          operatingSystem ?? ReportOperatingSystem.current(profile),
       androidSdk: (androidSdk ?? profile.sdk).clamp(24, 99),
       abi: _safeAbi(abi ?? profile.abis.firstOrNull ?? 'unknown'),
       deviceClass: switch (deviceClass) {
@@ -397,6 +606,7 @@ class AnonymousCrashReporter {
       // unknown sentinel is more honest than attributing them to this build.
       appVersion: value['app_version'] as String? ?? '0.0.0',
       buildNumber: (value['build_number'] as num?)?.toInt() ?? 1,
+      operatingSystem: ReportOperatingSystem.fromStored(value),
     );
   }
 
@@ -428,7 +638,8 @@ class AnonymousCrashReporter {
 enum AnonymousErrorArea {
   applicationState('application state'),
   catalog('catalog'),
-  playback('playback');
+  playback('playback'),
+  updates('updates');
 
   const AnonymousErrorArea(this.label);
 
@@ -436,19 +647,17 @@ enum AnonymousErrorArea {
 }
 
 bool _isUnexpectedHandledError(Object error) {
-  // Both providers being temporarily unavailable is an expected, retryable
-  // calendar state. The source records a fixed, sanitized on-device diagnostic
-  // event, so do not mislabel or upload it as an anonymous application crash.
-  if (error is AiringCalendarUnavailableException) return false;
+  // Recoverable failures are reported as errors, not process crashes. Only
+  // normal control flow (cancellation, polling, cache misses, empty results)
+  // is excluded from automatic incident submission.
+  if (error is WebProviderSearchCancelled) {
+    return false;
+  }
   if (error is DioException && error.type == DioExceptionType.cancel) {
     return false;
   }
   final type = error.runtimeType.toString().toLowerCase();
   if (type == 'debridcachemissexception' ||
-      type == 'webprovidersearchcancelled' ||
-      type == 'webstreampreflightfailure' ||
-      type == 'catalogtrackingvalidationerror' ||
-      type == 'simklbrokernotconfigured' ||
       type == '_discordauthenticationabandoned') {
     return false;
   }
@@ -476,27 +685,39 @@ bool _isUnexpectedHandledError(Object error) {
 }
 
 /// Image loading is deliberately best-effort: Flutter's image pipeline can
-/// surface an artwork CDN DNS outage through the global error hooks even
-/// though the screen has already rendered its placeholder. Keep that bounded
-/// network context in the local explicit diagnostics ring (recorded by the
-/// global hook), but do not post it as an anonymous application crash.
+/// surface an artwork CDN DNS outage through global error hooks even after a
+/// placeholder renders. Report that as a low-impact error, never a crash.
 ///
 /// API failures remain reportable. The predicate requires either an image
 /// pipeline stack frame or one of the narrowly scoped public artwork hosts;
 /// a generic DNS/connection failure is never discarded.
-bool _isExpectedArtworkNetworkFailure(Object error, StackTrace? stack) {
+bool _isExpectedArtworkNetworkFailure(
+  Object error,
+  StackTrace? stack, {
+  String? frameworkLibrary,
+}) {
+  // A programming/decoder error is not a recoverable network exception even
+  // when its message mentions a connection failure.
+  if (error is Error) return false;
   final message = error.toString().toLowerCase();
   final isResolutionFailure =
       message.contains('failed host lookup') ||
       message.contains('software caused connection abort') ||
       message.contains('connection closed before full header') ||
       message.contains('connection reset by peer');
-  if (!isResolutionFailure) return false;
+  final isTransportFailure =
+      isResolutionFailure ||
+      message.contains('connection closed while receiving data') ||
+      message.contains('connection terminated during handshake') ||
+      message.contains('connection timed out') ||
+      message.contains('connection timeout');
+  if (!isTransportFailure) return false;
   final stackText = stack?.toString().toLowerCase() ?? '';
   final imagePipeline =
       stackText.contains('network_image') ||
       stackText.contains('image_provider') ||
-      stackText.contains('image_stream');
+      stackText.contains('image_stream') ||
+      frameworkLibrary == 'image resource service';
   final artworkHost = const [
     's4.anilist.co',
     's.anilist.co',
@@ -602,7 +823,9 @@ String _safeAbi(String value) {
 String _safeVersion(String value) {
   final normalized = value.trim();
   return normalized.length <= 40 &&
-          RegExp(r'^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$').hasMatch(normalized)
+          RegExp(
+            r'^\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9.-]+)?$',
+          ).hasMatch(normalized)
       ? normalized
       : '0.0.0';
 }
@@ -681,8 +904,14 @@ final anonymousCrashReporterProvider = Provider<AnonymousCrashReporter>((ref) {
   final reporter = AnonymousCrashReporter(
     ref.watch(anonymousCrashReportClientProvider),
     ref.watch(anonymousCrashPlatformProvider),
+    diagnosticsCollector: ref.watch(crashDiagnosticsCollectorProvider),
   );
   _activeAnonymousCrashReporter = reporter;
+  void onDiagnosticIncident(DiagnosticIncident incident) {
+    unawaited(reporter.recordDiagnosticFailure(incident));
+  }
+
+  diagnosticIncidentListener = onDiagnosticIncident;
   ref.listen<(bool, bool)>(
     settingsPreferencesProvider.select(
       (preferences) =>
@@ -690,13 +919,18 @@ final anonymousCrashReporterProvider = Provider<AnonymousCrashReporter>((ref) {
     ),
     (_, state) {
       final (loaded, enabled) = state;
-      if (loaded || enabled) reporter.setEnabled(enabled);
+      if (loaded || enabled) {
+        reporter.setEnabled(enabled);
+      }
     },
     fireImmediately: true,
   );
   ref.onDispose(() {
     if (identical(_activeAnonymousCrashReporter, reporter)) {
       _activeAnonymousCrashReporter = null;
+    }
+    if (identical(diagnosticIncidentListener, onDiagnosticIncident)) {
+      diagnosticIncidentListener = null;
     }
     reporter.dispose();
   });

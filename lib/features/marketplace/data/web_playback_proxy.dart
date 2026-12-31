@@ -8,6 +8,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:anime_tv/core/storage/tetotv_database.dart';
+import 'package:anime_tv/features/marketplace/data/hls_static_uri_variables.dart';
 import 'package:anime_tv/features/marketplace/data/seanime_javascript_provider.dart';
 import 'package:anime_tv/features/marketplace/domain/addon_models.dart';
 import 'package:anime_tv/features/streaming/domain/stream_resolver.dart';
@@ -857,16 +858,14 @@ class WebPlaybackProxy {
       }
       if (trimmed.any(
         (line) =>
-            line.startsWith('#EXT-X-DEFINE') ||
             line.startsWith('#EXT-X-PART') ||
             line.startsWith('#EXT-X-PRELOAD-HINT') ||
             line.startsWith('#EXT-X-SERVER-CONTROL') ||
             line.startsWith('#EXT-X-SKIP'),
       )) {
-        throw const FormatException(
-          'Dynamic or variable HLS constructs are not allowed.',
-        );
+        throw const FormatException('Dynamic HLS constructs are not allowed.');
       }
+      final variables = HlsStaticUriVariables();
 
       final rewritten = <String>[];
       var nextLineIsManifest = false;
@@ -882,12 +881,30 @@ class WebPlaybackProxy {
           final colon = line.indexOf(':');
           final tag = (colon < 0 ? line : line.substring(0, colon))
               .toUpperCase();
+          if (tag == '#EXT-X-DEFINE') {
+            // The host, not the native engine or extension, expands the
+            // narrow static URI-path subset. No declarations reach playback.
+            variables.declare(line);
+            continue;
+          }
+          final mentionsUri = RegExp(
+            r'URI\s*=',
+            caseSensitive: false,
+          ).hasMatch(line);
           if (tag == '#EXT-X-STREAM-INF') {
+            if (mentionsUri || line.contains(r'{$')) {
+              throw const FormatException('Unsupported HLS stream attributes.');
+            }
             nextLineIsManifest = true;
             rewritten.add(original);
             continue;
           }
-          if (!line.toUpperCase().contains('URI=')) {
+          if (!mentionsUri) {
+            if (line.contains(r'{$')) {
+              throw const FormatException(
+                'HLS variables are limited to URI paths.',
+              );
+            }
             rewritten.add(original);
             continue;
           }
@@ -904,17 +921,15 @@ class WebPlaybackProxy {
               'The HLS manifest contains an unsupported URI construct.',
             );
           }
-          final uriMatch = RegExp(
-            r'URI=("[^"]*"|[^,]*)',
-            caseSensitive: false,
-          ).firstMatch(original);
-          if (uriMatch == null) {
-            throw const FormatException('The HLS URI attribute is malformed.');
+          final attribute = _singleHlsUriAttribute(line, colon);
+          final keyResource =
+              tag == '#EXT-X-KEY' || tag == '#EXT-X-SESSION-KEY';
+          if (keyResource && attribute.value.contains(r'{$')) {
+            throw const FormatException(
+              'HLS variables cannot be used for key resources.',
+            );
           }
-          final quoted = uriMatch.group(1)!;
-          final rawReference = quoted.startsWith('"')
-              ? quoted.substring(1, quoted.length - 1)
-              : quoted;
+          final rawReference = variables.expandUri(attribute.value);
           final nestedManifest = const {
             '#EXT-X-I-FRAME-STREAM-INF',
             '#EXT-X-MEDIA',
@@ -928,11 +943,11 @@ class WebPlaybackProxy {
             preparation: preparation,
             depth: depth,
             nestedManifest: nestedManifest,
-            keyResource: tag == '#EXT-X-KEY' || tag == '#EXT-X-SESSION-KEY',
+            keyResource: keyResource,
             ancestors: ancestors,
           );
           rewritten.add(
-            original.replaceRange(uriMatch.start, uriMatch.end, 'URI="$local"'),
+            line.replaceRange(attribute.start, attribute.end, 'URI="$local"'),
           );
           mediaReferences++;
           continue;
@@ -941,7 +956,7 @@ class WebPlaybackProxy {
         final local = await _registerHlsReference(
           state,
           manifest,
-          line,
+          variables.expandUri(line),
           budget: budget,
           preparation: preparation,
           depth: depth,
@@ -1849,6 +1864,47 @@ class _PreparationBudget {
       throw const FormatException('Web playback preparation timed out.');
     }
   }
+}
+
+/// Parse the complete attribute list, not the first occurrence of "URI=".
+/// A quoted attribute can contain commas and apparent URI fields. Only one
+/// exact URI attribute may become a relay resource; unknown URL attributes,
+/// duplicate fields, and substitutions in other fields fail closed.
+({int start, int end, String value}) _singleHlsUriAttribute(
+  String line,
+  int colon,
+) {
+  const invalid = FormatException('The HLS URI attribute is malformed.');
+  if (colon < 0) throw invalid;
+  final attributePattern = RegExp(r'\s*([A-Za-z0-9-]+)\s*=\s*("[^"]*"|[^,"]+)');
+  final names = <String>{};
+  ({int start, int end, String value})? uri;
+  var cursor = colon + 1;
+  while (cursor < line.length) {
+    final match = attributePattern.matchAsPrefix(line, cursor);
+    if (match == null) throw invalid;
+    final name = match.group(1)!.toUpperCase();
+    final raw = match.group(2)!.trim();
+    if (raw.isEmpty || names.length >= 64 || !names.add(name)) throw invalid;
+    final value = raw.startsWith('"') ? raw.substring(1, raw.length - 1) : raw;
+    if (name == 'URI') {
+      if (value.isEmpty) throw invalid;
+      uri = (start: match.start, end: match.end, value: value);
+    } else if (name.contains('URI') || value.contains(r'{$')) {
+      throw const FormatException(
+        'The HLS manifest contains an unsupported URI construct.',
+      );
+    }
+    cursor = match.end;
+    // Whitespace after a quoted value is tolerated, but the comma and the
+    // next complete key/value pair are mandatory when more input follows.
+    while (cursor < line.length && line[cursor] == ' ') {
+      cursor++;
+    }
+    if (cursor == line.length) break;
+    if (line[cursor++] != ',' || cursor >= line.length) throw invalid;
+  }
+  return uri ?? (throw invalid);
 }
 
 Uri _resolvePublicHttps(Uri base, String rawReference) {

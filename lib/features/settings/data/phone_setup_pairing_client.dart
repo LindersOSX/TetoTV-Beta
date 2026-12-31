@@ -52,19 +52,23 @@ abstract interface class PhoneSetupPairingApi {
 }
 
 class PhoneSetupPairingClient implements PhoneSetupPairingApi {
-  PhoneSetupPairingClient({required String baseUrl, Dio? dio})
-    : _origin = Uri.parse(baseUrl.replaceFirst(RegExp(r'/+$'), '')),
-      _dio =
-          dio ??
-          Dio(
-            BaseOptions(
-              baseUrl: '${baseUrl.replaceFirst(RegExp(r'/+$'), '')}/',
-              connectTimeout: const Duration(seconds: 20),
-              sendTimeout: const Duration(seconds: 20),
-              receiveTimeout: const Duration(seconds: 25),
-              headers: const {'Accept': 'application/json'},
-            ),
-          ) {
+  PhoneSetupPairingClient({
+    required String baseUrl,
+    Dio? dio,
+    this.aniyomiAnimeEnabled = false,
+    this.aniyomiMangaEnabled = false,
+  }) : _origin = Uri.parse(baseUrl.replaceFirst(RegExp(r'/+$'), '')),
+       _dio =
+           dio ??
+           Dio(
+             BaseOptions(
+               baseUrl: '${baseUrl.replaceFirst(RegExp(r'/+$'), '')}/',
+               connectTimeout: const Duration(seconds: 20),
+               sendTimeout: const Duration(seconds: 20),
+               receiveTimeout: const Duration(seconds: 25),
+               headers: const {'Accept': 'application/json'},
+             ),
+           ) {
     if (_origin.scheme != 'https' ||
         _origin.host.isEmpty ||
         _origin.userInfo.isNotEmpty ||
@@ -80,10 +84,14 @@ class PhoneSetupPairingClient implements PhoneSetupPairingApi {
   static const _algorithm = 'P-256-HKDF-SHA256-AES-256-GCM';
   final Uri _origin;
   final Dio _dio;
+  final bool aniyomiAnimeEnabled;
+  final bool aniyomiMangaEnabled;
+  bool _supportsSourceBundle = false;
 
   @override
   Future<void> ensureReady() async {
     try {
+      _supportsSourceBundle = false;
       final response = await _dio.get<Map<String, dynamic>>(
         'v1/setup-pairings/health',
       );
@@ -95,6 +103,7 @@ class PhoneSetupPairingClient implements PhoneSetupPairingApi {
           data['end_to_end_encryption'] != true) {
         throw StateError('The secure phone-setup service needs to be updated.');
       }
+      _supportsSourceBundle = _integer(data['setup_bundle_schema']) >= 4;
     } on DioException catch (error) {
       throw _connectionFailure(error);
     }
@@ -111,6 +120,13 @@ class PhoneSetupPairingClient implements PhoneSetupPairingApi {
         data: <String, Object?>{
           'version': 1,
           'device_public_key': keyMaterial.encodedPublicKey,
+          if (_supportsSourceBundle) ...{
+            'setup_bundle_schema': 4,
+            'source_types': [
+              if (aniyomiAnimeEnabled) 'aniyomi_anime',
+              if (aniyomiMangaEnabled) 'aniyomi_manga',
+            ],
+          },
         },
       );
     } on DioException catch (error) {

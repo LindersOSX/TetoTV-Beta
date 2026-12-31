@@ -1,7 +1,11 @@
+import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/core/widgets/network_artwork.dart';
+import 'package:anime_tv/core/widgets/teto_back_button.dart';
+import 'package:anime_tv/core/widgets/teto_browse_status.dart';
 import 'package:anime_tv/features/catalog/application/catalog_providers.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
 import 'package:anime_tv/features/settings/application/display_preferences_controller.dart';
@@ -16,38 +20,37 @@ class CreditsScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final details = ref.watch(animeDetailsProvider(mediaId));
-    final titlePreference = ref.watch(titleLanguagePreferenceProvider);
+    final preference = ref.watch(titleLanguagePreferenceProvider);
     return Scaffold(
-      backgroundColor: context.appPalette == AppThemePalette.defaults
-          ? Colors.black
-          : context.appPalette.background,
+      backgroundColor: context.appPalette.background,
       body: SafeArea(
-        minimum: const EdgeInsets.fromLTRB(34, 24, 34, 24),
+        minimum: context.responsiveScreenPadding,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
               children: [
-                TvFocusable(
+                TetoBackButton(
                   key: const ValueKey('credits-back'),
                   autofocus: true,
                   onPressed: context.pop,
-                  child: const Padding(
-                    padding: EdgeInsets.all(10),
-                    child: Icon(Icons.arrow_back_rounded),
-                  ),
-                ),
-                const SizedBox(width: 14),
-                Text(
-                  context.tr("Cast & crew"),
-                  style: Theme.of(context).textTheme.headlineSmall,
                 ),
                 const SizedBox(width: 14),
                 Expanded(
-                  child: Text(
-                    details.asData?.value.displayTitle(titlePreference) ?? '',
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: context.appPalette.mutedText),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        context.tr('Cast & crew'),
+                        style: Theme.of(context).textTheme.headlineSmall,
+                      ),
+                      Text(
+                        details.asData?.value.displayTitle(preference) ?? '',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: context.appPalette.mutedText),
+                      ),
+                    ],
                   ),
                 ),
               ],
@@ -55,16 +58,14 @@ class CreditsScreen extends ConsumerWidget {
             const SizedBox(height: 16),
             Expanded(
               child: details.when(
-                loading: () => Center(
-                  child: CircularProgressIndicator(
-                    color: context.appPalette.accentBright,
-                  ),
-                ),
-                error: (error, _) => Center(
-                  child: Text(
-                    context.tr("Could not load credits: {value1}", {
-                      'value1': error,
-                    }),
+                loading: () => const TetoBrowseLoading(),
+                error: (_, _) => TetoBrowseStatus(
+                  icon: Icons.cloud_off_rounded,
+                  title: 'Could not load credits',
+                  message: 'Check your connection and try again.',
+                  actions: TetoRetryButton(
+                    onPressed: () =>
+                        ref.invalidate(animeDetailsProvider(mediaId)),
                   ),
                 ),
                 data: (anime) => _CreditsContent(anime: anime),
@@ -79,151 +80,158 @@ class CreditsScreen extends ConsumerWidget {
 
 class _CreditsContent extends StatelessWidget {
   const _CreditsContent({required this.anime});
-
   final AnimeSummary anime;
 
   @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      if (anime.studios.isNotEmpty) ...[
-        Text(
-          context.tr("STUDIOS"),
-          style: TextStyle(
-            color: context.appPalette.accentBright,
-            fontSize: 10,
-            fontWeight: FontWeight.w900,
-          ),
-        ),
-        const SizedBox(height: 7),
-        Wrap(
-          spacing: 8,
-          children: [
-            for (final studio in anime.studios)
-              _CreditChip(
-                label: studio.name,
-                icon: Icons.apartment_rounded,
-                onPressed: () => context.push(
-                  '/studio/${studio.id}?name=${Uri.encodeComponent(studio.name)}',
+  Widget build(BuildContext context) {
+    if (anime.studios.isEmpty &&
+        anime.characters.isEmpty &&
+        anime.staff.isEmpty) {
+      return const TetoBrowseStatus(
+        icon: Icons.people_outline_rounded,
+        title: 'No credits available',
+        message:
+            'The catalog has no cast or crew information for this show yet.',
+      );
+    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // All entries are built so remote traversal can reach the next row even
+        // before it scrolls into view. Cast is bounded by the details query.
+        final columns = (constraints.maxWidth / 310).floor().clamp(1, 5);
+        final cardWidth =
+            (constraints.maxWidth - (columns - 1) * 12 - 8) / columns;
+        return SingleChildScrollView(
+          padding: const EdgeInsets.all(4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (anime.studios.isNotEmpty) ...[
+                const _CreditHeading('Studios'),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    for (final studio in anime.studios)
+                      _CreditLink(
+                        key: ValueKey('studio-${studio.id}'),
+                        route:
+                            '/studio/${studio.id}?name=${Uri.encodeComponent(studio.name)}',
+                        label: studio.name,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 14,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.apartment_rounded,
+                                size: 20,
+                                color: context.appPalette.accentBright,
+                              ),
+                              const SizedBox(width: 8),
+                              Flexible(
+                                child: Text(
+                                  studio.name,
+                                  style: Theme.of(context).textTheme.titleSmall,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
-              ),
-          ],
-        ),
-        const SizedBox(height: 18),
-      ],
-      Text(
-        context.tr("CHARACTERS & ENGLISH CAST"),
-        style: TextStyle(
-          color: context.appPalette.accentBright,
-          fontSize: 10,
-          fontWeight: FontWeight.w900,
-        ),
-      ),
-      const SizedBox(height: 8),
-      SizedBox(
-        height: 126,
-        child: ListView.separated(
-          scrollDirection: Axis.horizontal,
-          itemCount: anime.characters.length,
-          separatorBuilder: (_, _) => const SizedBox(width: 9),
-          itemBuilder: (context, index) =>
-              _CharacterCard(character: anime.characters[index]),
-        ),
-      ),
-      const SizedBox(height: 18),
-      Text(
-        context.tr("STAFF"),
-        style: TextStyle(
-          color: context.appPalette.accentBright,
-          fontSize: 10,
-          fontWeight: FontWeight.w900,
-        ),
-      ),
-      const SizedBox(height: 8),
-      Expanded(
-        child: GridView.builder(
-          gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-            maxCrossAxisExtent: 250,
-            mainAxisExtent: 58,
-            crossAxisSpacing: 9,
-            mainAxisSpacing: 9,
+                const SizedBox(height: 22),
+              ],
+              if (anime.characters.isNotEmpty) ...[
+                const _CreditHeading('Characters & English cast'),
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 12,
+                  children: [
+                    for (final character in anime.characters)
+                      SizedBox(
+                        width: cardWidth,
+                        child: _CharacterCard(character: character),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 22),
+              ],
+              if (anime.staff.isNotEmpty) ...[
+                const _CreditHeading('Staff'),
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 12,
+                  children: [
+                    for (final person in anime.staff)
+                      SizedBox(
+                        width: cardWidth,
+                        child: _CreditLink(
+                          key: ValueKey('staff-${person.id}'),
+                          route:
+                              '/staff/${person.id}?name=${Uri.encodeComponent(person.name)}',
+                          label: person.name,
+                          child: SizedBox(
+                            height:
+                                68 *
+                                MediaQuery.textScalerOf(context).scale(14) /
+                                14,
+                            child: Row(
+                              children: [
+                                SizedBox(
+                                  width: 52,
+                                  child: NetworkArtwork(
+                                    url: person.imageUrl,
+                                    cacheWidth: 120,
+                                    icon: Icons.person_outline_rounded,
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Text(
+                                    person.name,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: Theme.of(
+                                      context,
+                                    ).textTheme.titleSmall,
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ],
           ),
-          itemCount: anime.staff.length,
-          itemBuilder: (context, index) {
-            final person = anime.staff[index];
-            return _PersonCard(
-              person: person,
-              onPressed: () => context.push(
-                '/staff/${person.id}?name=${Uri.encodeComponent(person.name)}',
-              ),
-            );
-          },
-        ),
-      ),
-    ],
-  );
+        );
+      },
+    );
+  }
 }
 
-class _CreditChip extends StatelessWidget {
-  const _CreditChip({
-    required this.label,
-    required this.icon,
-    required this.onPressed,
-  });
+class _CreditHeading extends StatelessWidget {
+  const _CreditHeading(this.label);
   final String label;
-  final IconData icon;
-  final VoidCallback onPressed;
 
   @override
-  Widget build(BuildContext context) => TvFocusable(
-    onPressed: onPressed,
-    borderRadius: BorderRadius.circular(8),
-    child: Container(
-      height: 36,
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      color: const Color(0xFF181818),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 16, color: context.appPalette.accentBright),
-          const SizedBox(width: 7),
-          Text(
-            label,
-            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800),
-          ),
-        ],
-      ),
-    ),
-  );
-}
-
-class _PersonCard extends StatelessWidget {
-  const _PersonCard({required this.person, required this.onPressed});
-  final AnimePerson person;
-  final VoidCallback onPressed;
-
-  @override
-  Widget build(BuildContext context) => TvFocusable(
-    onPressed: onPressed,
-    borderRadius: BorderRadius.circular(7),
-    child: ColoredBox(
-      color: const Color(0xFF151515),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 46,
-            child: NetworkArtwork(url: person.imageUrl, cacheWidth: 100),
-          ),
-          const SizedBox(width: 9),
-          Expanded(
-            child: Text(
-              person.name,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800),
-            ),
-          ),
-        ],
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: 10),
+    child: Text(
+      context.tr(label).toUpperCase(),
+      style: TextStyle(
+        color: context.appPalette.accentBright,
+        fontSize: 12,
+        fontWeight: FontWeight.w900,
+        letterSpacing: 1,
       ),
     ),
   );
@@ -236,64 +244,147 @@ class _CharacterCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final voice = character.voiceActor;
-    final content = ColoredBox(
-      color: const Color(0xFF151515),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 74,
-            child: NetworkArtwork(url: character.imageUrl, cacheWidth: 150),
-          ),
-          const SizedBox(width: 9),
-          Expanded(
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.start,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _CreditLink(
+          key: ValueKey('character-${character.id}'),
+          route: '/character/${character.id}',
+          label: character.name,
+          child: SizedBox(
+            height: 98 * MediaQuery.textScalerOf(context).scale(14) / 14,
+            child: Row(
               children: [
-                Text(
-                  character.name,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w900,
+                SizedBox(
+                  width: 70,
+                  child: NetworkArtwork(
+                    url: character.imageUrl,
+                    cacheWidth: 160,
+                    icon: Icons.person_outline_rounded,
                   ),
                 ),
-                const SizedBox(height: 4),
-                Text(
-                  character.role ?? '',
-                  style: TextStyle(
-                    color: context.appPalette.accentBright,
-                    fontSize: 9,
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        character.name,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                      if (character.role != null) ...[
+                        const SizedBox(height: 5),
+                        Text(
+                          context.tr(switch (character.role) {
+                            'MAIN' => 'Main character',
+                            'SUPPORTING' => 'Supporting character',
+                            _ => 'Character',
+                          }),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: context.appPalette.mutedText,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
                 ),
-                if (voice != null)
-                  Text(
-                    context.tr("EN: {value1}", {'value1': voice.name}),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: context.appPalette.mutedText,
-                      fontSize: 9,
-                    ),
-                  ),
+                const SizedBox(width: 12),
               ],
             ),
           ),
-        ],
-      ),
-    );
-    return SizedBox(
-      width: 245,
-      child: voice == null
-          ? content
-          : TvFocusable(
-              onPressed: () => context.push(
-                '/staff/${voice.id}?name=${Uri.encodeComponent(voice.name)}',
+        ),
+        if (voice != null) ...[
+          const SizedBox(height: 5),
+          _CreditLink(
+            key: ValueKey('voice-${character.id}-${voice.id}'),
+            route: '/staff/${voice.id}?name=${Uri.encodeComponent(voice.name)}',
+            label: context.tr('Voice actor: {name}', {'name': voice.name}),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 13),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.mic_rounded,
+                    size: 18,
+                    color: context.appPalette.accentBright,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      context.tr('EN: {value1}', {'value1': voice.name}),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodyMedium,
+                    ),
+                  ),
+                ],
               ),
-              borderRadius: BorderRadius.circular(7),
-              child: content,
             ),
+          ),
+        ],
+      ],
     );
   }
+}
+
+/// Each character and actor is independently selectable. Popping a profile
+/// restores the exact card, including when it was below the fold.
+class _CreditLink extends StatefulWidget {
+  const _CreditLink({
+    required this.route,
+    required this.label,
+    required this.child,
+    super.key,
+  });
+  final String route;
+  final String label;
+  final Widget child;
+
+  @override
+  State<_CreditLink> createState() => _CreditLinkState();
+}
+
+class _CreditLinkState extends State<_CreditLink> {
+  final _focusNode = FocusNode();
+  bool _opening = false;
+
+  @override
+  void dispose() {
+    _focusNode.dispose();
+    super.dispose();
+  }
+
+  Future<void> _open() async {
+    if (_opening) return;
+    _opening = true;
+    try {
+      await context.push<void>(widget.route);
+    } finally {
+      if (mounted) {
+        _opening = false;
+        _focusNode.requestFocus();
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    label: widget.label,
+    button: true,
+    child: TvFocusable(
+      focusNode: _focusNode,
+      onPressed: _open,
+      child: Container(
+        clipBehavior: Clip.antiAlias,
+        decoration: TetoBoxStyle.decoration(context.appPalette),
+        child: widget.child,
+      ),
+    ),
+  );
 }

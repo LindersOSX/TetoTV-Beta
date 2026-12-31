@@ -15,6 +15,108 @@ class AnonymousCrashStoreTest {
         assertTrue(AnonymousCrashStore.isReportableReason(ApplicationExitInfo.REASON_ANR))
         assertFalse(AnonymousCrashStore.isReportableReason(ApplicationExitInfo.REASON_EXIT_SELF))
         assertFalse(AnonymousCrashStore.isReportableReason(ApplicationExitInfo.REASON_USER_REQUESTED))
+        assertFalse(AnonymousCrashStore.isReportableReason(ApplicationExitInfo.REASON_LOW_MEMORY))
+        assertFalse(AnonymousCrashStore.isReportableReason(ApplicationExitInfo.REASON_SIGNALED))
+    }
+
+    @Test
+    fun `exit history scan distinguishes unavailable OEM query from no recorded exits`() {
+        val unavailable = AnonymousCrashStore.captureExitHistoryScan(
+            sdk = 30,
+            readExits = { throw SecurityException("private exception details") },
+            lowMemorySupport = { throw AssertionError("must not query after failure") },
+        )
+        assertEquals("unavailable", unavailable.status)
+        assertEquals(emptyList<Any>(), unavailable.exits)
+        assertEquals(null, unavailable.lowMemoryKillReportSupported)
+
+        val empty = AnonymousCrashStore.captureExitHistoryScan(30, { emptyList() }, { false })
+        assertEquals("scanned", empty.status)
+        assertEquals(false, empty.lowMemoryKillReportSupported)
+        assertEquals(emptyList<Any>(), empty.exits)
+    }
+
+    @Test
+    fun `older Android avoids exit APIs and missing low memory capability remains unknown`() {
+        val unsupported = AnonymousCrashStore.captureExitHistoryScan(
+            29,
+            { throw AssertionError("old Android must not query exit history") },
+            { throw AssertionError("old Android must not query low-memory capability") },
+        )
+        assertEquals("unsupported", unsupported.status)
+        val unknownCapability = AnonymousCrashStore.captureExitHistoryScan(
+            30, { emptyList() }, { throw UnsupportedOperationException("private details") },
+        )
+        assertEquals("scanned", unknownCapability.status)
+        assertEquals(null, unknownCapability.lowMemoryKillReportSupported)
+    }
+
+    @Test
+    fun `OS exit metadata preserves memory and signal kills without calling them crashes`() {
+        val now = 1_800_000_000_000L
+        val reasons = listOf(
+            ApplicationExitInfo.REASON_LOW_MEMORY,
+            ApplicationExitInfo.REASON_SIGNALED,
+            ApplicationExitInfo.REASON_EXIT_SELF,
+            ApplicationExitInfo.REASON_USER_REQUESTED,
+            ApplicationExitInfo.REASON_CRASH_NATIVE,
+            ApplicationExitInfo.REASON_ANR,
+        )
+        val output = AnonymousCrashStore.exitHistoryMetadata(
+            "scanned", false,
+            reasons.mapIndexed { index, reason ->
+                AnonymousCrashStore.OsExitEvidence(now - 6 + index, reason, 9, 100, 1_024, 2_048, "main")
+            }, now,
+        )
+        @Suppress("UNCHECKED_CAST")
+        val records = output["exits"] as List<Map<String, Any?>>
+        assertEquals(listOf("low_memory", "signal", "self_exit", "user_requested", "native_crash", "anr"), records.map { it["reason"] })
+        assertEquals(listOf(false, false, false, false, true, true), records.map { it["reportable_crash"] })
+        assertEquals(false, output["low_memory_kill_report_supported"])
+        assertEquals(1L, records[0]["pss_mb"])
+        assertEquals(2L, records[0]["rss_mb"])
+        // A SIGKILL on a device lacking low-memory reason support may be a
+        // memory-pressure kill, but it is not proof of that cause.
+        assertEquals("signal", records[1]["reason"])
+        assertFalse(output.toString().contains("description"))
+        assertFalse(output.toString().contains("trace"))
+    }
+
+    @Test
+    fun `OS exit evidence is fixed-field bounded recent and never exports raw process names`() {
+        val now = 1_800_000_000_000L
+        fun exit(at: Long) = AnonymousCrashStore.OsExitEvidence(
+            at, Int.MAX_VALUE, Int.MAX_VALUE, 100, Long.MAX_VALUE, -1, "user@example.com-private-process",
+        )
+        val output = AnonymousCrashStore.exitHistoryMetadata(
+            "scanned", true,
+            (1..20).map { exit(now - it) } + listOf(exit(now + 1), exit(0), exit(now - 48L * 60 * 60 * 1_000 - 1)),
+            now,
+        )
+        @Suppress("UNCHECKED_CAST")
+        val records = output["exits"] as List<Map<String, Any?>>
+        assertEquals(12, records.size)
+        assertEquals(now - 12, records.first()["occurred_at_ms"])
+        assertEquals(now - 1, records.last()["occurred_at_ms"])
+        assertEquals(setOf("occurred_at_ms", "reason", "reason_code", "status", "importance", "pss_mb", "rss_mb", "process_role", "reportable_crash"), records[0].keys)
+        assertEquals(999, records[0]["reason_code"])
+        assertEquals(999, records[0]["status"])
+        assertEquals(1_048_576L, records[0]["pss_mb"])
+        assertEquals(0L, records[0]["rss_mb"])
+        assertEquals("other", records[0]["process_role"])
+        assertFalse(output.toString().contains("private"))
+        assertFalse(output.toString().contains("user@"))
+        for (status in listOf("unsupported", "unavailable", "private-status")) {
+            assertEquals(emptyList<Any>(), AnonymousCrashStore.exitHistoryMetadata(status, null, listOf(exit(now)), now)["exits"])
+        }
+        assertEquals("main", AnonymousCrashStore.exitProcessRole("dev.animetv.anime_tv", "dev.animetv.anime_tv"))
+        assertEquals("aniyomi_worker", AnonymousCrashStore.exitProcessRole("dev.animetv.anime_tv:aniyomi_worker", "dev.animetv.anime_tv"))
+        val packageName = "dev.animetv.anime_tv"
+        val component = "$packageName:aniyomi_worker:$packageName.aniyomi.AniyomiIsolatedService"
+        assertEquals("aniyomi_worker", AnonymousCrashStore.exitProcessRole(component, packageName))
+        assertEquals("aniyomi_worker", AnonymousCrashStore.exitProcessRole("$component:private-instance", packageName))
+        assertEquals("other", AnonymousCrashStore.exitProcessRole("${component}Other:private-instance", packageName))
+        assertEquals("other", AnonymousCrashStore.exitProcessRole("private-user-process", packageName))
     }
 
     @Test
@@ -280,6 +382,39 @@ class AnonymousCrashStoreTest {
     }
 
     @Test
+    fun `earlier ART dump on native exit is retained without implying a faulting thread`() {
+        val art = """
+            Subject: Input dispatching timed out
+            ----- pid 1234 at 2026-11-26 20:55:00 -----
+            Cmd line: dev.animetv.anime_tv
+            "main" prio=5 tid=1 Native
+              native: #00 pc 001234 /system/lib/libart.so (art::State)
+              at android.view.ViewRootImpl.doProcessInputEvents(ViewRootImpl.java:12)
+            "PrivateThreadTitle" prio=5 tid=2 Waiting
+              at https://private.example/path?token=secret
+        """.trimIndent()
+        val trace = AnonymousCrashStore.readNativeTrace(art.byteInputStream(), 1_800)
+        assertEquals("art_text_on_native_exit", trace.format)
+        assertTrue(trace.text.contains("thread_capture"))
+        assertTrue(trace.text.contains("libart.so"))
+        assertTrue(trace.text.contains("ViewRootImpl.doProcessInputEvents"))
+        assertFalse(trace.text.contains("exact_tid"))
+        assertFalse(trace.text.contains("PrivateThreadTitle"))
+        assertFalse(trace.text.contains("private.example"))
+    }
+
+    @Test
+    fun `unknown native input still fails closed instead of exporting arbitrary text`() {
+        val trace = AnonymousCrashStore.readNativeTrace(
+            "PrivateTitle https://private.example".byteInputStream(), 1_800,
+        )
+        assertEquals("native_tombstone_protobuf", trace.format)
+        assertTrue(trace.text.contains("faulting_tid_missing"))
+        assertFalse(trace.text.contains("PrivateTitle"))
+        assertFalse(trace.text.contains("private.example"))
+    }
+
+    @Test
     fun `unrelated protobuf strings never enter native crash summary`() {
         val tombstone = message(
             bytesField(70, "DiscordPrivateViewer"),
@@ -529,6 +664,176 @@ class AnonymousCrashStoreTest {
     }
 
     @Test
+    fun `idle main ANR keeps Flutter render media and torrent evidence without private paths`() {
+        val trace = buildString {
+            appendLine("----- pid 14907 at 2026-10-03 -----")
+            appendLine("Cmd line: dev.animetv.anime_tv")
+            appendLine("\"main\" prio=5 tid=1 Native")
+            appendLine("  | group=\"main\" sCount=1 obj=0x0 self=0x0")
+            appendLine("  at android.os.MessageQueue.nativePollOnce(Native method)")
+            appendLine("  at android.os.Looper.loop(Looper.java:288)")
+            appendLine("\"1.ui\" prio=5 tid=12 Blocked")
+            appendLine("  - waiting to lock <0x123> held by thread 17")
+            appendLine("  native: #00 pc 001234ab /data/app/private-user/lib/arm/libflutter.so (Dart_Invoke+12) (BuildId: 0123456789abcdef)")
+            appendLine("\"1.raster\" prio=5 tid=13 Native")
+            appendLine("  native: #01 pc 00005678 /vendor/private/lib/libGLES_mali.so (eglSwapBuffers+8)")
+            appendLine("\"RenderThread\" prio=5 tid=14 Native")
+            appendLine("  at android.view.ThreadedRenderer.nSyncAndDrawFrame(Native method)")
+            appendLine("\"ExoPlayer:Playback\" prio=5 tid=15 Waiting")
+            appendLine("  at androidx.media3.exoplayer.MediaCodecRenderer.render(MediaCodecRenderer.java:123)")
+            appendLine("\"TetoTV-direct-torrent-worker-1\" prio=5 tid=16 Waiting")
+            appendLine("  at dev.animetv.anime_tv.DirectTorrentManager.close(DirectTorrentManager.kt:703)")
+            appendLine("\"private-user@example.com-title\" prio=5 tid=17 Waiting")
+            appendLine("  at java.lang.Object.wait(Native method)")
+        }
+        val output = AnonymousCrashStore.composeCrashDetails(
+            listOf("exit_context reason=anr"),
+            AnonymousCrashStore.summarizeTextTrace(trace, 4_000),
+            4_000,
+        )
+
+        assertTrue(output.contains("MessageQueue.nativePollOnce"))
+        assertTrue(output.contains("\"flutter.ui\""))
+        assertTrue(output.contains("\"flutter.raster\""))
+        assertTrue(output.contains("\"RenderThread\""))
+        assertTrue(output.contains("\"ExoPlayer\""))
+        assertTrue(output.contains("\"direct-torrent-worker\""))
+        assertTrue(output.contains("\"lock-owner\" tid=17"))
+        assertTrue(output.contains("module=libflutter.so"))
+        assertTrue(output.contains("rel_pc=0x0012_34ab"))
+        assertTrue(output.contains("function=Dart_Invoke+12"))
+        assertTrue(output.contains("build_id=0123-4567-89ab-cdef"))
+        assertTrue(output.contains("module=libGLES_mali.so"))
+        assertTrue(output.contains("frame_sample=bounded"))
+        assertFalse(output.contains("private-user"))
+        assertFalse(output.contains("/data/app"))
+        assertFalse(output.contains("/vendor/private"))
+        assertTrue(output.length <= 4_000)
+    }
+
+    @Test
+    fun `padded ART native frames preserve modules instead of redacting all evidence`() {
+        val trace = """
+            Subject: Input dispatching timed out
+            "main" prio=5 tid=1 Native
+              native: #00 pc 00767b0c  /private/session/libflutter.so (Dart_Invoke+12)
+              native: #01 pc 00012345    /system/lib/libc.so
+        """.trimIndent().replace("#01 pc", "#01\tpc")
+        val output = AnonymousCrashStore.composeCrashDetails(
+            listOf("exit_context reason=anr"),
+            AnonymousCrashStore.summarizeTextTrace(trace, 4_000),
+            4_000,
+        )
+        assertTrue(output.contains("rel_pc=0x0076_7b0c module=libflutter.so"))
+        assertTrue(output.contains("rel_pc=0x0001_2345 module=libc.so"))
+        assertTrue(output.contains("function=Dart_Invoke+12"))
+        assertFalse(output.contains("/private/session"))
+        assertFalse(output.contains("[ROOM CODE]"))
+    }
+
+    @Test
+    fun `text trace follows main lock owner and normalizes untrusted thread identity`() {
+        val trace = """
+            "main" prio=5 tid=1 Blocked
+              - waiting to lock <0x123> held by thread 42
+              at dev.animetv.anime_tv.MainActivity.onCreate(MainActivity.kt:92)
+            "private-user@example.com https://private.example/video" prio=5 tid=42 Waiting
+              at java.lang.Object.wait(Native method)
+            "unknown-personal-title" prio=5 tid=43 Waiting
+              token=secret https://private.example/video
+        """.trimIndent()
+        val output = AnonymousCrashStore.summarizeTextTrace(trace, 1_800)
+
+        assertTrue(output.contains("held by thread 42"))
+        assertTrue(output.contains("\"lock-owner\" tid=42 state=Waiting lock_owner=true"))
+        assertTrue(output.contains("java.lang.Object.wait"))
+        assertFalse(output.contains("private-user"))
+        assertFalse(output.contains("unknown-personal-title"))
+        assertFalse(output.contains("private.example"))
+        assertFalse(output.contains("secret"))
+        assertTrue(output.contains("omitted=1"))
+    }
+
+    @Test
+    fun `native preambles do not hide managed main callers and lock evidence`() {
+        val trace = buildString {
+            appendLine("\"main\" prio=5 tid=1 Native")
+            repeat(24) { frame ->
+                appendLine("  native: #${frame.toString().padStart(2, '0')} pc 22334455  /private/session/libflutter.so")
+            }
+            appendLine("  at android.media.ImageReader.nativeImageSetup(Native method)")
+            appendLine("  - waiting to lock <0x123> held by thread 42")
+            appendLine("  at android.media.ImageReader.acquireNextImage(ImageReader.java:321)")
+            appendLine("  at io.flutter.embedding.engine.renderer.FlutterRenderer.onFrameAvailable(FlutterRenderer.java:90)")
+            appendLine("\"private-owner@example.com\" prio=5 tid=42 Blocked")
+            repeat(15) { frame ->
+                appendLine("  native: #${frame.toString().padStart(2, '0')} pc 12345678 /system/lib/libc.so")
+            }
+            appendLine("  at java.lang.Object.wait(Native method)")
+            for (name in listOf("1.ui", "1.raster", "RenderThread", "ExoPlayer:Playback", "CodecLooper")) {
+                appendLine("\"$name\" prio=5 tid=55 Native")
+                repeat(10) { frame -> appendLine("  at android.os.MessageQueue.next(MessageQueue.java:${frame + 10})") }
+            }
+        }
+        val output = AnonymousCrashStore.summarizeTextTrace(trace, 4_000)
+
+        assertTrue(output.contains("selected=7"))
+        assertTrue(output.contains("ImageReader.nativeImageSetup"))
+        assertTrue(output.contains("ImageReader.acquireNextImage"))
+        assertTrue(output.contains("FlutterRenderer.onFrameAvailable"))
+        assertTrue(output.contains("held by thread 42"))
+        assertTrue(output.contains("java.lang.Object.wait"))
+        assertTrue(output.contains("rel_pc=0x2233_4455 module=libflutter.so"))
+        assertTrue(output.contains("rel_pc=0x1234_5678 module=libc.so"))
+        assertTrue(output.contains("frames_omitted="))
+        assertFalse(output.contains("[ROOM CODE]"))
+        assertFalse(output.contains("private-owner"))
+        assertFalse(output.contains("/private/session"))
+        assertTrue(output.lines().size <= 43)
+        assertTrue(output.length <= 4_000)
+    }
+
+    @Test
+    fun `numeric compiled offsets survive but actual room codes remain private`() {
+        val frame = message(varintField(1, 0x22334455), bytesField(6, "/system/lib/libc.so"))
+        val thread = message(bytesField(2, "main"), bytesField(4, frame))
+        val tombstone = message(varintField(6, 42), bytesField(16, message(varintField(1, 42), bytesField(2, thread))))
+        val output = AnonymousCrashStore.summarizeNativeTombstone(tombstone, 1_800)
+        assertTrue(output.contains("rel_pc=0x2233_4455"))
+        assertFalse(output.contains("[ROOM CODE]"))
+        assertFalse(AnonymousCrashStore.sanitize("room_code=22334455", 100).contains("22334455"))
+        assertFalse(AnonymousCrashStore.sanitize("join 22334455", 100).contains("22334455"))
+    }
+
+    @Test
+    fun `text trace samples relevant threads fairly within existing stack limits`() {
+        val names = listOf("main", "1.ui", "1.raster", "RenderThread", "MediaCodec", "mpv", "TetoTV-direct-torrent-worker")
+        val trace = buildString {
+            names.forEachIndexed { index, name ->
+                appendLine("\"$name\" prio=5 tid=${index + 1} Native")
+                repeat(70) { frame ->
+                    appendLine("  native: #${frame.toString().padStart(2, '0')} pc 00001234 /private/session/libflutter.so")
+                }
+            }
+            repeat(100) { index ->
+                appendLine("\"unrelated-private-title-$index\" prio=5 tid=${100 + index} Waiting")
+                appendLine("  at java.lang.Object.wait(Native method)")
+            }
+        }
+        val output = AnonymousCrashStore.summarizeTextTrace(trace, 4_000)
+
+        assertTrue(output.contains("selected=7 available=107 omitted=100"))
+        for (name in listOf("main", "flutter.ui", "flutter.raster", "RenderThread", "MediaCodec", "mpv", "direct-torrent-worker")) {
+            assertTrue("Missing $name", output.contains("\"$name\""))
+        }
+        assertFalse(output.contains("unrelated-private-title"))
+        assertFalse(output.contains("/private/session"))
+        assertTrue(output.lines().size <= 43)
+        assertTrue(output.length <= 4_000)
+        assertTrue(AnonymousCrashStore.summarizeTextTrace(trace, 1_800).length <= 1_800)
+    }
+
+    @Test
     fun `foreground service importance is not classified as visible`() {
         assertEquals(
             "foreground_service",
@@ -768,12 +1073,84 @@ class AnonymousCrashStoreTest {
             AnonymousCrashStore.safeCrashBuildMetadata("2.0.74", 410051),
         )
         assertTrue(AnonymousCrashStore.safeCrashBuildMetadata("2.0.74-beta.1", 410051) != null)
+        assertEquals(
+            AnonymousCrashStore.CrashBuildMetadata("1.0", 410059),
+            AnonymousCrashStore.safeCrashBuildMetadata("1.0", 410059),
+        )
         for (version in listOf(null, "unknown", "0.0.0", "https://private.example", "2.0.74 user@example.com", "2.0.74-" + "x".repeat(40))) {
             assertEquals(null, AnonymousCrashStore.safeCrashBuildMetadata(version, 410051))
         }
         for (build in listOf(null, 0L, -1L, 1_000_000_000L)) {
             assertEquals(null, AnonymousCrashStore.safeCrashBuildMetadata("2.0.74", build))
         }
+    }
+
+    @Test
+    fun `player breadcrumbs reject arbitrary input and survive historical process summary`() {
+        val now = 1_800_000_000_000L
+        val code = "player_media3_native_release_started"
+        assertTrue(AnonymousCrashStore.isPlayerBreadcrumb(code))
+        for (value in listOf(null, "activity_created", "player_user@example.com", "player_mpv_https://private.example", "player_media3_native_release_started token=secret")) {
+            assertFalse(AnonymousCrashStore.isPlayerBreadcrumb(value))
+        }
+        val summary = AnonymousCrashStore.encodeProcessStateSummary(
+            listOf(
+                AnonymousCrashStore.CrashBreadcrumb("player_media3_initializing", now - 300),
+                AnonymousCrashStore.CrashBreadcrumb("player_media3_closing", now - 200),
+                AnonymousCrashStore.CrashBreadcrumb(code, now - 100),
+            ),
+            AnonymousCrashStore.CrashBuildMetadata("2.0.79", 410056),
+        )
+        assertTrue(summary.size <= 120)
+        val restored = AnonymousCrashStore.breadcrumbContextFromProcessSummary(summary, now)
+        assertTrue(restored.contains("player_media3_closing:-200ms"))
+        assertTrue(restored.contains("$code:-100ms"))
+    }
+
+    @Test
+    fun `long playback retains crash time engine without polling or extending breadcrumb history`() {
+        val startedAt = 1_800_000_000_000L
+        val phase = AnonymousCrashStore.CrashBreadcrumb("player_mpv_playing", startedAt)
+        val build = AnonymousCrashStore.CrashBuildMetadata("1.0.78", 410057)
+        val summary = AnonymousCrashStore.encodeProcessStateSummary(listOf(phase), build, phase)
+        val crashedAt = startedAt + 3_600_000
+
+        assertTrue(summary.size <= 120)
+        assertTrue(summary.toString(Charsets.US_ASCII).startsWith("v3|1.0.78|410057|pmp@"))
+        assertEquals(build, AnonymousCrashStore.buildMetadataFromProcessSummary(summary, crashedAt))
+        assertEquals("", AnonymousCrashStore.breadcrumbContextFromProcessSummary(summary, crashedAt))
+        assertEquals(
+            "player_context engine=mpv phase=playing phase_age_ms=3600000",
+            AnonymousCrashStore.playerContextFromProcessSummary(summary, crashedAt),
+        )
+        assertEquals("", AnonymousCrashStore.playerContextFromProcessSummary(summary, startedAt - 1))
+    }
+
+    @Test
+    fun `player snapshot rejects private malformed future and legacy context`() {
+        val now = 1_800_000_000_000L
+        for (encoded in listOf(
+            "v3|2.0.79|410056|private-user@$now|ar@$now",
+            "v3|2.0.79|410056|pmc@${now + 1}|ar@$now",
+            "v3|2.0.79|410056|pmc@$now,private@$now|ar@$now",
+            "v3|private-user|410056|pmc@$now|ar@$now",
+            "v3|2.0.79|410056|pmc@$now|ar@${now + 1}",
+            "v2|2.0.79|410056|ar@$now",
+            "v1|pmc@$now",
+        )) {
+            assertEquals("", AnonymousCrashStore.playerContextFromProcessSummary(encoded.toByteArray(Charsets.US_ASCII), now))
+        }
+        val longBuild = AnonymousCrashStore.CrashBuildMetadata("123.456.789-beta." + "a".repeat(23), 999_999_999)
+        val phase = AnonymousCrashStore.CrashBreadcrumb("player_media3_closing", now - 20)
+        val summary = AnonymousCrashStore.encodeProcessStateSummary(
+            (1..16).map { AnonymousCrashStore.CrashBreadcrumb("memory_running_critical", now - it) },
+            longBuild,
+            phase,
+        )
+        assertTrue(summary.size <= 120)
+        assertEquals(longBuild, AnonymousCrashStore.buildMetadataFromProcessSummary(summary, now))
+        assertTrue(AnonymousCrashStore.playerContextFromProcessSummary(summary, now).contains("engine=media3 phase=closing"))
+        assertEquals("", AnonymousCrashStore.playerContextFromProcessSummary(null, now))
     }
 
     @Test
@@ -813,6 +1190,30 @@ class AnonymousCrashStoreTest {
             assertFalse(encoded.contains(privateValue, ignoreCase = true))
         }
         assertTrue(snapshot.size <= 120)
+    }
+
+    @Test
+    fun `worker fatal snapshot keeps closed phase and category and is not attributed to main`() {
+        val packageName = "dev.animetv.anime_tv"
+        val created = 1_800_000_000_000L
+        val fatal = created + 4_800
+        val snapshot = AnonymousCrashStore.aniyomiWorkerProcessStateSummary(
+            AnonymousCrashStore.CrashBuildMetadata("1.0.92", 410092),
+            occurredAtMillis = created,
+            phase = AnonymousCrashStore.AniyomiWorkerPhase.EXTENSION,
+            fatalError = LinkageError("private-extension https://example.invalid"),
+            capturedAtMillis = fatal,
+        )
+        val breadcrumbs = AnonymousCrashStore.breadcrumbContextFromProcessSummary(snapshot, fatal + 1)
+        assertEquals(
+            "lifecycle_timeline=aniyomi_worker_created:-4801ms,aniyomi_worker_extension:-1ms,aniyomi_worker_fatal_linkage:-1ms",
+            breadcrumbs,
+        )
+        assertTrue(snapshot.size <= 120)
+        assertFalse(snapshot.toString(Charsets.US_ASCII).contains("private-extension"))
+        assertEquals("aniyomi_worker", AnonymousCrashStore.exitProcessRole("oem-service", packageName, snapshot, fatal + 1))
+        assertEquals("other", AnonymousCrashStore.exitProcessRole("oem-service", packageName, snapshot, created - 1))
+        assertEquals("main", AnonymousCrashStore.exitProcessRole(packageName, packageName, snapshot, fatal + 1))
     }
 
     @Test
@@ -945,6 +1346,30 @@ class AnonymousCrashStoreTest {
         assertEquals("0.0.0", second[1]["app_version"])
         assertEquals(1L, second[1]["build_number"])
         assertTrue(second[1]["stack"].toString().contains("build_attribution=unknown"))
+    }
+
+    @Test
+    fun `local crash history preserves captured OS release and build without inventing legacy values`() {
+        val now = 1_800_000_000_000L
+        val captured = mapOf<String, Any?>(
+            "kind" to "java", "message" to "failure", "stack" to "frame", "occurred_at_ms" to now - 2_000,
+            "app_version" to "1.0.84", "build_number" to 410084L,
+            "os_name" to "android", "os_version" to "15", "os_build" to "AP3A.241105.008",
+        )
+        val legacy = captured - setOf("os_name", "os_version", "os_build") + ("occurred_at_ms" to now - 1_000)
+        val first = AnonymousCrashStore.boundLocalCrashSummaries(listOf(captured, legacy), now)
+        val restored = AnonymousCrashStore.boundLocalCrashSummaries(first, now + 1_000)
+        assertEquals(first, restored)
+        assertEquals("android", restored[0]["os_name"])
+        assertEquals("15", restored[0]["os_version"])
+        assertEquals("AP3A.241105.008", restored[0]["os_build"])
+        assertEquals(null, restored[1]["os_name"])
+        assertEquals(null, restored[1]["os_version"])
+        assertEquals(null, restored[1]["os_build"])
+        val privateFields = captured + mapOf("os_version" to "https://private.example/token", "os_build" to "C:\\Users\\private")
+        val safe = AnonymousCrashStore.boundLocalCrashSummaries(listOf(privateFields), now).single()
+        assertEquals(null, safe["os_version"])
+        assertEquals(null, safe["os_build"])
     }
 
     private fun message(vararg fields: ByteArray): ByteArray = fields.flatMap { it.toList() }.toByteArray()

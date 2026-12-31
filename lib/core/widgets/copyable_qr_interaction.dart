@@ -45,6 +45,17 @@ class _CopyableQrInteractionState extends State<CopyableQrInteraction> {
   Timer? _activationTimer;
   int _activationCount = 0;
 
+  void _resetActivation() {
+    _activationTimer?.cancel();
+    _activationCount = 0;
+  }
+
+  @override
+  void didUpdateWidget(CopyableQrInteraction oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.data != widget.data) _resetActivation();
+  }
+
   @override
   void dispose() {
     _activationTimer?.cancel();
@@ -81,7 +92,9 @@ class _CopyableQrInteractionState extends State<CopyableQrInteraction> {
     final messenger = ScaffoldMessenger.maybeOf(context);
     messenger
       ?..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(widget.confirmationMessage)));
+      ..showSnackBar(
+        SnackBar(content: Text(context.tr(widget.confirmationMessage))),
+      );
   }
 
   @override
@@ -97,6 +110,17 @@ class _CopyableQrInteractionState extends State<CopyableQrInteraction> {
           button: true,
           child: TvFocusable(
             focusNode: widget.focusNode,
+            onFocusChanged: (focused) {
+              if (!focused) _resetActivation();
+            },
+            onKeyEvent: (node, event) =>
+                event is KeyRepeatEvent &&
+                    (event.logicalKey == LogicalKeyboardKey.select ||
+                        event.logicalKey == LogicalKeyboardKey.enter ||
+                        event.logicalKey == LogicalKeyboardKey.numpadEnter ||
+                        event.logicalKey == LogicalKeyboardKey.gameButtonA)
+                ? KeyEventResult.handled
+                : KeyEventResult.ignored,
             onPressed: _activate,
             focusScale: 1.015,
             borderRadius: widget.borderRadius,
@@ -119,7 +143,7 @@ class _CopyableQrInteractionState extends State<CopyableQrInteraction> {
                 const SizedBox(width: 4),
                 Flexible(
                   child: Text(
-                    widget.hintText,
+                    context.tr(widget.hintText),
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     textAlign: TextAlign.center,

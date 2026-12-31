@@ -1,9 +1,13 @@
 import 'dart:async';
+import 'package:anime_tv/core/config/feature_availability.dart';
 import 'dart:math' as math;
+import 'package:anime_tv/core/diagnostics/diagnostic_incident_bus.dart';
 
 import 'package:anime_tv/core/preferences/playback_audio_preference.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:anime_tv/features/aniyomi/application/aniyomi_controller.dart';
+import 'package:anime_tv/features/aniyomi/data/aniyomi_gateway.dart';
+import 'package:anime_tv/features/aniyomi/data/aniyomi_web_provider.dart';
 import 'package:anime_tv/features/marketplace/application/marketplace_controller.dart';
 import 'package:anime_tv/features/marketplace/data/addon_store.dart';
 import 'package:anime_tv/features/marketplace/data/seanime_javascript_provider.dart';
@@ -11,15 +15,34 @@ import 'package:anime_tv/features/marketplace/domain/addon_models.dart';
 import 'package:anime_tv/features/settings/application/settings_preferences_controller.dart';
 import 'package:anime_tv/features/streaming/domain/episode_identity_guard.dart';
 import 'package:anime_tv/features/streaming/domain/stream_resolver.dart';
+import 'package:anime_tv/features/streaming/domain/http_stream_addon.dart';
+import 'package:anime_tv/features/streaming/application/http_stream_addons_controller.dart';
+import 'package:anime_tv/features/streaming/data/stremio_web_stream_provider.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 const defaultWebProviderDeadline = Duration(seconds: 12);
 const defaultAdditionalWebProviderDeadline = Duration(seconds: 30);
 const defaultWebProviderInteractiveBudget = Duration(seconds: 8);
 const defaultWebProviderBackgroundBudget = Duration(seconds: 45);
+const _multiWaveAniyomiBackgroundBudget = Duration(seconds: 85);
 const defaultMaxConcurrentWebProviders = 3;
 const defaultWebProviderCleanupBudget = Duration(seconds: 9);
 const defaultAdditionalProviderLoadBudget = Duration(milliseconds: 250);
+
+/// A later APK provider may spend most of the normal session waiting for a
+/// slot, especially with the two-worker Windows host. Allow a second bounded
+/// wave without changing concurrency, interactive wait or explicit budgets.
+Duration webProviderBackgroundBudgetForNativeWave({
+  required Duration configuredBudget,
+  required int playableNativeProviders,
+  required int maxConcurrentProviders,
+}) {
+  if (configuredBudget != defaultWebProviderBackgroundBudget ||
+      playableNativeProviders <= maxConcurrentProviders.clamp(1, 2)) {
+    return configuredBudget;
+  }
+  return _multiWaveAniyomiBackgroundBudget;
+}
 
 var _webProviderSearchDiagnosticSequence = 0;
 final String _webProviderSearchDiagnosticBootNonce = (() {
@@ -55,9 +78,19 @@ ReleaseAudioIntent releaseAudioIntentForWebStream(WebStreamResult result) {
   };
 }
 
-final webStreamAggregatorProvider = Provider<WebStreamAggregator>(
-  (ref) => WebStreamAggregator(
+final webStreamAggregatorProvider = Provider<WebStreamAggregator>((ref) {
+  if (!FeatureAvailability.webStreams) {
+    return WebStreamAggregator(ref.watch(addonStoreProvider), enabled: false);
+  }
+  final httpController = ref.watch(httpStreamAddonsProvider.notifier);
+  final captionLanguage = ref.watch(
+    settingsPreferencesProvider.select(
+      (settings) => settings.preferredCaptionLanguage,
+    ),
+  );
+  return WebStreamAggregator(
     ref.watch(addonStoreProvider),
+    seanimeEnabled: FeatureAvailability.seanimeSources,
     preferredSubtitleLanguage: ref.watch(
       settingsPreferencesProvider.select(
         (preferences) => preferences.preferredCaptionLanguage,
@@ -68,12 +101,31 @@ final webStreamAggregatorProvider = Provider<WebStreamAggregator>(
         (preferences) => preferences.preferredAudio,
       ),
     ),
-    additionalProvidersLoader: ref.watch(aniyomiWebProvidersLoaderProvider),
-    additionalProviderSnapshotGeneration: () => ref
-        .read(aniyomiControllerProvider.notifier)
-        .animeProviderSnapshotGeneration,
-  ),
-);
+    additionalProvidersLoader: FeatureAvailability.aniyomi
+        ? ref.watch(aniyomiWebProvidersLoaderProvider)
+        : null,
+    settledAdditionalProvidersLoader: FeatureAvailability.aniyomi
+        ? ref.watch(aniyomiWebProvidersSettledLoaderProvider)
+        : null,
+    configuredProvidersLoader: () async {
+      return [
+        for (final addon in await httpController.availableAddons())
+          StremioWebStreamProvider(
+            addon,
+            preferredSubtitleLanguage: captionLanguage,
+          ),
+      ];
+    },
+    additionalProviderSnapshotGeneration: () => Object.hash(
+      FeatureAvailability.aniyomi
+          ? ref
+                .read(aniyomiControllerProvider.notifier)
+                .animeProviderSnapshotGeneration
+          : 0,
+      httpController.snapshotGeneration,
+    ),
+  );
+});
 
 class WebStreamSearchProgress {
   const WebStreamSearchProgress({
@@ -86,6 +138,7 @@ class WebStreamSearchProgress {
     this.activeProviders = 0,
     this.queuedProviders = 0,
     this.elapsed = Duration.zero,
+    this.awaitingProviders = false,
   });
 
   final WebStreamAggregation aggregation;
@@ -96,18 +149,22 @@ class WebStreamSearchProgress {
   final int activeProviders;
   final int queuedProviders;
   final Duration elapsed;
+  final bool awaitingProviders;
 
   /// The interactive wait budget elapsed, so the picker may leave its
   /// blocking shell while the pending providers continue in the background.
   final bool foregroundComplete;
 
-  bool get isComplete => completedProviders >= totalProviders;
+  bool get isComplete =>
+      !awaitingProviders && completedProviders >= totalProviders;
   bool get isForegroundComplete => foregroundComplete || isComplete;
 }
 
 class WebStreamAggregator {
   WebStreamAggregator(
     this._store, {
+    this.enabled = true,
+    this.seanimeEnabled = true,
     this.providerDeadline = defaultWebProviderDeadline,
     this.maxConcurrentProviders = defaultMaxConcurrentWebProviders,
     this.interactiveBudget = defaultWebProviderInteractiveBudget,
@@ -117,10 +174,14 @@ class WebStreamAggregator {
     this.preferredSubtitleLanguage = 'eng',
     this.preferredAudio,
     this.additionalProvidersLoader,
+    this.settledAdditionalProvidersLoader,
+    this.configuredProvidersLoader,
     this.additionalProviderSnapshotGeneration,
   });
 
   final AddonStore _store;
+  final bool enabled;
+  final bool seanimeEnabled;
   final Duration providerDeadline;
   final int maxConcurrentProviders;
   final Duration interactiveBudget;
@@ -134,12 +195,21 @@ class WebStreamAggregator {
   /// preserves Seanime-only discovery. Production rechecks developer opt-in.
   final FutureOr<List<WebStreamingProvider>> Function()?
   additionalProvidersLoader;
+  final Future<List<WebStreamingProvider>>? Function()?
+  settledAdditionalProvidersLoader;
+
+  /// Data-only HTTP add-ons load independently of the optional APK runtime.
+  final Future<List<WebStreamingProvider>> Function()?
+  configuredProvidersLoader;
 
   /// Changes only when the optional provider identities or metadata change.
   /// A completed shared search created from an earlier snapshot must not hide
   /// providers that finished cold-start discovery just after its load budget.
   final int Function()? additionalProviderSnapshotGeneration;
   final Map<String, _SharedWebSearchSession> _sharedSessions = {};
+  // Only a typed catalog-only result for the exact verified binary/source is
+  // cached. Temporary refusals, timeouts, and empty results are never cached.
+  final Set<(String, String, String)> _catalogOnlyNativeSources = {};
 
   /// Replays and shares one provider search per episode across resolver and
   /// player routes. A route replacement therefore transfers observation of
@@ -149,6 +219,11 @@ class WebStreamAggregator {
     EpisodeReference episode, {
     bool refresh = false,
   }) {
+    if (!enabled) {
+      return Stream.value(
+        const WebStreamSearchProgress(foregroundComplete: true),
+      );
+    }
     final key = _episodeSearchKey(episode);
     final existing = _sharedSessions[key];
     final providerSnapshotGeneration = additionalProviderSnapshotGeneration
@@ -274,6 +349,11 @@ class WebStreamAggregator {
     EpisodeReference episode,
     Iterable<String> providerIds,
   ) {
+    if (!enabled) {
+      return Stream.value(
+        const WebStreamSearchProgress(foregroundComplete: true),
+      );
+    }
     final selected = _normalizedWebProviderIds(providerIds);
     final key = _episodeSearchKey(episode);
     final existing = _sharedSessions[key];
@@ -294,6 +374,9 @@ class WebStreamAggregator {
       episode,
       onlyProviderIds: selected,
       retryTemporarilyDeprioritized: true,
+      hasOtherStreams: base.aggregation.streams.any(
+        (stream) => !selected.contains(webStreamProviderIdentity(stream)),
+      ),
     );
     unawaited(
       replacement
@@ -337,6 +420,7 @@ class WebStreamAggregator {
         activeProviders: progress.activeProviders,
         queuedProviders: progress.queuedProviders,
         elapsed: progress.elapsed,
+        awaitingProviders: progress.awaitingProviders,
       );
     }
   }
@@ -345,7 +429,12 @@ class WebStreamAggregator {
     EpisodeReference episode, {
     Set<String>? onlyProviderIds,
     bool retryTemporarilyDeprioritized = false,
+    bool hasOtherStreams = false,
   }) async* {
+    if (!enabled) {
+      yield const WebStreamSearchProgress(foregroundComplete: true);
+      return;
+    }
     final searchStopwatch = Stopwatch()..start();
     final diagnosticSessionId = nextWebProviderSearchDiagnosticSessionId();
     final storedHealth = await _store.providerHealth();
@@ -353,7 +442,9 @@ class WebStreamAggregator {
       for (final entry in storedHealth.entries)
         entry.key.trim().toLowerCase(): entry.value,
     };
-    final allInstalledAddons = await _store.installedStreamingAddons();
+    final allInstalledAddons = seanimeEnabled
+        ? await _store.installedStreamingAddons()
+        : const <InstalledStreamingAddon>[];
     final installedAddons = onlyProviderIds == null
         ? allInstalledAddons
         : allInstalledAddons
@@ -371,6 +462,40 @@ class WebStreamAggregator {
     var blockedProviders = 0;
     final additionalProviders = <WebStreamingProvider>[];
     var additionalLoaderFailures = 0;
+    if (configuredProvidersLoader != null) {
+      try {
+        final configured = await configuredProvidersLoader!().timeout(
+          const Duration(seconds: 4),
+        );
+        final identities = allInstalledAddons
+            .map((addon) => addon.manifest.id.toLowerCase())
+            .toSet();
+        for (final provider in configured.take(16)) {
+          final id = provider.id.toLowerCase();
+          if (identities.add(id) &&
+              (onlyProviderIds == null || onlyProviderIds.contains(id))) {
+            additionalProviders.add(provider);
+          }
+        }
+      } catch (_) {
+        if (onlyProviderIds == null ||
+            onlyProviderIds.any((id) => id.startsWith('http-addon:'))) {
+          additionalLoaderFailures++;
+          blockedProviders++;
+          availabilityFailures.add(
+            const WebProviderFailure(
+              providerId: 'http-addon:loader',
+              providerName: 'HTTP stream add-ons',
+              status: WebProviderFailureStatus.unavailable,
+              message:
+                  'Saved HTTP add-ons could not be loaded. Your other sources are unchanged.',
+              stage: 'availability',
+              reason: 'unavailable',
+            ),
+          );
+        }
+      }
+    }
     final loader = additionalProvidersLoader;
     final shouldLoadAdditionalProviders =
         loader != null &&
@@ -383,9 +508,7 @@ class WebStreamAggregator {
             ? await requested.timeout(defaultAdditionalProviderLoadBudget)
             : requested;
         if (loaded.length > 128) {
-          throw const FormatException(
-            'Too many experimental native providers.',
-          );
+          throw const FormatException('Too many native extension providers.');
         }
         final identities = allInstalledAddons
             .map((addon) => addon.manifest.id.trim().toLowerCase())
@@ -402,12 +525,12 @@ class WebStreamAggregator {
         }
       } catch (_) {
         // A disabled/unavailable native backend cannot suppress Seanime peers.
-        additionalLoaderFailures = 1;
+        additionalLoaderFailures++;
         blockedProviders++;
         availabilityFailures.add(
           const WebProviderFailure(
             providerId: 'aniyomi:loader',
-            providerName: 'Aniyomi experimental',
+            providerName: 'Aniyomi',
             message: 'Experimental native sources could not be loaded.',
             status: WebProviderFailureStatus.unavailable,
             stage: 'availability',
@@ -416,14 +539,64 @@ class WebStreamAggregator {
         );
       }
     }
-    final installedProviderCount =
+    var installedProviderCount =
         installedAddons.length +
         additionalProviders.length +
         additionalLoaderFailures;
-    final enabledProviderCount =
+    var enabledProviderCount =
         enabledAddons.length +
         additionalProviders.length +
         additionalLoaderFailures;
+    Map<String, Object?>? primaryFailure;
+    final failedProviderIds = <String>{};
+    void recordOutcome(
+      WebStreamingProvider provider, {
+      required String status,
+      required int count,
+      required String stage,
+      required String reason,
+      int? elapsedMs,
+      int? queueMs,
+    }) {
+      _recordProviderSearchOutcome(
+        provider,
+        diagnosticSessionId: diagnosticSessionId,
+        status: status,
+        count: count,
+        stage: stage,
+        reason: reason,
+        elapsedMs: elapsedMs,
+        queueMs: queueMs,
+      );
+      // A normal no-match or an already paused provider is not an incident.
+      if (status != 'failed' && status != 'unavailable') return;
+      if (const {
+        'empty_result',
+        'empty_sources',
+        'episode_identity_mismatch',
+        'session_deadline',
+        'catalog_only',
+        'local_streaming_proxy',
+      }.contains(reason)) {
+        return;
+      }
+      failedProviderIds.add(provider.id);
+      final existing = primaryFailure?['reason_code'];
+      if (existing == null ||
+          (const {'timeout', 'network'}.contains(existing) &&
+              !const {'timeout', 'network'}.contains(reason))) {
+        primaryFailure = webProviderSearchOutcomeDiagnosticDetails(
+          diagnosticSessionId,
+          status: status,
+          count: count,
+          stage: stage,
+          reason: reason,
+          elapsedMs: elapsedMs,
+          queueMs: queueMs,
+        );
+      }
+    }
+
     for (final addon in enabledAddons) {
       final provider = SeanimeJavascriptProvider(
         addon,
@@ -444,9 +617,8 @@ class WebStreamAggregator {
         continue;
       }
       availabilityFailures.add(failure);
-      _recordProviderSearchOutcome(
+      recordOutcome(
         provider,
-        diagnosticSessionId: diagnosticSessionId,
         status: failure.status.name,
         count: 0,
         stage: failure.stage ?? 'availability',
@@ -458,20 +630,115 @@ class WebStreamAggregator {
         blockedProviders++;
       }
     }
-    final addons = orderInstalledProvidersByHealth(searchable, health);
-    final providers =
-        addons
-            .map<WebStreamingProvider>(
-              (addon) => SeanimeJavascriptProvider(
-                addon,
-                preferredSubtitleLanguage: preferredSubtitleLanguage,
-                preferredAudio: preferredAudio,
-              ),
+    bool markNativeCapabilityUnavailable(WebStreamingProvider provider) {
+      if (provider is! AniyomiWebProvider) return false;
+      // Installed and discoverable does not mean playable. A verified APK's
+      // static local-server requirement is already known before dispatch.
+      final failure = provider.requiresLocalProxy
+          ? const AniyomiFailure(
+              'extension_local_proxy_required',
+              capabilityCode: 'local_streaming_proxy',
             )
-            .toList()
-          ..addAll(additionalProviders);
+          : _catalogOnlyNativeSources.contains(provider.capabilityIdentity)
+          ? const AniyomiFailure(
+              'unsupported_extension_capability',
+              capabilityCode: 'catalog_only',
+            )
+          : null;
+      if (failure != null) {
+        final reason = failure.capabilityCode!;
+        availabilityFailures.add(
+          WebProviderFailure(
+            providerId: provider.id,
+            providerName: provider.name,
+            stage: 'availability',
+            status: WebProviderFailureStatus.unavailable,
+            reason: reason,
+            message: seanimeProviderFailureMessage(
+              AniyomiWebProviderFailure.fromNative(
+                operation: 'videos',
+                failure: failure,
+              ),
+            ),
+          ),
+        );
+        blockedProviders++;
+        recordOutcome(
+          provider,
+          status: 'unavailable',
+          count: 0,
+          stage: 'availability',
+          reason: reason,
+        );
+        return true;
+      }
+      return false;
+    }
+
+    final searchableAdditional = <WebStreamingProvider>[
+      for (final provider in additionalProviders)
+        if (!markNativeCapabilityUnavailable(provider)) provider,
+    ];
+    final addons = orderInstalledProvidersByHealth(searchable, health);
+    final providers = <WebStreamingProvider>[
+      for (final addon in addons)
+        SeanimeJavascriptProvider(
+          addon,
+          preferredSubtitleLanguage: preferredSubtitleLanguage,
+          preferredAudio: preferredAudio,
+        ),
+      ...searchableAdditional,
+    ];
+    // Apply the cooldown across provider types. A backlog of failing web
+    // add-ons must not consume the search window before other sources start.
+    if (!retryTemporarilyDeprioritized) {
+      final paused = providers.where((provider) {
+        final id = provider.id.trim().toLowerCase();
+        return health[id]?.isQuarantined == true;
+      }).toSet();
+      providers.removeWhere(paused.contains);
+      providers.addAll(paused);
+    }
     final additionalProviderIdentities = Set<WebStreamingProvider>.identity()
       ..addAll(additionalProviders);
+    var acceptLateProviders = true;
+    Future<List<WebStreamingProvider>>? lateProviders;
+    if (shouldLoadAdditionalProviders && onlyProviderIds == null) {
+      final pending = settledAdditionalProvidersLoader?.call();
+      if (pending != null) {
+        final knownIds = <String>{
+          ...allInstalledAddons.map(
+            (addon) => addon.manifest.id.trim().toLowerCase(),
+          ),
+          ...additionalProviders.map(
+            (provider) => provider.id.trim().toLowerCase(),
+          ),
+        };
+        lateProviders = pending
+            .timeout(const Duration(seconds: 31))
+            .then<List<WebStreamingProvider>>((loaded) {
+              if (!acceptLateProviders || loaded.length > 128) {
+                return <WebStreamingProvider>[];
+              }
+              final searchableLate = <WebStreamingProvider>[];
+              for (final provider in loaded) {
+                if (provider is! AniyomiWebProvider ||
+                    provider.id.isEmpty ||
+                    !knownIds.add(provider.id.trim().toLowerCase())) {
+                  continue;
+                }
+                if (markNativeCapabilityUnavailable(provider)) {
+                  installedProviderCount++;
+                  enabledProviderCount++;
+                } else {
+                  searchableLate.add(provider);
+                }
+              }
+              return searchableLate;
+            }, onError: (Object _, StackTrace _) => <WebStreamingProvider>[]);
+      }
+    }
+    var searchableProviderCount = providers.length;
     _recordProviderSearchSummary(
       webProviderSearchSummaryDiagnosticDetails(
         phase: 'start',
@@ -496,18 +763,34 @@ class WebStreamAggregator {
     var lastAggregation = WebStreamAggregation(
       failures: List.unmodifiable(availabilityFailures),
     );
+    WebStreamAggregation? lastRuntimeAggregation;
+    int lastAvailabilityFailureCount = -1;
+    var successfulProviders = const <String>{};
     try {
       await for (final progress in aggregateWebStreamingProvidersIncrementally(
         providers,
         episode,
+        lateProviders: lateProviders,
         deadline: providerDeadline,
-        providerDeadlineSelector: (provider) =>
-            additionalProviderIdentities.contains(provider)
+        providerDeadlineSelector: (provider) => provider is AniyomiWebProvider
+            ? aniyomiDiscoveryRuntimeLimit + const Duration(seconds: 2)
+            : additionalProviderIdentities.contains(provider)
             ? defaultAdditionalWebProviderDeadline
             : providerDeadline,
         maxConcurrentProviders: maxConcurrentProviders,
         interactiveBudget: interactiveBudget,
-        backgroundBudget: backgroundBudget,
+        backgroundBudget:
+            lateProviders != null &&
+                backgroundBudget == defaultWebProviderBackgroundBudget
+            ? _multiWaveAniyomiBackgroundBudget
+            : webProviderBackgroundBudgetForNativeWave(
+                configuredBudget: backgroundBudget,
+                playableNativeProviders: searchableAdditional
+                    .whereType<AniyomiWebProvider>()
+                    .where((provider) => !provider.requiresLocalProxy)
+                    .length,
+                maxConcurrentProviders: maxConcurrentProviders,
+              ),
         cleanupBudget: cleanupBudget,
         onSuccess: (provider, streams) async {
           // Discovery proves the extension responded, but last-good affinity
@@ -515,15 +798,37 @@ class WebStreamAggregator {
           await _store.recordProviderHealthyResponse(provider.id);
         },
         onFailure: (provider, error, noMatch) async {
+          // Known compatibility exclusions are useful picker diagnostics,
+          // not newly broken providers or retry/quarantine incidents.
+          if (error is AniyomiWebProviderFailure &&
+              (error.catalogOnly || error.requiresLocalProxy)) {
+            if (error.catalogOnly && provider is AniyomiWebProvider) {
+              final identity = provider.capabilityIdentity;
+              if (identity != null) {
+                if (_catalogOnlyNativeSources.length >= 128) {
+                  _catalogOnlyNativeSources.remove(
+                    _catalogOnlyNativeSources.first,
+                  );
+                }
+                _catalogOnlyNativeSources.add(identity);
+              }
+            }
+            return;
+          }
           final details = seanimeProviderFailureDetails(error);
           final identityNoMatch = error is _EpisodeIdentityNoMatch;
           final stage = identityNoMatch
               ? 'episode_lookup'
-              : details?.stage ?? 'runtime';
+              : details?.stage ??
+                    (error is HttpAddonFailure ? error.stage : 'runtime');
           final reason = identityNoMatch
               ? 'episode_identity_mismatch'
               : details?.reason ??
-                    (error is TimeoutException ? 'timeout' : 'provider_error');
+                    (error is HttpAddonFailure
+                        ? error.reason
+                        : error is TimeoutException
+                        ? 'timeout'
+                        : 'provider_error');
           if (noMatch) {
             await _store.recordProviderHealthyResponse(provider.id);
           } else {
@@ -533,13 +838,15 @@ class WebStreamAggregator {
               healthMessage,
               stage: stage,
               reason: reason,
+              // Keep individual failures in provider health. Only a search
+              // that leaves the viewer without streams needs an incident.
+              reportIncident: false,
             );
           }
         },
         onOutcome: (provider, outcome) {
-          _recordProviderSearchOutcome(
+          recordOutcome(
             provider,
-            diagnosticSessionId: diagnosticSessionId,
             status: outcome.status,
             count: outcome.resultCount,
             stage: outcome.stage,
@@ -549,57 +856,80 @@ class WebStreamAggregator {
           );
         },
       )) {
-        final providersWithRuntimeFailure = {
-          for (final failure in progress.aggregation.failures)
-            if (failure.providerId case final id?) id.trim().toLowerCase(),
-        };
-        final providersWithRuntimeSuccess = progress.aggregation.streams
-            .map(webStreamProviderIdentity)
-            .toSet();
-        final aggregation = mergeWebProviderOutcomes([
-          (streams: progress.aggregation.streams, failure: null),
-          for (final failure in [
-            ...availabilityFailures.where((failure) {
-              final providerId = failure.providerId?.trim().toLowerCase();
-              if (providerId == null) return true;
-              if (failure.status == WebProviderFailureStatus.paused) {
-                return !providersWithRuntimeFailure.contains(providerId) &&
-                    !providersWithRuntimeSuccess.contains(providerId);
-              }
-              return failure.status != WebProviderFailureStatus.advisory ||
-                  !providersWithRuntimeFailure.contains(providerId);
-            }),
-            ...progress.aggregation.failures,
-          ])
-            (streams: const <WebStreamResult>[], failure: failure),
-        ]);
+        final addedProviders =
+            progress.totalProviders - searchableProviderCount;
+        if (addedProviders > 0) {
+          searchableProviderCount = progress.totalProviders;
+          installedProviderCount += addedProviders;
+          enabledProviderCount += addedProviders;
+        }
+        final runtimeAggregation = progress.aggregation;
+        if (!identical(runtimeAggregation, lastRuntimeAggregation) ||
+            lastAvailabilityFailureCount != availabilityFailures.length) {
+          lastAvailabilityFailureCount = availabilityFailures.length;
+          if (!identical(
+            runtimeAggregation.streams,
+            lastRuntimeAggregation?.streams,
+          )) {
+            successfulProviders = runtimeAggregation.streams
+                .map(webStreamProviderIdentity)
+                .toSet();
+          }
+          lastRuntimeAggregation = runtimeAggregation;
+          final failedProviders = {
+            for (final failure in runtimeAggregation.failures)
+              if (failure.providerId case final id?) id.trim().toLowerCase(),
+          };
+          // Results are already deduplicated and ordered. Adding repository
+          // notices doesn't change those results or require hashing them again.
+          final failures = [
+            for (final failure in availabilityFailures)
+              if (switch ((
+                failure.providerId?.trim().toLowerCase(),
+                failure.status,
+              )) {
+                (final String id, WebProviderFailureStatus.paused) =>
+                  !failedProviders.contains(id) &&
+                      !successfulProviders.contains(id),
+                (final String id, WebProviderFailureStatus.advisory) =>
+                  !failedProviders.contains(id),
+                _ => true,
+              })
+                failure,
+            ...runtimeAggregation.failures,
+          ]..sort(_compareWebProviderFailures);
+          lastAggregation = WebStreamAggregation(
+            streams: runtimeAggregation.streams,
+            failures: failures,
+          );
+        }
+        final aggregation = lastAggregation;
         final completedProviders =
             progress.completedProviders + blockedProviders;
-        final isComplete = completedProviders >= enabledProviderCount;
-        final returnedProviders = aggregation.streams
-            .map(webStreamProviderIdentity)
-            .toSet()
-            .length;
+        final isComplete =
+            !progress.awaitingProviders &&
+            completedProviders >= enabledProviderCount;
         final shouldRecordProgress =
             !isComplete &&
             (!recordedInitialProgress ||
                 completedProviders - lastProgressMilestone >= 4);
         if (shouldRecordProgress || isComplete) {
           final phase = isComplete ? 'final' : 'progress';
+          final reasonCounts = webProviderFailureReasonCounts(
+            aggregation.failures,
+          );
           _recordProviderSearchSummary(
             webProviderSearchSummaryDiagnosticDetails(
               phase: phase,
               diagnosticSessionId: diagnosticSessionId,
               installedProviders: installedProviderCount,
               enabledProviders: enabledProviderCount,
-              searchableProviders: providers.length,
+              searchableProviders: searchableProviderCount,
               blockedProviders: blockedProviders,
               completedProviders: completedProviders,
-              returnedProviders: returnedProviders,
+              returnedProviders: successfulProviders.length,
               returnedResults: aggregation.streams.length,
-              failureReasonCounts: webProviderFailureReasonCounts(
-                aggregation.failures,
-              ),
+              failureReasonCounts: reasonCounts,
               elapsedMs: searchStopwatch.elapsedMilliseconds,
               activeProviders: progress.activeProviders,
               queuedProviders: progress.queuedProviders,
@@ -610,11 +940,35 @@ class WebStreamAggregator {
             recordedInitialProgress = true;
             lastProgressMilestone = completedProviders;
           } else {
+            if (primaryFailure case final failure?
+                when !terminalSummaryRecorded &&
+                    !hasOtherStreams &&
+                    aggregation.streams.isEmpty) {
+              publishDiagnosticIncident(
+                DiagnosticIncident(
+                  component: 'provider-search',
+                  severity: 'warning',
+                  message:
+                      'Web provider search failed without returning streams: '
+                      'stage=${failure['stage']} reason=${failure['reason_code']}',
+                  context: {
+                    ...failure,
+                    'failed_count': failedProviderIds.length.clamp(0, 9999),
+                    'state': const [
+                      {'kind': 'returned_results', 'count': 0},
+                    ],
+                    'reason': [
+                      for (final entry in reasonCounts.entries)
+                        {'reason_code': entry.key, 'count': entry.value},
+                    ],
+                  },
+                ),
+              );
+            }
             terminalSummaryRecorded = true;
           }
         }
         lastCompletedProviders = completedProviders;
-        lastAggregation = aggregation;
         yield WebStreamSearchProgress(
           aggregation: aggregation,
           completedProviders: completedProviders,
@@ -625,6 +979,7 @@ class WebStreamAggregator {
           activeProviders: progress.activeProviders,
           queuedProviders: progress.queuedProviders,
           elapsed: searchStopwatch.elapsed,
+          awaitingProviders: progress.awaitingProviders,
         );
       }
     } catch (_) {
@@ -635,13 +990,10 @@ class WebStreamAggregator {
           diagnosticSessionId: diagnosticSessionId,
           installedProviders: installedProviderCount,
           enabledProviders: enabledProviderCount,
-          searchableProviders: providers.length,
+          searchableProviders: searchableProviderCount,
           blockedProviders: blockedProviders,
           completedProviders: lastCompletedProviders,
-          returnedProviders: lastAggregation.streams
-              .map(webStreamProviderIdentity)
-              .toSet()
-              .length,
+          returnedProviders: successfulProviders.length,
           returnedResults: lastAggregation.streams.length,
           failureReasonCounts: webProviderFailureReasonCounts(
             lastAggregation.failures,
@@ -653,6 +1005,7 @@ class WebStreamAggregator {
       );
       rethrow;
     } finally {
+      acceptLateProviders = false;
       if (!terminalSummaryRecorded) {
         _recordProviderSearchSummary(
           webProviderSearchSummaryDiagnosticDetails(
@@ -660,13 +1013,10 @@ class WebStreamAggregator {
             diagnosticSessionId: diagnosticSessionId,
             installedProviders: installedProviderCount,
             enabledProviders: enabledProviderCount,
-            searchableProviders: providers.length,
+            searchableProviders: searchableProviderCount,
             blockedProviders: blockedProviders,
             completedProviders: lastCompletedProviders,
-            returnedProviders: lastAggregation.streams
-                .map(webStreamProviderIdentity)
-                .toSet()
-                .length,
+            returnedProviders: successfulProviders.length,
             returnedResults: lastAggregation.streams.length,
             failureReasonCounts: webProviderFailureReasonCounts(
               lastAggregation.failures,
@@ -734,23 +1084,32 @@ class WebStreamAggregator {
     int? queueMs,
   }) async {
     try {
+      final message = webProviderSearchDiagnosticMessage(
+        provider,
+        status: status,
+        count: count,
+        stage: stage,
+        reason: reason,
+      );
+      final details = webProviderSearchOutcomeDiagnosticDetails(
+        diagnosticSessionId,
+        elapsedMs: elapsedMs,
+        queueMs: queueMs,
+        stage: stage,
+        reason: reason,
+        status: status,
+        count: count,
+      );
+      // Keep the detailed evidence locally; the terminal summary is the
+      // only automatic report for this search.
       await _store.database.recordDiagnosticEvent(
         category: 'provider-search',
+        reportIncident: false,
         severity: status == 'failed' || status == 'unavailable'
             ? 'warning'
             : 'info',
-        message: webProviderSearchDiagnosticMessage(
-          provider,
-          status: status,
-          count: count,
-          stage: stage,
-          reason: reason,
-        ),
-        details: webProviderSearchOutcomeDiagnosticDetails(
-          diagnosticSessionId,
-          elapsedMs: elapsedMs,
-          queueMs: queueMs,
-        ),
+        message: message,
+        details: details,
       );
     } catch (_) {
       // Diagnostics are best-effort and must never affect provider discovery.
@@ -1157,10 +1516,49 @@ Map<String, Object?> webProviderSearchOutcomeDiagnosticDetails(
   String diagnosticSessionId, {
   int? elapsedMs,
   int? queueMs,
+  String? stage,
+  String? reason,
+  String? status,
+  int? count,
 }) => {
   'session_id': _safeWebProviderDiagnosticSessionId(diagnosticSessionId),
   if (elapsedMs != null) 'elapsed_ms': elapsedMs.clamp(0, 3600000),
   if (queueMs != null) 'queue_ms': queueMs.clamp(0, 3600000),
+  if (stage != null)
+    'stage':
+        const {
+          'availability',
+          'search',
+          'title_matching',
+          'episode_lookup',
+          'server_lookup',
+          'stream_extraction',
+          'runtime',
+          'complete',
+        }.contains(stage)
+        ? stage
+        : 'unknown',
+  if (reason != null)
+    'reason_code': reason == 'streams_returned'
+        ? reason
+        : _safeWebProviderFailureReason(reason),
+  if (status != null)
+    'status':
+        const {
+          'failed',
+          'unavailable',
+          'paused',
+          'success',
+          'noMatch',
+          'advisory',
+          'empty',
+          'canceled',
+        }.contains(status)
+        ? status
+        : 'unknown',
+  if (count != null) 'count': count.clamp(0, 9999),
+  if (reason != null && RegExp(r'^http_[1-5][0-9]{2}$').hasMatch(reason))
+    'http_status': int.parse(reason.substring(5)),
 };
 
 String _safeWebProviderDiagnosticSessionId(String value) =>
@@ -1200,6 +1598,8 @@ String _safeWebProviderFailureReason(String value) {
         'episode_identity_mismatch',
         'health_quarantine',
         'incompatible_runtime',
+        'catalog_only',
+        'local_streaming_proxy',
         'reported_broken',
         'deprecated',
         'unavailable',
@@ -1239,6 +1639,9 @@ String webProviderSearchDiagnosticMessage(
 
 String _webProviderDiagnosticIdentity(String raw) {
   final value = raw.trim();
+  if (RegExp(r'^http-addon:[a-f0-9]{64}$').hasMatch(value)) {
+    return 'http_stream_addon'; // Never include a personal manifest fingerprint.
+  }
   // Colons make the explicit-report sanitizer correctly treat arbitrary text
   // as a possible URI. Native source IDs have one fixed, non-URL grammar, so
   // encode only that trusted shape without colons and retain the source-level
@@ -1305,6 +1708,7 @@ typedef WebProviderDeadlineSelector =
 Stream<WebStreamSearchProgress> aggregateWebStreamingProvidersIncrementally(
   List<WebStreamingProvider> providers,
   EpisodeReference episode, {
+  Future<List<WebStreamingProvider>>? lateProviders,
   Duration deadline = defaultWebProviderDeadline,
   WebProviderDeadlineSelector? providerDeadlineSelector,
   int maxConcurrentProviders = defaultMaxConcurrentWebProviders,
@@ -1315,7 +1719,7 @@ Stream<WebStreamSearchProgress> aggregateWebStreamingProvidersIncrementally(
   WebProviderFailureCallback? onFailure,
   WebProviderOutcomeCallback? onOutcome,
 }) {
-  final available = List<WebStreamingProvider>.unmodifiable(providers);
+  final available = List<WebStreamingProvider>.of(providers);
   final cancellation = WebProviderCancellation();
   late final StreamController<WebStreamSearchProgress> controller;
   final workersSettled = Completer<void>();
@@ -1325,12 +1729,13 @@ Stream<WebStreamSearchProgress> aggregateWebStreamingProvidersIncrementally(
   Future<void> run() async {
     Timer? interactiveTimer;
     Timer? backgroundTimer;
-    StreamController<_IndexedWebProviderTaskEvent>? taskEvents;
-    StreamIterator<_IndexedWebProviderTaskEvent>? taskEventIterator;
+    StreamController<Object>? taskEvents;
+    StreamIterator<Object>? taskEventIterator;
+    var awaitingProviders = lateProviders != null;
     final searchClock = Stopwatch()..start();
     var backgroundDeadlineReached = backgroundBudget <= Duration.zero;
     try {
-      if (available.isEmpty) {
+      if (available.isEmpty && !awaitingProviders) {
         if (!listenerCancelled) {
           controller.add(
             WebStreamSearchProgress(
@@ -1342,24 +1747,20 @@ Stream<WebStreamSearchProgress> aggregateWebStreamingProvidersIncrementally(
         return;
       }
 
-      final concurrency = maxConcurrentProviders.clamp(1, available.length);
+      final concurrency = math.max(1, maxConcurrentProviders);
       final active = <int, _WebProviderTask>{};
       final completedIndexes = <int>{};
-      final outcomes = <_WebProviderOutcome>[];
+      final outcomes = _WebProviderOutcomeAccumulator();
       var nextIndex = 0;
       var foregroundComplete = interactiveBudget <= Duration.zero;
-      taskEvents = StreamController<_IndexedWebProviderTaskEvent>();
+      taskEvents = StreamController<Object>();
       taskEventIterator = StreamIterator(taskEvents.stream);
 
       void emitProgress() {
         if (listenerCancelled || controller.isClosed) return;
         controller.add(
           WebStreamSearchProgress(
-            aggregation: mergeWebProviderOutcomes(
-              outcomes
-                  .map((item) => (streams: item.streams, failure: item.failure))
-                  .toList(growable: false),
-            ),
+            aggregation: outcomes.snapshot(),
             completedProviders: completedIndexes.length,
             totalProviders: available.length,
             pendingProviderNames: _pendingWebProviderNames(
@@ -1375,14 +1776,30 @@ Stream<WebStreamSearchProgress> aggregateWebStreamingProvidersIncrementally(
               available.length,
             ),
             elapsed: searchClock.elapsed,
+            awaitingProviders: awaitingProviders,
           ),
         );
       }
 
-      void dispatchTaskEvent(_IndexedWebProviderTaskEvent event) {
+      void dispatchTaskEvent(Object event) {
         final events = taskEvents;
         if (events == null || events.isClosed) return;
         events.add(event);
+      }
+
+      if (lateProviders != null) {
+        unawaited(
+          lateProviders.then<void>(
+            dispatchTaskEvent,
+            onError: (Object _, StackTrace _) =>
+                dispatchTaskEvent(const <WebStreamingProvider>[]),
+          ),
+        );
+        cancellation.addListener(() {
+          if (awaitingProviders) {
+            dispatchTaskEvent(const <WebStreamingProvider>[]);
+          }
+        });
       }
 
       void fillWorkers() {
@@ -1428,12 +1845,13 @@ Stream<WebStreamSearchProgress> aggregateWebStreamingProvidersIncrementally(
 
       void completeAtBackgroundDeadline() {
         if (!backgroundDeadlineReached || listenerCancelled) return;
+        awaitingProviders = false;
         for (var index = 0; index < available.length; index++) {
           if (!completedIndexes.add(index)) continue;
           final outcome = _webProviderBackgroundDeadlineOutcome(
             available[index],
           );
-          outcomes.add(outcome);
+          outcomes.add(outcome.streams, outcome.failure);
           final task = active[index];
           final queuedFor = task?.queuedFor ?? searchClock.elapsed;
           final elapsed = task == null
@@ -1479,26 +1897,47 @@ Stream<WebStreamSearchProgress> aggregateWebStreamingProvidersIncrementally(
         });
       }
 
-      while (active.isNotEmpty) {
+      while (active.isNotEmpty || awaitingProviders) {
         if (!await taskEventIterator.moveNext()) break;
         final event = taskEventIterator.current;
         var shouldEmitProgress = false;
+        if (event is List<WebStreamingProvider>) {
+          if (!awaitingProviders) continue;
+          awaitingProviders = false;
+          if (!listenerCancelled &&
+              !backgroundDeadlineReached &&
+              !cancellation.isCancelled) {
+            final identities = available
+                .map((provider) => provider.id.trim().toLowerCase())
+                .toSet();
+            for (final provider in event.take(128)) {
+              if (provider.id.trim().isNotEmpty &&
+                  identities.add(provider.id.trim().toLowerCase())) {
+                available.add(provider);
+              }
+            }
+            fillWorkers();
+            shouldEmitProgress = true;
+          }
+        } else if (event is _IndexedWebProviderTaskEvent) {
+          if (!listenerCancelled &&
+              !backgroundDeadlineReached &&
+              !event.outcome.cancelled &&
+              completedIndexes.add(event.index)) {
+            outcomes.add(event.outcome.streams, event.outcome.failure);
+            shouldEmitProgress = true;
+          }
+          if (event.settled) {
+            active.remove(event.index);
+            final queuedBeforeFill = nextIndex;
+            fillWorkers();
+            shouldEmitProgress =
+                shouldEmitProgress || nextIndex != queuedBeforeFill;
+          }
+        }
         if (!listenerCancelled &&
             !backgroundDeadlineReached &&
-            !event.outcome.cancelled &&
-            completedIndexes.add(event.index)) {
-          outcomes.add(event.outcome);
-          shouldEmitProgress = true;
-        }
-        if (event.settled) {
-          active.remove(event.index);
-          final queuedBeforeFill = nextIndex;
-          fillWorkers();
-          shouldEmitProgress =
-              shouldEmitProgress || nextIndex != queuedBeforeFill;
-        }
-        if (!listenerCancelled &&
-            !backgroundDeadlineReached &&
+            !awaitingProviders &&
             active.isEmpty &&
             nextIndex >= available.length) {
           shouldEmitProgress = shouldEmitProgress || !foregroundComplete;
@@ -1773,14 +2212,27 @@ Future<_WebProviderOutcome> _resolveWebProviderOutcome(
         : error;
     final details = seanimeProviderFailureDetails(failureError);
     final failureStage =
-        details?.stage ?? (failureError is TimeoutException ? 'runtime' : null);
+        details?.stage ??
+        (failureError is HttpAddonFailure
+            ? failureError.stage
+            : failureError is TimeoutException
+            ? 'runtime'
+            : null);
     final failureReason =
         details?.reason ??
+        (failureError is HttpAddonFailure ? failureError.reason : null) ??
         (failureError is TimeoutException ? 'timeout' : null);
     // Only search/title/episode/server lookup empties are neutral no-matches.
     // Extraction-stage empties mean a selected episode failed to produce a
     // playable stream and must remain actionable provider failures.
     final noMatch = isSeanimeProviderNoMatch(failureError);
+    final capabilityReason = failureError is AniyomiWebProviderFailure
+        ? failureError.requiresLocalProxy
+              ? 'local_streaming_proxy'
+              : failureError.catalogOnly
+              ? 'catalog_only'
+              : null
+        : null;
     final seanime = provider is SeanimeJavascriptProvider ? provider : null;
     _invokeWebProviderFailure(onFailure, provider, failureError, noMatch);
     return finish(
@@ -1792,11 +2244,13 @@ Future<_WebProviderOutcome> _resolveWebProviderOutcome(
           providerVersion: seanime?.version,
           repositoryHost: seanime?.repositoryHost,
           executableHost: seanime?.executableHost,
-          status: noMatch
+          status: capabilityReason != null
+              ? WebProviderFailureStatus.unavailable
+              : noMatch
               ? WebProviderFailureStatus.noMatch
               : WebProviderFailureStatus.failed,
           stage: failureStage,
-          reason: failureReason,
+          reason: capabilityReason ?? failureReason,
           message: noMatch
               ? 'No matching title or episode from this provider.'
               : failureError is TimeoutException
@@ -1885,21 +2339,12 @@ class _EpisodeIdentityNoMatch implements Exception {
 bool _webStreamMatchesRequestedEpisode(
   WebStreamResult stream,
   EpisodeReference episode,
-) {
-  final explicit = assessExplicitProviderEpisodeIdentity(
-    episode: episode,
-    episodeNumber: stream.matchedEpisodeNumber,
-    seasonNumber: stream.matchedSeasonNumber,
-    seriesTitle: stream.matchedSeriesTitle,
-  );
-  if (explicit.isMatch) return true;
-  if (explicit.isMismatch) return false;
-  return !assessEpisodeIdentityLabel(
-    label: stream.title,
-    requestedEpisode: episode.episode,
-    requestedSeason: catalogSeasonNumber(episode),
-  ).isMismatch;
-}
+) => !assessEpisodeCandidate(
+  episode: episode,
+  label: stream.title,
+  identity: stream.episodeIdentity,
+  fileNameHint: stream.episodeFileNameHint,
+).isMismatch;
 
 Set<String> _normalizedWebProviderIds(Iterable<String> providerIds) =>
     providerIds
@@ -1946,24 +2391,40 @@ WebStreamAggregation mergeRetriedWebProviderAggregation({
 WebStreamAggregation mergeWebProviderOutcomes(
   List<({List<WebStreamResult> streams, WebProviderFailure? failure})> outcomes,
 ) {
-  final unique = <String, WebStreamResult>{};
-  final failures = <WebProviderFailure>[];
+  final accumulator = _WebProviderOutcomeAccumulator();
   for (final outcome in outcomes) {
-    if (outcome.failure != null) failures.add(outcome.failure!);
-    for (final stream in outcome.streams) {
+    accumulator.add(outcome.streams, outcome.failure);
+  }
+  return accumulator.snapshot();
+}
+
+class _WebProviderOutcomeAccumulator {
+  final _unique = <String, WebStreamResult>{};
+  final _failures = <WebProviderFailure>[];
+  var _snapshot = const WebStreamAggregation();
+  var _streamsChanged = false;
+  var _failuresChanged = false;
+
+  void add(List<WebStreamResult> streams, WebProviderFailure? failure) {
+    if (failure != null) {
+      _failures.add(failure);
+      _failuresChanged = true;
+    }
+    if (streams.isNotEmpty) _streamsChanged = true;
+    for (final stream in streams) {
       // Different providers may intentionally return the same CDN URI with
       // different headers, subtitles, or server identity. Deduplicate only
       // within one provider so provider B is not erased before fair ordering.
       final key = webStreamPlaybackVariantKey(stream);
-      final existing = unique[key];
+      final existing = _unique[key];
       if (existing == null) {
-        unique[key] = stream;
+        _unique[key] = stream;
         continue;
       }
       final winner = _compareDuplicateWebStream(stream, existing) < 0
           ? stream
           : existing;
-      unique[key] = winner.withAudioMetadata(
+      _unique[key] = winner.withAudioMetadata(
         capability: winner.effectiveAudioCapability,
         languages: <String>{
           ...existing.audioLanguages,
@@ -1972,18 +2433,35 @@ WebStreamAggregation mergeWebProviderOutcomes(
       );
     }
   }
-  final streams = _providerFairWebStreamOrder(unique.values);
-  failures.sort((a, b) {
-    final severity = _webProviderFailureSeverity(
-      a.status,
-    ).compareTo(_webProviderFailureSeverity(b.status));
-    if (severity != 0) return severity;
-    final provider = _compareWebText(a.providerName, b.providerName);
-    if (provider != 0) return provider;
-    final id = _compareWebText(a.providerId ?? '', b.providerId ?? '');
-    return id != 0 ? id : _compareWebText(a.message, b.message);
-  });
-  return WebStreamAggregation(streams: streams, failures: failures);
+
+  WebStreamAggregation snapshot() {
+    if (!_streamsChanged && !_failuresChanged) return _snapshot;
+    _snapshot = WebStreamAggregation(
+      streams: _streamsChanged
+          ? List.unmodifiable(_providerFairWebStreamOrder(_unique.values))
+          : _snapshot.streams,
+      failures: _failuresChanged
+          ? List.unmodifiable(
+              <WebProviderFailure>[..._failures]
+                ..sort(_compareWebProviderFailures),
+            )
+          : _snapshot.failures,
+    );
+    _streamsChanged = false;
+    _failuresChanged = false;
+    return _snapshot;
+  }
+}
+
+int _compareWebProviderFailures(WebProviderFailure a, WebProviderFailure b) {
+  final severity = _webProviderFailureSeverity(
+    a.status,
+  ).compareTo(_webProviderFailureSeverity(b.status));
+  if (severity != 0) return severity;
+  final provider = _compareWebText(a.providerName, b.providerName);
+  if (provider != 0) return provider;
+  final id = _compareWebText(a.providerId ?? '', b.providerId ?? '');
+  return id != 0 ? id : _compareWebText(a.message, b.message);
 }
 
 int _webProviderFailureSeverity(WebProviderFailureStatus status) =>

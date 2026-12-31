@@ -1,15 +1,24 @@
+import 'package:anime_tv/core/widgets/teto_dialog.dart';
+import 'package:anime_tv/core/widgets/teto_blur_scope.dart';
 import 'dart:async';
+import 'dart:ui';
 
 import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
 import 'package:anime_tv/core/preferences/title_language_preference.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/widgets/teto_back_button.dart';
+import 'package:anime_tv/core/widgets/teto_artwork_scrim.dart';
+import 'package:anime_tv/core/widgets/teto_browse_status.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
+import 'package:anime_tv/core/theme/teto_ui_tokens.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/core/widgets/network_artwork.dart';
 import 'package:anime_tv/core/widgets/poster_metadata_overlay.dart';
-import 'package:anime_tv/core/widgets/tv_text_input.dart';
+import 'package:anime_tv/core/widgets/teto_switch_indicator.dart';
 import 'package:anime_tv/core/storage/storage_providers.dart';
 import 'package:anime_tv/features/catalog/application/catalog_providers.dart';
+import 'package:anime_tv/features/catalog/domain/catalog_availability_exception.dart';
 import 'package:anime_tv/features/catalog/application/filler_episode_providers.dart';
 import 'package:anime_tv/features/catalog/domain/anime_franchise_context.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
@@ -18,6 +27,7 @@ import 'package:anime_tv/features/catalog/domain/episode_airing_availability.dar
 import 'package:anime_tv/features/catalog/domain/filler_episode_lookup.dart';
 import 'package:anime_tv/features/catalog/presentation/anime_title_logo_view.dart';
 import 'package:anime_tv/features/catalog/presentation/episode_browser_dialog.dart';
+import 'package:anime_tv/features/catalog/presentation/episode_panel_icon.dart';
 import 'package:anime_tv/features/catalog/presentation/localized_anime_description.dart';
 import 'package:anime_tv/features/catalog/presentation/localized_episode_airing.dart';
 import 'package:anime_tv/features/downloads/application/season_download_controller.dart';
@@ -32,6 +42,7 @@ import 'package:anime_tv/features/streaming/application/episode_discovery_prefet
 import 'package:anime_tv/features/streaming/application/user_torrent_sources_controller.dart';
 import 'package:anime_tv/features/streaming/domain/stream_resolver.dart';
 import 'package:anime_tv/features/tracking/application/tracking_home_provider.dart';
+import 'package:anime_tv/features/home/application/tracker_watching_shelf_provider.dart';
 import 'package:anime_tv/features/tracking/presentation/catalog_tracking_action.dart';
 import 'package:anime_tv/features/watch_together/application/watch_party_controller.dart';
 import 'package:anime_tv/features/watch_together/application/watch_party_public_identity_provider.dart';
@@ -58,35 +69,85 @@ int effectiveCompletedEpisodeProgress({
 }
 
 class AnimeDetailsScreen extends ConsumerWidget {
-  const AnimeDetailsScreen({required this.animeId, super.key});
+  const AnimeDetailsScreen({
+    required this.animeId,
+    this.trackerProgress,
+    super.key,
+  });
 
   final int animeId;
+
+  /// Explicit My List resume. Local playback must not override this selection.
+  final int? trackerProgress;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final details = ref.watch(animeDetailsProvider(animeId));
     return Scaffold(
       body: details.when(
-        loading: () => Center(
-          child: CircularProgressIndicator(
-            color: context.appPalette.secondaryAccent,
+        loading: () => const _DetailsRouteBackScope(child: TetoBrowseLoading()),
+        error: (error, _) => _DetailsRouteBackScope(
+          child: _DetailsError(
+            message: error is AnimeDetailsUnavailableException
+                ? AnimeDetailsUnavailableException.message
+                : 'The catalog could not be reached. Please try again.',
+            onBack: () => _returnFromDetails(context),
+            onRetry: () => ref.invalidate(animeDetailsProvider(animeId)),
           ),
         ),
-        error: (error, _) => _DetailsError(
-          message: error.toString(),
-          onBack: context.pop,
-          onRetry: () => ref.invalidate(animeDetailsProvider(animeId)),
-        ),
-        data: (anime) => _DetailsContent(anime: anime),
+        data: (anime) =>
+            _DetailsContent(anime: anime, trackerProgress: trackerProgress),
       ),
     );
   }
 }
 
+void _returnFromDetails(BuildContext context) {
+  // A party follower can replace the original page stack. Once the released
+  // player returns here, details may be the initial route rather than a push.
+  // Also ignore stale Back actions from a page now covered by a dialog/route.
+  if (!context.mounted || ModalRoute.of(context)?.isCurrent != true) return;
+  final router = GoRouter.maybeOf(context);
+  if (router != null) {
+    if (router.canPop()) {
+      router.pop();
+    } else {
+      router.go('/');
+    }
+    return;
+  }
+  final navigator = Navigator.of(context);
+  if (navigator.canPop()) navigator.pop();
+}
+
+class _DetailsRouteBackScope extends StatelessWidget {
+  const _DetailsRouteBackScope({required this.child, this.onInterceptedBack});
+
+  final Widget child;
+  final VoidCallback? onInterceptedBack;
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+    canPop:
+        onInterceptedBack == null &&
+        (GoRouter.maybeOf(context)?.canPop() ?? true),
+    onPopInvokedWithResult: (didPop, _) {
+      if (didPop || ModalRoute.of(context)?.isCurrent != true) return;
+      if (onInterceptedBack case final onBack?) {
+        onBack();
+      } else {
+        _returnFromDetails(context);
+      }
+    },
+    child: child,
+  );
+}
+
 class _DetailsContent extends ConsumerStatefulWidget {
-  const _DetailsContent({required this.anime});
+  const _DetailsContent({required this.anime, this.trackerProgress});
 
   final AnimeSummary anime;
+  final int? trackerProgress;
 
   @override
   ConsumerState<_DetailsContent> createState() => _DetailsContentState();
@@ -106,26 +167,66 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
   bool _episodeBrowserOpen = false;
   FocusNode? _episodeBrowserRestoreFocusNode;
   Future<Map<int, CatalogEpisodeMetadata>>? _episodeBrowserMetadataFuture;
+  final GlobalKey _episodeActionsPanelKey = GlobalKey();
   final FocusNode _watchPartyFocusNode = FocusNode(
     debugLabel: 'episode.watch-together',
   );
   final FocusNode _skipFillerFocusNode = FocusNode(
     debugLabel: 'episode.skip-filler',
   );
-  final FocusNode _previousEpisodeFocusNode = FocusNode(
-    debugLabel: 'episode.previous',
-  );
-  final FocusNode _nextEpisodeFocusNode = FocusNode(debugLabel: 'episode.next');
-  final FocusNode _episodePickerFocusNode = FocusNode(
-    debugLabel: 'episode.manual-picker',
+  final FocusNode _browseEpisodesFocusNode = FocusNode(
+    debugLabel: 'episode.browse',
   );
   final FocusNode _backFocusNode = FocusNode(debugLabel: 'anime-details.back');
   Timer? _prefetchDebounce;
   EpisodeDiscoveryPrefetchHandle? _activePrefetch;
   Future<void> _prefetchCancellation = Future<void>.value();
   int _prefetchGeneration = 0;
+  WatchPartySession? _previewRoom;
+  WatchPartyMedia? _previewMedia;
+  bool _previewScheduled = false;
 
   AnimeSummary get anime => widget.anime;
+
+  void _scheduleWatchPartyPreview(WatchPartyState party) {
+    // Depending on the current route also rebuilds this page when Back reveals
+    // it again. Hidden details pages must never overwrite the visible show.
+    if (ModalRoute.of(context)?.isCurrent == false || !party.isHost) {
+      _previewRoom = null;
+      _previewMedia = null;
+      return;
+    }
+    final preview = WatchPartyMedia(
+      kind: 'anilist',
+      title: anime.title,
+      anilistId: anime.id,
+      titleEnglish: anime.titleEnglish,
+      titleRomaji: anime.titleRomaji,
+      titleNative: anime.titleNative,
+      coverUrl: anime.coverImageUrl,
+      year: anime.seasonYear ?? anime.startDate?.year,
+      format: anime.format,
+    ).asCatalogPreview();
+    if (preview == null ||
+        _previewScheduled ||
+        (_previewRoom == party.session &&
+            _previewMedia == preview &&
+            party.browsingMedia == preview)) {
+      return;
+    }
+    _previewScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _previewScheduled = false;
+      if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
+      final current = ref.read(watchPartyControllerProvider);
+      if (!current.isHost || current.session != party.session) return;
+      _previewRoom = current.session;
+      _previewMedia = preview;
+      unawaited(
+        ref.read(watchPartyControllerProvider.notifier).previewShow(preview),
+      );
+    });
+  }
 
   @override
   void dispose() {
@@ -134,9 +235,7 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
     _cancelActivePrefetch();
     _watchPartyFocusNode.dispose();
     _skipFillerFocusNode.dispose();
-    _previousEpisodeFocusNode.dispose();
-    _nextEpisodeFocusNode.dispose();
-    _episodePickerFocusNode.dispose();
+    _browseEpisodesFocusNode.dispose();
     _backFocusNode.dispose();
     super.dispose();
   }
@@ -193,6 +292,7 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
       );
     });
     final watchParty = ref.watch(watchPartyControllerProvider);
+    _scheduleWatchPartyPreview(watchParty);
     ref
         .read(watchPartyClientProvider)
         .setPublicIdentity(ref.watch(watchPartyPublicIdentityProvider));
@@ -213,13 +313,31 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
         linkedProgress != null && linkedProgress > shelfProgress
         ? linkedProgress
         : shelfProgress;
-    final progress = effectiveCompletedEpisodeProgress(
-      trackedProgress: trackedProgress,
-      localEpisode: localPlayback?.episode,
-      localCompleted: localPlayback?.completed == true,
-    );
+    // Keep an explicitly chosen My List resume independent of local history,
+    // but let tracker sync advance it while this Details route stays mounted.
+    final watchingEntry = widget.trackerProgress == null
+        ? null
+        : ref
+              .watch(trackerWatchingShelfProvider)
+              .valueOrNull
+              ?.where(
+                (entry) =>
+                    entry.anilistId == anime.id ||
+                    (anime.idMal != null && entry.malId == anime.idMal),
+              )
+              .firstOrNull;
+    final progress =
+        (widget.trackerProgress == null
+            ? null
+            : watchingEntry?.completedEpisodes ?? widget.trackerProgress) ??
+        effectiveCompletedEpisodeProgress(
+          trackedProgress: trackedProgress,
+          localEpisode: localPlayback?.episode,
+          localCompleted: localPlayback?.completed == true,
+        );
 
     final localResume =
+        widget.trackerProgress == null &&
         localPlayback != null &&
         !localPlayback.completed &&
         localPlayback.position > const Duration(seconds: 15) &&
@@ -239,7 +357,13 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
           knownEpisodes,
         );
     final releaseCheckAt = DateTime.now();
-    final statusText = _animeDetailsStatusText(context, anime, releaseCheckAt);
+    final posterAiringStatus = animeAiringStatusLabel(anime.status);
+    final hasFinishedAiring = posterAiringStatus == 'FINISHED';
+    // Known states stay with the media facts. Dates belong in the action panel,
+    // not in a repeated status/countdown sentence under the synopsis.
+    final displayedStatusText = posterAiringStatus == null
+        ? _animeDetailsStatusText(context, anime)
+        : null;
     final selectedAvailability = episodeAiringAvailability(
       anime: anime,
       episode: selectedEpisode,
@@ -249,6 +373,12 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
       anime: anime,
       episode: targetEpisode,
       now: releaseCheckAt,
+    );
+    final airingInfo = _episodePanelAiringInfo(
+      context,
+      anime,
+      selectedAvailability,
+      releaseCheckAt,
     );
     if (selectedAvailability.isAvailable) {
       _scheduleEpisodePrefetch(selectedEpisode);
@@ -278,18 +408,56 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
               ? 'Cancel season download'
               : 'View downloads'
         : 'Download season';
+    final onFranchise = anime.relatedAnime.isEmpty
+        ? null
+        : () => context.push('/anime/${anime.id}/franchise');
+    final onCredits =
+        anime.studios.isEmpty && anime.staff.isEmpty && anime.characters.isEmpty
+        ? null
+        : () => context.push('/anime/${anime.id}/credits');
+    final onTrailer = anime.trailer == null
+        ? null
+        : () => context.push(
+            TrailerPlayerScreen.routePath,
+            extra: TrailerPlaybackRequest(
+              title: anime.displayTitle(titlePreference),
+              trailer: anime.trailer!,
+            ),
+          );
     _EpisodeActions episodeActions({
       required bool autofocusPrimary,
+      required double availableInfoWidth,
+      required bool largeInformation,
     }) => _EpisodeActions(
+      key: _episodeActionsPanelKey,
       selectedAvailability: selectedAvailability,
       resumeAvailability: resumeAvailability,
+      airingInfo: airingInfo,
       autofocusPrimary: autofocusPrimary,
       selectedEpisode: selectedEpisode,
       titlePreference: titlePreference,
       resumeEpisode: targetEpisode,
       totalEpisodes: knownEpisodes,
+      watchedEpisodes: progress,
+      catalogEpisodeCount: anime.episodes,
+      informationAction:
+          onTrailer == null &&
+              onFranchise == null &&
+              onCredits == null &&
+              onDownloadSeason == null
+          ? null
+          : _InformationActions(
+              onTrailer: onTrailer,
+              onFranchise: onFranchise,
+              onCredits: onCredits,
+              onDownloadSeason: onDownloadSeason,
+              panelKey: _episodeActionsPanelKey,
+              downloadSeasonLabel: downloadSeasonLabel,
+              availableWidth: availableInfoWidth,
+              large: largeInformation,
+            ),
       hasProgress: progress > 0 || localResume,
-      resumePosition: localResume ? localPlayback.position : null,
+      resumeProgress: localResume ? localPlayback.progress : null,
       resumeIsFiller:
           canShowFillerIndicators &&
           fillerIndicatorLookup!.isConfirmedFiller(targetEpisode),
@@ -297,21 +465,6 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
           canShowFillerIndicators &&
           fillerIndicatorLookup!.isConfirmedFiller(selectedEpisode),
       guestInWatchParty: guestInWatchParty,
-      onDecrease: !guestInWatchParty && !isUnreleased && selectedEpisode > 1
-          ? () => setState(() => _selectedEpisode = selectedEpisode - 1)
-          : null,
-      onIncrease:
-          !guestInWatchParty && !isUnreleased && selectedEpisode < knownEpisodes
-          ? () => setState(() => _selectedEpisode = selectedEpisode + 1)
-          : null,
-      onSelectEpisode: !guestInWatchParty && !isUnreleased
-          ? () => unawaited(
-              _showEpisodeNumberPicker(
-                selectedEpisode: selectedEpisode,
-                totalEpisodes: knownEpisodes,
-              ),
-            )
-          : null,
       onBrowseEpisodes: !guestInWatchParty && !isUnreleased
           ? () => _openEpisodeBrowser(
               selectedEpisode: selectedEpisode,
@@ -333,7 +486,12 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
       onResume: !resumeAvailability.isAvailable || guestInWatchParty
           ? null
           : () => unawaited(
-              _openEpisodeWithFillerCheck(anime, targetEpisode, knownEpisodes),
+              _openEpisodeWithFillerCheck(
+                anime,
+                targetEpisode,
+                knownEpisodes,
+                restart: widget.trackerProgress != null,
+              ),
             ),
       onPlaySelected: !selectedAvailability.isAvailable || guestInWatchParty
           ? null
@@ -342,6 +500,9 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
                 anime,
                 selectedEpisode,
                 knownEpisodes,
+                restart:
+                    widget.trackerProgress != null &&
+                    selectedEpisode == targetEpisode,
               ),
             ),
       onManageList: () =>
@@ -355,9 +516,7 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
       watchPartyStarting: _startingWatchParty || watchParty.isBusy,
       watchPartyFocusNode: _watchPartyFocusNode,
       skipFillerFocusNode: _skipFillerFocusNode,
-      previousEpisodeFocusNode: _previousEpisodeFocusNode,
-      episodePickerFocusNode: _episodePickerFocusNode,
-      nextEpisodeFocusNode: _nextEpisodeFocusNode,
+      browseEpisodesFocusNode: _browseEpisodesFocusNode,
       showWatchPartyAction: settings.showWatchTogether,
       onWatchPartyPressed: watchParty.session?.role == WatchPartyRole.guest
           ? () => unawaited(
@@ -371,89 +530,20 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
           ? () => unawaited(_startWatchParty())
           : null,
     );
-    final onFranchise = anime.relatedAnime.isEmpty
-        ? null
-        : () => context.push('/anime/${anime.id}/franchise');
-    final onCredits =
-        anime.studios.isEmpty && anime.staff.isEmpty && anime.characters.isEmpty
-        ? null
-        : () => context.push('/anime/${anime.id}/credits');
-    final onTrailer = anime.trailer == null
-        ? null
-        : () => context.push(
-            TrailerPlayerScreen.routePath,
-            extra: TrailerPlaybackRequest(
-              title: anime.displayTitle(titlePreference),
-              trailer: anime.trailer!,
-            ),
-          );
-    final hasInformationActions =
-        onTrailer != null ||
-        onFranchise != null ||
-        onCredits != null ||
-        onDownloadSeason != null;
-    if (_episodeBrowserOpen) {
-      return PopScope(
-        canPop: false,
-        onPopInvokedWithResult: (didPop, _) {
-          if (!didPop) _closeEpisodeBrowser();
-        },
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            NetworkArtwork(
-              url: anime.bannerImageUrl ?? anime.coverImageUrl,
-              cacheWidth: 1000,
-            ),
-            const DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  colors: [
-                    Color(0xF5000000),
-                    Color(0xB8000000),
-                    Color(0xFA000000),
-                  ],
-                  stops: [0, .52, 1],
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                ),
-              ),
-            ),
-            SafeArea(
-              minimum: context.responsiveScreenPadding,
-              child: EpisodeBrowserDialog(
-                anime: anime,
-                selectedEpisode: selectedEpisode,
-                totalEpisodes: knownEpisodes,
-                isTelevision: isTelevision,
-                embedded: true,
-                episodeMetadataFuture: _episodeBrowserMetadataFuture,
-                onClose: _closeEpisodeBrowser,
-                onEpisodeSelected: (episode) =>
-                    _closeEpisodeBrowser(selectedEpisode: episode),
-              ),
-            ),
-          ],
-        ),
-      );
-    }
-    return Stack(
+    final detailsContent = Stack(
       fit: StackFit.expand,
       children: [
-        NetworkArtwork(
-          url: anime.bannerImageUrl ?? anime.coverImageUrl,
-          cacheWidth: 1000,
-        ),
-        const DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              colors: [Color(0xF5000000), Color(0xB8000000), Color(0xFA000000)],
-              stops: [0, .52, 1],
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-            ),
+        ImageFiltered(
+          enabled: TetoBlurScope.enabledOf(context),
+          imageFilter: ImageFilter.blur(sigmaX: 8, sigmaY: 8),
+          child: NetworkArtwork(
+            key: const ValueKey('anime-details-background-artwork'),
+            url: anime.bannerImageUrl,
+            fallbackUrl: anime.coverImageUrl,
+            cacheWidth: 1200,
           ),
         ),
+        const TetoArtworkScrim(),
         SafeArea(
           minimum: context.responsiveScreenPadding,
           child: LayoutBuilder(
@@ -474,15 +564,9 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
                     Row(
                       children: [
                         _DetailsBack(
-                          onPressed: context.pop,
+                          onPressed: () => _returnFromDetails(context),
                           autofocus: true,
                           focusNode: _backFocusNode,
-                        ),
-                        const Spacer(),
-                        _EpisodeCounterBadge(
-                          selectedEpisode: selectedEpisode,
-                          totalEpisodes: knownEpisodes,
-                          compact: true,
                         ),
                       ],
                     ),
@@ -508,10 +592,8 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
                                           url: anime.coverImageUrl,
                                           cacheWidth: 240,
                                         ),
-                                        if (animeAiringStatusLabel(
-                                              anime.status,
-                                            ) !=
-                                            null)
+                                        if (posterAiringStatus != null &&
+                                            !hasFinishedAiring)
                                           Positioned(
                                             left: 7,
                                             top: 7,
@@ -549,7 +631,8 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
                                           context,
                                         ).textTheme.headlineSmall,
                                       ),
-                                      if (statusText case final status?) ...[
+                                      if (displayedStatusText
+                                          case final status?) ...[
                                         const SizedBox(height: 9),
                                         Text(
                                           context.tr("Status: {value1}", {
@@ -579,22 +662,15 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
                                   ? context.tr("No synopsis is available.")
                                   : anime.description,
                               style: Theme.of(context).textTheme.bodyMedium,
+                              maxLines: 7,
+                              expandable: true,
                             ),
                             const SizedBox(height: 18),
-                            episodeActions(autofocusPrimary: false),
-                            if (hasInformationActions) ...[
-                              const SizedBox(height: 12),
-                              _InformationActions(
-                                onTrailer: onTrailer,
-                                onFranchise: onFranchise,
-                                onCredits: onCredits,
-                                onDownloadSeason: onDownloadSeason,
-                                downloadSeasonLabel: downloadSeasonLabel,
-                                television: isTelevision,
-                                large: isTelevision,
-                                availableWidth: constraints.maxWidth,
-                              ),
-                            ],
+                            episodeActions(
+                              autofocusPrimary: false,
+                              availableInfoWidth: constraints.maxWidth,
+                              largeInformation: isTelevision,
+                            ),
                           ],
                         ),
                       ),
@@ -607,11 +683,11 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
               final columnGap = wide ? 48.0 : (spacious ? 30.0 : 20.0);
               // On a television the poster is the visual anchor for this
               // screen. Deriving it from the canvas height keeps it close to
-              // 60% of the visible TV image at both 1080p and smaller 16:9
+              // 66% of the visible TV image at both 1080p and smaller 16:9
               // resolutions instead of shrinking it at logical resolutions
               // reported by some TV devices.
               final targetPosterWidth =
-                  MediaQuery.sizeOf(context).height * .60 / 1.5;
+                  MediaQuery.sizeOf(context).height * .66 / 1.5;
               final actionWidth = wide
                   ? (constraints.maxWidth * .29).clamp(500.0, 560.0).toDouble()
                   : spacious
@@ -633,188 +709,215 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
               final posterWidth = targetPosterWidth
                   .clamp(minimumPosterWidth, maximumPosterWidth)
                   .toDouble();
-              final informationWidth =
-                  constraints.maxWidth -
-                  posterWidth -
-                  actionWidth -
-                  columnGap * 2;
+              final detailsTopInset =
+                  constraints.maxHeight *
+                  (constraints.maxHeight < 620 ? .04 : (wide ? .10 : .08));
+              final contentHeight =
+                  constraints.maxHeight - 48 - (wide ? 28 : 10);
+              final synopsisFontSize = wide ? 18.0 : 13.0;
+              final synopsisLineHeight =
+                  MediaQuery.textScalerOf(context).scale(synopsisFontSize) *
+                  1.48;
+              // Keep the compact expanded preview, with one fewer line even
+              // when the available canvas previously clamped its height.
+              final infoHeight =
+                  ((posterWidth * 1.5 + synopsisLineHeight * 3).clamp(
+                            0.0,
+                            contentHeight - detailsTopInset,
+                          ) -
+                          synopsisLineHeight)
+                      .clamp(0.0, contentHeight - detailsTopInset)
+                      .toDouble();
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Row(
                     children: [
                       _DetailsBack(
-                        onPressed: context.pop,
+                        onPressed: () => _returnFromDetails(context),
                         autofocus: isUnreleased,
                         focusNode: _backFocusNode,
                       ),
-                      const Spacer(),
-                      _EpisodeCounterBadge(
-                        selectedEpisode: selectedEpisode,
-                        totalEpisodes: knownEpisodes,
-                        large: wide,
-                      ),
                     ],
                   ),
-                  SizedBox(height: wide ? 38 : 14),
+                  SizedBox(height: wide ? 28 : 10),
                   Expanded(
-                    child: Center(
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          SizedBox(
-                            key: const ValueKey('anime-details-poster'),
-                            width: posterWidth,
-                            child: AspectRatio(
-                              aspectRatio: 2 / 3,
-                              child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(20),
-                                  border: Border.all(
-                                    color: Colors.white.withValues(alpha: .2),
+                    child: Align(
+                      alignment: Alignment.topCenter,
+                      child: Padding(
+                        padding: EdgeInsets.only(top: 0),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Padding(
+                              padding: EdgeInsets.only(top: detailsTopInset),
+                              child: SizedBox(
+                                key: const ValueKey('anime-details-poster'),
+                                width: posterWidth,
+                                child: AspectRatio(
+                                  aspectRatio: 2 / 3,
+                                  child: DecoratedBox(
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(20),
+                                      border: Border.all(
+                                        color: Colors.white.withValues(
+                                          alpha: .2,
+                                        ),
+                                      ),
+                                    ),
+                                    child: ClipRRect(
+                                      borderRadius: BorderRadius.circular(19),
+                                      child: Stack(
+                                        fit: StackFit.expand,
+                                        children: [
+                                          NetworkArtwork(
+                                            url: anime.coverImageUrl,
+                                            cacheWidth: wide
+                                                ? 680
+                                                : (spacious ? 540 : 360),
+                                          ),
+                                          if (posterAiringStatus != null &&
+                                              !hasFinishedAiring)
+                                            Positioned(
+                                              left: wide ? 18 : 9,
+                                              top: wide ? 18 : 9,
+                                              child: PosterAiringStatusBadge(
+                                                status: anime.status,
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                    ),
                                   ),
                                 ),
-                                child: ClipRRect(
-                                  borderRadius: BorderRadius.circular(19),
-                                  child: Stack(
-                                    fit: StackFit.expand,
+                              ),
+                            ),
+                            SizedBox(width: columnGap),
+                            Expanded(
+                              child: Padding(
+                                padding: EdgeInsets.only(top: detailsTopInset),
+                                child: SizedBox(
+                                  // Keep the preview height-driven; the arrow
+                                  // opens the complete, manually scrolled text.
+                                  height: infoHeight,
+                                  child: Column(
+                                    key: const ValueKey('anime-details-info'),
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
                                     children: [
-                                      NetworkArtwork(
-                                        url: anime.coverImageUrl,
-                                        cacheWidth: wide
-                                            ? 680
-                                            : (spacious ? 540 : 360),
+                                      AnimeTitleLogoView(
+                                        aniListId: anime.id,
+                                        fallbackTitle: displayTitle,
+                                        maxWidth: constraints.maxWidth,
+                                        maxHeight: wide
+                                            ? 108
+                                            : (spacious ? 88 : 72),
+                                        logoContextLabel: franchiseContext,
+                                        logoContextStyle: TextStyle(
+                                          color:
+                                              context.appPalette.accentBright,
+                                          fontSize: wide ? 16 : 13,
+                                          fontWeight: FontWeight.w900,
+                                          letterSpacing: 1,
+                                        ),
+                                        logoContextMaxLines: 1,
+                                        textStyle: Theme.of(context)
+                                            .textTheme
+                                            .displaySmall
+                                            ?.copyWith(
+                                              fontSize: wide
+                                                  ? 58
+                                                  : (spacious ? 44 : 34),
+                                              height: 1,
+                                              fontWeight: FontWeight.w900,
+                                            ),
                                       ),
-                                      if (animeAiringStatusLabel(
-                                            anime.status,
-                                          ) !=
-                                          null)
-                                        Positioned(
-                                          left: wide ? 18 : 9,
-                                          top: wide ? 18 : 9,
-                                          child: PosterAiringStatusBadge(
-                                            status: anime.status,
+                                      SizedBox(
+                                        height: constraints.maxHeight < 620
+                                            ? 12
+                                            : 20,
+                                      ),
+                                      _MetadataRow(anime: anime),
+                                      SizedBox(height: wide ? 18 : 14),
+                                      _MediaFactsRow(anime: anime),
+                                      SizedBox(
+                                        height: wide
+                                            ? 24
+                                            : (constraints.maxHeight < 620
+                                                  ? 14
+                                                  : 20),
+                                      ),
+                                      Expanded(
+                                        child: LocalizedAnimeDescription(
+                                          key: const ValueKey(
+                                            'anime-details-description',
+                                          ),
+                                          aniListId: anime.id,
+                                          language:
+                                              settings.interfaceLanguage.code,
+                                          fallbackDescription:
+                                              anime.description.isEmpty
+                                              ? context.tr(
+                                                  "No synopsis is available.",
+                                                )
+                                              : anime.description,
+                                          expandable: true,
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .bodyLarge
+                                              ?.copyWith(
+                                                color: context
+                                                    .appPalette
+                                                    .primaryText,
+                                                fontSize: synopsisFontSize,
+                                                height: 1.48,
+                                              ),
+                                        ),
+                                      ),
+                                      if (displayedStatusText
+                                          case final status?) ...[
+                                        SizedBox(height: wide ? 20 : 10),
+                                        Text(
+                                          context.tr("Status: {value1}", {
+                                            'value1': status,
+                                          }),
+                                          style: TextStyle(
+                                            color:
+                                                context.appPalette.accentBright,
+                                            fontSize: wide ? 17 : 13,
+                                            fontWeight: FontWeight.w800,
                                           ),
                                         ),
-                                      if (anime.score != null ||
-                                          anime.seasonYear != null ||
-                                          anime.durationMinutes != null)
-                                        Positioned(
-                                          left: wide ? 18 : 9,
-                                          right: wide ? 18 : 9,
-                                          bottom: wide ? 18 : 9,
-                                          child: PosterMetadataOverlay(
-                                            score: anime.score,
-                                            releaseYear: anime.seasonYear,
-                                            durationMinutes:
-                                                anime.durationMinutes,
-                                          ),
-                                        ),
+                                      ],
                                     ],
                                   ),
                                 ),
                               ),
                             ),
-                          ),
-                          SizedBox(width: columnGap),
-                          Expanded(
-                            child: Align(
-                              alignment: Alignment.centerLeft,
-                              child: Column(
-                                key: const ValueKey('anime-details-info'),
-                                mainAxisSize: MainAxisSize.min,
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  AnimeTitleLogoView(
-                                    aniListId: anime.id,
-                                    fallbackTitle: displayTitle,
-                                    maxWidth: constraints.maxWidth,
-                                    maxHeight: wide
-                                        ? 108
-                                        : (spacious ? 88 : 72),
-                                    logoContextLabel: franchiseContext,
-                                    logoContextStyle: TextStyle(
-                                      color: context.appPalette.accentBright,
-                                      fontSize: wide ? 16 : 13,
-                                      fontWeight: FontWeight.w900,
-                                      letterSpacing: 1,
+                            SizedBox(width: columnGap),
+                            SizedBox(
+                              width: actionWidth,
+                              height: contentHeight,
+                              child: Padding(
+                                padding: EdgeInsets.only(
+                                  bottom: 48 + (wide ? 28 : 10),
+                                ),
+                                child: Align(
+                                  alignment: Alignment.center,
+                                  child: SingleChildScrollView(
+                                    primary: false,
+                                    clipBehavior: Clip.none,
+                                    child: episodeActions(
+                                      autofocusPrimary: true,
+                                      availableInfoWidth: actionWidth,
+                                      largeInformation: wide || isTelevision,
                                     ),
-                                    logoContextMaxLines: 1,
-                                    textStyle: Theme.of(context)
-                                        .textTheme
-                                        .displaySmall
-                                        ?.copyWith(
-                                          fontSize: wide
-                                              ? 58
-                                              : (spacious ? 44 : 34),
-                                          height: 1,
-                                          fontWeight: FontWeight.w900,
-                                        ),
                                   ),
-                                  SizedBox(height: wide ? 20 : 10),
-                                  _MetadataRow(anime: anime),
-                                  SizedBox(height: wide ? 18 : 10),
-                                  _MediaFactsRow(anime: anime),
-                                  SizedBox(height: wide ? 24 : 12),
-                                  LocalizedAnimeDescription(
-                                    aniListId: anime.id,
-                                    language: settings.interfaceLanguage.code,
-                                    fallbackDescription:
-                                        anime.description.isEmpty
-                                        ? context.tr(
-                                            "No synopsis is available.",
-                                          )
-                                        : anime.description,
-                                    maxLines: wide ? 8 : (spacious ? 7 : 5),
-                                    overflow: TextOverflow.ellipsis,
-                                    style: Theme.of(context).textTheme.bodyLarge
-                                        ?.copyWith(
-                                          color: context.appPalette.primaryText,
-                                          fontSize: wide ? 18 : 15,
-                                          height: 1.48,
-                                        ),
-                                  ),
-                                  if (statusText case final status?) ...[
-                                    SizedBox(height: wide ? 20 : 10),
-                                    Text(
-                                      context.tr("Status: {value1}", {
-                                        'value1': status,
-                                      }),
-                                      style: TextStyle(
-                                        color: context.appPalette.accentBright,
-                                        fontSize: wide ? 17 : 13,
-                                        fontWeight: FontWeight.w800,
-                                      ),
-                                    ),
-                                  ],
-                                  if (hasInformationActions) ...[
-                                    SizedBox(height: wide ? 22 : 6),
-                                    _InformationActions(
-                                      onTrailer: onTrailer,
-                                      onFranchise: onFranchise,
-                                      onCredits: onCredits,
-                                      onDownloadSeason: onDownloadSeason,
-                                      downloadSeasonLabel: downloadSeasonLabel,
-                                      television: isTelevision,
-                                      availableWidth: informationWidth,
-                                      // Android televisions do not all expose
-                                      // the same logical canvas. Keep the
-                                      // 10-foot action styling on TV even when
-                                      // a 4K panel reports fewer than 1500
-                                      // logical pixels after interface scaling.
-                                      large: wide || isTelevision,
-                                    ),
-                                  ],
-                                ],
+                                ),
                               ),
                             ),
-                          ),
-                          SizedBox(width: columnGap),
-                          SizedBox(
-                            width: actionWidth,
-                            child: episodeActions(autofocusPrimary: true),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -824,6 +927,112 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
           ),
         ),
       ],
+    );
+    final animationsDisabled = MediaQuery.disableAnimationsOf(context);
+    return _DetailsRouteBackScope(
+      onInterceptedBack: _episodeBrowserOpen
+          ? () => _closeEpisodeBrowser()
+          : null,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          ExcludeFocus(
+            excluding: _episodeBrowserOpen,
+            child: IgnorePointer(
+              ignoring: _episodeBrowserOpen,
+              child: Offstage(
+                offstage: _episodeBrowserOpen,
+                child: TickerMode(
+                  enabled: !_episodeBrowserOpen,
+                  child: detailsContent,
+                ),
+              ),
+            ),
+          ),
+          Positioned.fill(
+            child: ExcludeFocus(
+              excluding: !_episodeBrowserOpen,
+              child: IgnorePointer(
+                ignoring: !_episodeBrowserOpen,
+                child: AnimatedSwitcher(
+                  key: const ValueKey('episode-browser-transition'),
+                  duration: animationsDisabled
+                      ? Duration.zero
+                      : const Duration(milliseconds: 220),
+                  reverseDuration: animationsDisabled
+                      ? Duration.zero
+                      : const Duration(milliseconds: 180),
+                  switchInCurve: Curves.easeOutCubic,
+                  switchOutCurve: Curves.easeInCubic,
+                  layoutBuilder: (currentChild, previousChildren) => Stack(
+                    fit: StackFit.expand,
+                    children: [...previousChildren, ?currentChild],
+                  ),
+                  transitionBuilder: (child, animation) => FadeTransition(
+                    opacity: animation,
+                    child: SlideTransition(
+                      position: Tween<Offset>(
+                        begin: const Offset(0, .025),
+                        end: Offset.zero,
+                      ).animate(animation),
+                      child: child,
+                    ),
+                  ),
+                  child: _episodeBrowserOpen
+                      ? Stack(
+                          key: const ValueKey('episode-browser-overlay'),
+                          fit: StackFit.expand,
+                          children: [
+                            // The browser uses unfiltered cached artwork under
+                            // an opaque scrim: no live blur while navigating.
+                            RepaintBoundary(
+                              key: const ValueKey('episode-browser-backdrop'),
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  NetworkArtwork(
+                                    key: const ValueKey(
+                                      'episode-browser-background-artwork',
+                                    ),
+                                    url: anime.bannerImageUrl,
+                                    fallbackUrl: anime.coverImageUrl,
+                                    cacheWidth: 480,
+                                  ),
+                                  ColoredBox(
+                                    color: context.appPalette.background
+                                        .withValues(alpha: .92),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            SafeArea(
+                              minimum: context.responsiveScreenPadding,
+                              child: EpisodeBrowserDialog(
+                                anime: anime,
+                                selectedEpisode: selectedEpisode,
+                                totalEpisodes: knownEpisodes,
+                                isTelevision: isTelevision,
+                                embedded: true,
+                                episodeMetadataFuture:
+                                    _episodeBrowserMetadataFuture,
+                                onClose: _closeEpisodeBrowser,
+                                onEpisodeSelected: (episode) =>
+                                    _closeEpisodeBrowser(
+                                      selectedEpisode: episode,
+                                    ),
+                              ),
+                            ),
+                          ],
+                        )
+                      : const SizedBox.expand(
+                          key: ValueKey('episode-browser-overlay-closed'),
+                        ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -849,6 +1058,7 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
         quality: selection.quality,
         sourcePolicy: selection.sourcePolicy,
         preferredAudio: settings.preferredAudio,
+        preferredAudioLanguage: settings.preferredAudioLanguage,
       ),
     );
     if (!mounted) return;
@@ -925,65 +1135,12 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
     }
   }
 
-  Future<void> _showEpisodeNumberPicker({
-    required int selectedEpisode,
-    required int totalEpisodes,
-  }) async {
-    final restoreFocus = _episodePickerFocusNode.hasFocus;
-    final value = await showDialog<String>(
-      context: context,
-      barrierDismissible: false,
-      barrierColor: Colors.black.withValues(alpha: .20),
-      builder: (_) => TvKeyboardDialog(
-        title: 'Choose episode (1–$totalEpisodes)',
-        initialValue: '$selectedEpisode',
-        numericOnly: true,
-        maxLength: totalEpisodes.toString().length,
-        reduceWidthForTelevision: ref.read(isTelevisionProvider),
-        inputFormatters: <TextInputFormatter>[
-          FilteringTextInputFormatter.digitsOnly,
-        ],
-        validator: (input) {
-          final episode = int.tryParse(input.trim());
-          if (episode == null || episode < 1 || episode > totalEpisodes) {
-            return 'Enter an episode from 1 to $totalEpisodes.';
-          }
-          return null;
-        },
-      ),
-    );
-    if (!mounted) return;
-    if (restoreFocus) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _episodePickerFocusNode.canRequestFocus) {
-          _episodePickerFocusNode.requestFocus();
-        }
-      });
-    }
-    if (value == null) return;
-    final episode = int.tryParse(value.trim());
-    if (episode == null || episode < 1 || episode > totalEpisodes) return;
-    if (_selectedEpisode != episode) {
-      setState(() => _selectedEpisode = episode);
-    }
-  }
-
   void _openEpisodeBrowser({
     required int selectedEpisode,
     required int totalEpisodes,
   }) {
     if (_episodeBrowserOpen) return;
-    for (final node in <FocusNode>[
-      _previousEpisodeFocusNode,
-      _episodePickerFocusNode,
-      _nextEpisodeFocusNode,
-    ]) {
-      if (node.hasFocus) {
-        _episodeBrowserRestoreFocusNode = node;
-        break;
-      }
-    }
-    _episodeBrowserRestoreFocusNode ??= _episodePickerFocusNode;
+    _episodeBrowserRestoreFocusNode = _browseEpisodesFocusNode;
     _episodeBrowserMetadataFuture = ref
         .read(catalogClientProvider)
         .episodeMetadata(anime.id);
@@ -1035,9 +1192,7 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       for (final node in <FocusNode>[
-        _nextEpisodeFocusNode,
-        _episodePickerFocusNode,
-        _previousEpisodeFocusNode,
+        _browseEpisodesFocusNode,
         _skipFillerFocusNode,
         _backFocusNode,
       ]) {
@@ -1045,6 +1200,7 @@ class _DetailsContentState extends ConsumerState<_DetailsContent> {
         if (node.canRequestFocus &&
             nodeContext != null &&
             nodeContext.mounted) {
+          _resetEpisodeActionTraversal(node);
           node.requestFocus();
           Scrollable.ensureVisible(
             nodeContext,
@@ -1348,52 +1504,6 @@ class _MetadataRow extends StatelessWidget {
   }
 }
 
-class _EpisodeCounterBadge extends StatelessWidget {
-  const _EpisodeCounterBadge({
-    required this.selectedEpisode,
-    required this.totalEpisodes,
-    this.large = false,
-    this.compact = false,
-  });
-
-  final int selectedEpisode;
-  final int totalEpisodes;
-  final bool large;
-  final bool compact;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: EdgeInsets.symmetric(
-        horizontal: large ? 20 : (compact ? 10 : 14),
-        vertical: large ? 11 : (compact ? 7 : 8),
-      ),
-      decoration: BoxDecoration(
-        color: const Color(0xD9111111),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: Colors.white.withValues(alpha: .16)),
-      ),
-      child: Text(
-        compact
-            ? context.tr("EP {value1} / {value2}", {
-                'value1': selectedEpisode,
-                'value2': totalEpisodes,
-              })
-            : context.tr("EPISODE {value1} OF {value2}", {
-                'value1': selectedEpisode,
-                'value2': totalEpisodes,
-              }),
-        style: TextStyle(
-          color: context.appPalette.primaryText,
-          fontSize: large ? 15 : (compact ? 10 : 12),
-          fontWeight: FontWeight.w700,
-          letterSpacing: 1.1,
-        ),
-      ),
-    );
-  }
-}
-
 class _MediaFactsRow extends StatelessWidget {
   const _MediaFactsRow({required this.anime});
 
@@ -1403,9 +1513,11 @@ class _MediaFactsRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final width = MediaQuery.sizeOf(context).width;
     final large = width >= 1500;
+    final releaseStatus = animeAiringStatusLabel(anime.status);
     return Wrap(
       spacing: large ? 22 : 14,
       runSpacing: 8,
+      crossAxisAlignment: WrapCrossAlignment.center,
       children: [
         if (anime.seasonYear case final year?)
           _MediaFact(
@@ -1426,7 +1538,42 @@ class _MediaFactsRow extends StatelessWidget {
             large: large,
             accent: true,
           ),
+        if (releaseStatus != null)
+          _ReleaseStatusFact(status: releaseStatus, large: large),
       ],
+    );
+  }
+}
+
+/// Catalog release status, styled to align with the other media facts.
+class _ReleaseStatusFact extends StatelessWidget {
+  const _ReleaseStatusFact({required this.status, required this.large});
+
+  final String status;
+  final bool large;
+
+  @override
+  Widget build(BuildContext context) {
+    final (label, icon) = switch (status) {
+      'AIRING' => ('Airing', Icons.sensors_rounded),
+      'UNRELEASED' => ('Unreleased', Icons.schedule_rounded),
+      _ => ('Finished airing', Icons.check_circle_outline_rounded),
+    };
+    return Semantics(
+      label: context.tr(
+        status == 'FINISHED' ? 'Series has finished airing' : label,
+      ),
+      child: ExcludeSemantics(
+        child: KeyedSubtree(
+          key: ValueKey('anime-details-${status.toLowerCase()}-status'),
+          child: _MediaFact(
+            icon: icon,
+            label: label,
+            large: large,
+            accent: true,
+          ),
+        ),
+      ),
     );
   }
 }
@@ -1463,6 +1610,7 @@ class _MediaFact extends StatelessWidget {
             color: context.appPalette.primaryText,
             fontSize: large ? 17 : 13,
             fontWeight: FontWeight.w700,
+            height: 1.25,
           ),
         ),
       ],
@@ -1470,14 +1618,14 @@ class _MediaFact extends StatelessWidget {
   }
 }
 
-class _InformationActions extends StatelessWidget {
+class _InformationActions extends StatefulWidget {
   const _InformationActions({
     required this.onTrailer,
     required this.onFranchise,
     required this.onCredits,
     required this.onDownloadSeason,
+    required this.panelKey,
     required this.downloadSeasonLabel,
-    required this.television,
     required this.availableWidth,
     this.large = false,
   });
@@ -1486,259 +1634,702 @@ class _InformationActions extends StatelessWidget {
   final VoidCallback? onFranchise;
   final VoidCallback? onCredits;
   final VoidCallback? onDownloadSeason;
+  final GlobalKey panelKey;
   final String downloadSeasonLabel;
-  final bool television;
   final double availableWidth;
+
+  double preferredButtonWidth(BuildContext context) =>
+      _informationButtonSize(context, large: large).width;
   final bool large;
 
   @override
-  Widget build(BuildContext context) {
-    final actions =
-        <
-          ({
-            Key? key,
-            Key? surfaceKey,
-            String label,
-            IconData icon,
-            VoidCallback onPressed,
-            bool primary,
-            double preferredWidth,
-            double compactWidth,
-          })
-        >[
-          if (onTrailer != null)
-            (
-              key: const ValueKey('anime-details-watch-trailer'),
-              surfaceKey: const ValueKey('anime-details-watch-trailer-surface'),
-              label: 'Watch trailer',
-              icon: Icons.play_arrow_rounded,
-              onPressed: onTrailer!,
-              primary: true,
-              preferredWidth: large ? 132 : 110,
-              compactWidth: large || television ? 90 : 74,
-            ),
-          if (onCredits != null)
-            (
-              key: const ValueKey('anime-details-cast-crew'),
-              surfaceKey: const ValueKey('anime-details-cast-crew-surface'),
-              label: 'Cast & crew',
-              icon: Icons.groups_rounded,
-              onPressed: onCredits!,
-              primary: false,
-              preferredWidth: large ? 120 : 98,
-              compactWidth: large || television ? 78 : 62,
-            ),
-          if (onFranchise != null)
-            (
-              key: const ValueKey('anime-details-related-series'),
-              surfaceKey: const ValueKey(
-                'anime-details-related-series-surface',
-              ),
-              label: 'Related series',
-              icon: Icons.account_tree_rounded,
-              onPressed: onFranchise!,
-              primary: false,
-              preferredWidth: large ? 130 : 112,
-              compactWidth: large || television ? 90 : 72,
-            ),
-          if (onDownloadSeason != null)
-            (
-              key: const ValueKey('anime-details-download-season'),
-              surfaceKey: const ValueKey(
-                'anime-details-download-season-surface',
-              ),
-              label: downloadSeasonLabel == 'Cancel season download'
-                  ? 'Cancel download'
-                  : downloadSeasonLabel,
-              icon: Icons.download_for_offline_rounded,
-              onPressed: onDownloadSeason!,
-              primary: false,
-              preferredWidth: large ? 148 : 132,
-              compactWidth: large || television ? 100 : 90,
-            ),
-        ];
-    final spacing = large ? 8.0 : 6.0;
-    final panelPadding = large
-        ? const EdgeInsets.all(5)
-        : const EdgeInsets.all(4);
-    final preferredButtonsWidth = actions.fold<double>(
-      0,
-      (total, action) => total + action.preferredWidth,
-    );
-    final preferredStripWidth =
-        preferredButtonsWidth + spacing * (actions.length - 1);
+  State<_InformationActions> createState() => _InformationActionsState();
+}
 
-    return FocusTraversalGroup(
-      policy: ReadingOrderTraversalPolicy(),
-      child: Container(
-        key: const ValueKey('anime-details-information-actions'),
-        padding: panelPadding,
-        decoration: BoxDecoration(
-          color: const Color(0xC9111111),
-          borderRadius: BorderRadius.circular(large ? 14 : 12),
-          border: Border.all(color: Colors.white.withValues(alpha: .16)),
-        ),
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            // Keep the four controls near half of the former tray footprint
-            // without scaling their contents. A constrained canvas stacks each
-            // icon above its full, two-line label and gives every action the
-            // same readable width instead of clipping or scrolling the row.
-            final constraintWidth = constraints.hasBoundedWidth
-                ? constraints.maxWidth
-                : preferredStripWidth;
-            final boundedWidth = (availableWidth - panelPadding.horizontal)
-                .clamp(0.0, constraintWidth)
-                .clamp(0.0, preferredStripWidth)
-                .toDouble();
-            final compact = boundedWidth < preferredStripWidth;
-            final compactSpacing = 4.0;
-            final compactButtonsWidth = actions.fold<double>(
-              0,
-              (total, action) => total + action.compactWidth,
-            );
-            final compactPreferredWidth =
-                compactButtonsWidth + compactSpacing * (actions.length - 1);
-            final stripWidth = compact
-                ? compactPreferredWidth.clamp(0.0, boundedWidth).toDouble()
-                : preferredStripWidth;
-            return SizedBox(
-              width: stripWidth,
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  for (var index = 0; index < actions.length; index++) ...[
-                    if (index > 0)
-                      SizedBox(width: compact ? compactSpacing : spacing),
-                    if (compact)
-                      Expanded(
-                        flex: (actions[index].compactWidth * 10).round(),
-                        child: _InformationButton(
-                          key: actions[index].key,
-                          surfaceKey: actions[index].surfaceKey,
-                          label: actions[index].label,
-                          icon: actions[index].icon,
-                          onPressed: actions[index].onPressed,
-                          primary: actions[index].primary,
-                          large: large,
-                          compact: true,
-                        ),
-                      )
-                    else
-                      SizedBox(
-                        width: actions[index].preferredWidth,
-                        child: _InformationButton(
-                          key: actions[index].key,
-                          surfaceKey: actions[index].surfaceKey,
-                          label: actions[index].label,
-                          icon: actions[index].icon,
-                          onPressed: actions[index].onPressed,
-                          primary: actions[index].primary,
-                          large: large,
+TextStyle _informationButtonTextStyle(
+  BuildContext context, {
+  required bool large,
+}) => Theme.of(context).textTheme.labelLarge!.copyWith(
+  color: context.appPalette.primaryText,
+  fontSize: large ? 14 : 12,
+  fontWeight: FontWeight.w700,
+  height: 1.2,
+);
+
+Size _informationButtonSize(
+  BuildContext context, {
+  required bool large,
+  double maxWidth = double.infinity,
+}) {
+  final iconSize = large ? 18.0 : 16.0;
+  final fixedWidth = iconSize + 8 + 24 + 2;
+  final painter = TextPainter(
+    text: TextSpan(
+      text: context.tr('More Info'),
+      style: _informationButtonTextStyle(context, large: large),
+    ),
+    textDirection: Directionality.of(context),
+    textScaler: MediaQuery.textScalerOf(context),
+  )..layout(maxWidth: (maxWidth - fixedWidth).clamp(1.0, double.infinity));
+  final size = Size(
+    (painter.width + fixedWidth).clamp(0.0, maxWidth),
+    (painter.height + 12).clamp(large ? 34.0 : 30.0, double.infinity),
+  );
+  painter.dispose();
+  return size;
+}
+
+typedef _InformationAction = ({
+  String id,
+  String label,
+  IconData icon,
+  VoidCallback onPressed,
+});
+
+class _InformationActionsState extends State<_InformationActions> {
+  final GlobalKey _anchorKey = GlobalKey();
+  final FocusNode _moreFocusNode = FocusNode(debugLabel: 'anime-details.more');
+  bool _menuOpen = false;
+  LogicalKeyboardKey? _dismissalKey;
+
+  @override
+  void dispose() {
+    _moreFocusNode.dispose();
+    super.dispose();
+  }
+
+  List<_InformationAction> get _actions => [
+    if (widget.onTrailer != null)
+      (
+        id: 'watch-trailer',
+        label: 'Watch trailer',
+        icon: Icons.play_arrow_rounded,
+        onPressed: widget.onTrailer!,
+      ),
+    if (widget.onCredits != null)
+      (
+        id: 'cast-crew',
+        label: 'Cast & crew',
+        icon: Icons.people_outline_rounded,
+        onPressed: widget.onCredits!,
+      ),
+    if (widget.onFranchise != null)
+      (
+        id: 'related-series',
+        label: 'Related series',
+        icon: Icons.account_tree_outlined,
+        onPressed: widget.onFranchise!,
+      ),
+    if (widget.onDownloadSeason != null)
+      (
+        id: 'download-season',
+        label: widget.downloadSeasonLabel == 'Cancel season download'
+            ? 'Cancel download'
+            : widget.downloadSeasonLabel,
+        icon: Icons.download_rounded,
+        onPressed: widget.onDownloadSeason!,
+      ),
+  ];
+
+  Future<void> _openMenu() async {
+    if (_menuOpen) return;
+    _dismissalKey = null;
+    final panel =
+        widget.panelKey.currentContext?.findRenderObject() as RenderBox?;
+    final anchor = _anchorKey.currentContext?.findRenderObject() as RenderBox?;
+    final overlay =
+        Navigator.of(
+              context,
+              rootNavigator: true,
+            ).overlay?.context.findRenderObject()
+            as RenderBox?;
+    final actions = _actions;
+    if (panel == null || anchor == null || overlay == null || actions.isEmpty) {
+      return;
+    }
+    final panelRect =
+        panel.localToGlobal(Offset.zero, ancestor: overlay) & panel.size;
+    final headerRect =
+        anchor.localToGlobal(Offset.zero, ancestor: overlay) & anchor.size;
+    setState(() => _menuOpen = true);
+    final selected = await showTetoGeneralDialog<int>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: context.tr('Close more options'),
+      barrierColor: context.appPalette.background.withValues(alpha: .24),
+      blurBackground: false,
+      transitionDuration: TetoUiMotion.duration(context, TetoUiMotion.popup),
+      pageBuilder: (_, _, _) => _InformationMenu(
+        actions: actions,
+        panel: panelRect,
+        header: headerRect,
+        largeInformation: widget.large,
+        onDismissKey: (key) => _dismissalKey = key,
+      ),
+      transitionBuilder: (context, animation, secondaryAnimation, child) {
+        if (TetoUiMotion.reduced(context)) return child;
+        final progress = animation.drive(CurveTween(curve: TetoUiMotion.curve));
+        return FadeTransition(opacity: progress, child: child);
+      },
+    );
+    if (!mounted) return;
+    setState(() => _menuOpen = false);
+    _moreFocusNode.requestFocus();
+    if (selected != null && selected >= 0 && selected < actions.length) {
+      // Commit the restored focus before another route takes its focus snapshot.
+      // Returning from credits, trailers, or downloads then lands back on More.
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) return;
+      actions[selected].onPressed();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = context.appPalette;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxWidth = constraints.maxWidth.clamp(0.0, widget.availableWidth);
+        final size = _informationButtonSize(
+          context,
+          large: widget.large,
+          maxWidth: maxWidth,
+        );
+        return SizedBox(
+          key: _anchorKey,
+          width: size.width,
+          child: Semantics(
+            expanded: _menuOpen,
+            child: TvFocusable(
+              key: const ValueKey('anime-details-more'),
+              focusNode: _moreFocusNode,
+              onKeyEvent: (_, event) {
+                if (event.logicalKey != _dismissalKey) {
+                  return KeyEventResult.ignored;
+                }
+                // The held closing key belongs to the popup, not the control
+                // underneath it. A fresh press after release still navigates.
+                if (event is KeyRepeatEvent) return KeyEventResult.handled;
+                _dismissalKey = null;
+                return event is KeyUpEvent
+                    ? KeyEventResult.handled
+                    : KeyEventResult.ignored;
+              },
+              onPressed: () => unawaited(_openMenu()),
+              focusScale: 1,
+              child: Container(
+                key: const ValueKey('anime-details-more-surface'),
+                height: size.height,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                decoration: TetoBoxStyle.decoration(palette),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      Icons.info_rounded,
+                      size: widget.large ? 18 : 16,
+                      color: palette.accentBright,
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        context.tr('More Info'),
+                        style: _informationButtonTextStyle(
+                          context,
+                          large: widget.large,
                         ),
                       ),
+                    ),
                   ],
-                ],
+                ),
               ),
-            );
-          },
-        ),
-      ),
+            ),
+          ),
+        );
+      },
     );
   }
 }
 
-class _InformationButton extends StatelessWidget {
-  const _InformationButton({
-    super.key,
-    required this.label,
-    required this.icon,
-    required this.onPressed,
-    required this.large,
-    required this.surfaceKey,
-    this.primary = false,
-    this.compact = false,
+class _InformationMenu extends StatefulWidget {
+  const _InformationMenu({
+    required this.actions,
+    required this.panel,
+    required this.header,
+    required this.largeInformation,
+    required this.onDismissKey,
   });
 
-  final String label;
-  final IconData icon;
-  final VoidCallback onPressed;
-  final bool large;
-  final bool primary;
-  final bool compact;
-  final Key? surfaceKey;
+  final List<_InformationAction> actions;
+  final Rect panel;
+  final Rect header;
+  final bool largeInformation;
+  final ValueChanged<LogicalKeyboardKey?> onDismissKey;
+
+  @override
+  State<_InformationMenu> createState() => _InformationMenuState();
+}
+
+class _InformationMenuState extends State<_InformationMenu> {
+  bool _closing = false;
+  LogicalKeyboardKey? _closingKey;
+  final FocusNode _headerFocusNode = FocusNode(
+    debugLabel: 'anime-details.more.header',
+  );
+  late final List<FocusNode> _nodes = [
+    for (final action in widget.actions)
+      FocusNode(debugLabel: 'anime-details.more.${action.id}'),
+  ];
+
+  @override
+  void dispose() {
+    _headerFocusNode.dispose();
+    for (final node in _nodes) {
+      node.dispose();
+    }
+    super.dispose();
+  }
+
+  void _close([int? selected]) {
+    if (_closing || ModalRoute.of(context)?.isCurrent != true) return;
+    _closing = true;
+    Navigator.of(context).pop(selected);
+  }
+
+  KeyEventResult _handleKey(int index, KeyEvent event) {
+    if (event is KeyUpEvent && event.logicalKey == _closingKey) {
+      widget.onDismissKey(null);
+      return KeyEventResult.handled;
+    }
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.escape ||
+        event.logicalKey == LogicalKeyboardKey.goBack ||
+        event.logicalKey == LogicalKeyboardKey.arrowLeft ||
+        event.logicalKey == LogicalKeyboardKey.arrowRight) {
+      _closingKey = event.logicalKey;
+      widget.onDismissKey(_closingKey);
+      _close();
+      return KeyEventResult.handled;
+    }
+    if (_closing) {
+      return KeyEventResult.handled;
+    }
+    final direction = event.logicalKey == LogicalKeyboardKey.arrowDown
+        ? 1
+        : event.logicalKey == LogicalKeyboardKey.arrowUp
+        ? -1
+        : 0;
+    if (direction == 0) return KeyEventResult.ignored;
+    final next = (index + direction).clamp(-1, _nodes.length - 1);
+    final nextNode = next == -1 ? _headerFocusNode : _nodes[next];
+    nextNode.requestFocus();
+    final nodeContext = nextNode.context;
+    if (nodeContext != null) {
+      Scrollable.ensureVisible(nodeContext, duration: Duration.zero);
+    }
+    return KeyEventResult.handled;
+  }
 
   @override
   Widget build(BuildContext context) {
-    return TvFocusable(
-      onPressed: onPressed,
-      focusScale: 1.02,
-      borderRadius: BorderRadius.circular(10),
-      onFocusChanged: (focused) {
-        if (!focused) return;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!context.mounted) return;
-          Scrollable.ensureVisible(
-            context,
-            duration: const Duration(milliseconds: 120),
-            curve: Curves.easeOutCubic,
-            alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
-          );
-        });
-      },
-      child: Container(
-        key: surfaceKey,
-        height: compact ? (large ? 42 : 40) : (large ? 38 : 36),
-        alignment: Alignment.center,
-        padding: EdgeInsets.symmetric(
-          horizontal: compact ? (large ? 4 : 3) : (large ? 10 : 8),
-        ),
-        decoration: BoxDecoration(
-          color: primary ? context.appPalette.accent : const Color(0xEE171717),
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: Colors.white.withValues(alpha: .15)),
-        ),
-        child: compact
-            ? Column(
-                children: [
-                  Icon(icon, size: 15),
-                  const SizedBox(height: 1),
-                  Expanded(
-                    child: Center(
-                      child: Text(
-                        context.tr(label),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          fontSize: 11,
-                          height: 1,
-                          fontWeight: FontWeight.w700,
+    final palette = context.appPalette;
+    final size = MediaQuery.sizeOf(context);
+    final large = size.width >= 1500;
+    final roomy = size.height >= 620;
+    final panelPadding = large ? 16.0 : (roomy ? 9.0 : 8.0);
+    final horizontalPadding = large ? 22.0 : 13.0;
+    final iconSize = large ? 29.0 : 19.0;
+    final iconGap = large ? 16.0 : 8.0;
+    final trailingIconSize = large ? 25.0 : 19.0;
+    final fontSize = large ? 18.0 : 14.0;
+    final enlargedText =
+        MediaQuery.textScalerOf(context).scale(fontSize) > fontSize * 1.35;
+    final textStyle = TextStyle(
+      color: palette.primaryText,
+      fontSize: fontSize,
+      fontWeight: FontWeight.w800,
+    );
+    final padding = MediaQuery.paddingOf(context);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final safeLeft = padding.left + 16;
+        final safeTop = padding.top + 16;
+        final safeRight = constraints.maxWidth - padding.right - 16;
+        final safeBottom = constraints.maxHeight - padding.bottom - 16;
+        final width = widget.panel.width.clamp(
+          0.0,
+          (safeRight - safeLeft).clamp(0.0, double.infinity),
+        );
+        var rowHeight = _episodeSecondaryActionHeight(context);
+        // Keep readable labels on accessibility text sizes without enlarging
+        // the popup beyond the safe viewport. The list scrolls when necessary.
+        final labelWidth =
+            (width -
+                    (panelPadding + horizontalPadding + 2) * 2 -
+                    iconSize -
+                    iconGap -
+                    8 -
+                    trailingIconSize)
+                .clamp(1.0, double.infinity);
+        if (enlargedText) {
+          for (final action in widget.actions) {
+            final painter = TextPainter(
+              text: TextSpan(text: context.tr(action.label), style: textStyle),
+              textDirection: Directionality.of(context),
+              textScaler: MediaQuery.textScalerOf(context),
+            )..layout(maxWidth: labelWidth);
+            if (painter.height + 16 > rowHeight) {
+              rowHeight = painter.height + 16;
+            }
+            painter.dispose();
+          }
+        }
+        final availableHeight = (safeBottom - safeTop).clamp(
+          0.0,
+          double.infinity,
+        );
+        final height = widget.panel.height.clamp(0.0, availableHeight);
+        final left = widget.panel.left.clamp(
+          safeLeft,
+          (safeRight - width).clamp(safeLeft, double.infinity),
+        );
+        // Replace the playback panel exactly on TVs. A partially offscreen
+        // phone panel is clamped to the safe viewport; its options scroll.
+        final top = widget.panel.top.clamp(
+          safeTop,
+          (safeBottom - height).clamp(safeTop, double.infinity),
+        );
+        final headerTop =
+            (widget.header.top - widget.panel.top - panelPadding - 1).clamp(
+              0.0,
+              (height -
+                      (panelPadding + 1) * 2 -
+                      widget.header.height -
+                      (large ? 12 : 8) -
+                      rowHeight)
+                  .clamp(0.0, double.infinity),
+            );
+        return Stack(
+          children: [
+            Positioned(
+              left: left,
+              top: top,
+              width: width,
+              height: height,
+              child: Semantics(
+                scopesRoute: true,
+                namesRoute: true,
+                explicitChildNodes: true,
+                label: context.tr('More options'),
+                child: Material(
+                  color: Colors.transparent,
+                  child: Container(
+                    key: const ValueKey('anime-details-more-menu'),
+                    padding: EdgeInsets.all(panelPadding),
+                    decoration: TetoBoxStyle.translucentPanelDecoration(palette)
+                        .copyWith(
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [palette.surface, palette.background],
+                          ),
                         ),
+                    // Let focused rows glow into the panel padding, while
+                    // keeping scrolled-off rows inside the rounded housing.
+                    clipBehavior: Clip.antiAlias,
+                    child: FocusTraversalGroup(
+                      policy: OrderedTraversalPolicy(),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Padding(
+                            padding: EdgeInsets.only(top: headerTop),
+                            child: Align(
+                              alignment: AlignmentDirectional.centerEnd,
+                              child: FocusTraversalOrder(
+                                order: const NumericFocusOrder(-1),
+                                child: TvFocusable(
+                                  key: const ValueKey(
+                                    'anime-details-menu-more',
+                                  ),
+                                  focusNode: _headerFocusNode,
+                                  focusScale: 1,
+                                  onKeyEvent: (_, event) =>
+                                      _handleKey(-1, event),
+                                  onPressed: _close,
+                                  child: Container(
+                                    width: widget.header.width.clamp(
+                                      1.0,
+                                      (width - (panelPadding + 1) * 2).clamp(
+                                        1.0,
+                                        double.infinity,
+                                      ),
+                                    ),
+                                    height: widget.header.height,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                    ),
+                                    decoration: TetoBoxStyle.decoration(
+                                      palette,
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          Icons.arrow_back_rounded,
+                                          size: widget.largeInformation
+                                              ? 18
+                                              : 16,
+                                          color: palette.accentBright,
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Flexible(
+                                          child: Text(
+                                            context.tr('Back'),
+                                            style: _informationButtonTextStyle(
+                                              context,
+                                              large: widget.largeInformation,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          SizedBox(height: large ? 12 : 8),
+                          Expanded(
+                            child: SingleChildScrollView(
+                              clipBehavior: Clip.none,
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  for (
+                                    var index = 0;
+                                    index < widget.actions.length;
+                                    index++
+                                  ) ...[
+                                    if (index > 0)
+                                      SizedBox(
+                                        height: large ? 14 : (roomy ? 8 : 6),
+                                      ),
+                                    FocusTraversalOrder(
+                                      order: NumericFocusOrder(
+                                        index.toDouble(),
+                                      ),
+                                      child: TvFocusable(
+                                        key: ValueKey(
+                                          'anime-details-${widget.actions[index].id}',
+                                        ),
+                                        focusNode: _nodes[index],
+                                        autofocus: index == 0,
+                                        focusScale: 1,
+                                        onKeyEvent: (_, event) =>
+                                            _handleKey(index, event),
+                                        onPressed: () => _close(index),
+                                        // A solid backing blocks focus shadows
+                                        // while the visible surface matches the
+                                        // translucent playback-button design.
+                                        child: DecoratedBox(
+                                          key: ValueKey(
+                                            'anime-details-${widget.actions[index].id}-backing',
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: palette.surface,
+                                            borderRadius: BorderRadius.circular(
+                                              TetoBoxStyle.radius,
+                                            ),
+                                          ),
+                                          child: Container(
+                                            key: ValueKey(
+                                              'anime-details-${widget.actions[index].id}-surface',
+                                            ),
+                                            height: rowHeight,
+                                            // Use the same surface, outline and
+                                            // corners as the playback controls.
+                                            decoration:
+                                                _episodeControlDecoration(
+                                                  palette,
+                                                ),
+                                            padding: EdgeInsets.symmetric(
+                                              horizontal: horizontalPadding,
+                                            ),
+                                            child: Row(
+                                              children: [
+                                                Icon(
+                                                  widget.actions[index].icon,
+                                                  size: iconSize,
+                                                  color: palette.primaryText,
+                                                ),
+                                                SizedBox(width: iconGap),
+                                                Expanded(
+                                                  child: enlargedText
+                                                      ? Text(
+                                                          context.tr(
+                                                            widget
+                                                                .actions[index]
+                                                                .label,
+                                                          ),
+                                                          style: textStyle,
+                                                        )
+                                                      : FittedBox(
+                                                          fit: BoxFit.scaleDown,
+                                                          alignment:
+                                                              AlignmentDirectional
+                                                                  .centerStart,
+                                                          child: Text(
+                                                            context.tr(
+                                                              widget
+                                                                  .actions[index]
+                                                                  .label,
+                                                            ),
+                                                            style: textStyle,
+                                                            maxLines: 1,
+                                                            softWrap: false,
+                                                          ),
+                                                        ),
+                                                ),
+                                                const SizedBox(width: 8),
+                                                Icon(
+                                                  Icons.chevron_right_rounded,
+                                                  size: trailingIconSize,
+                                                  color: palette.mutedText,
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
-                ],
-              )
-            : Row(
-                children: [
-                  Icon(icon, size: large ? 17 : 16),
-                  const SizedBox(width: 5),
-                  Expanded(
-                    child: Text(
-                      context.tr(label),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12,
-                        height: 1,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                ],
+                ),
               ),
-      ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+// This screen sits over artwork, so its cards let the backdrop show through.
+// Keep the text, icons and outer TV focus treatment at full opacity.
+BoxDecoration _episodePanelDecoration(AppThemePalette palette) =>
+    TetoBoxStyle.translucentPanelDecoration(palette);
+
+double _episodeSecondaryActionHeight(BuildContext context) {
+  final size = MediaQuery.sizeOf(context);
+  return size.width >= 1500 ? 68 : (size.height >= 620 ? 49 : 42);
+}
+
+BoxDecoration _episodeControlDecoration(AppThemePalette palette) =>
+    TetoBoxStyle.translucentControlDecoration(palette);
+
+class _PersonalWatchProgress extends StatelessWidget {
+  const _PersonalWatchProgress({
+    required this.watchedEpisodes,
+    required this.totalEpisodes,
+    required this.large,
+    this.informationAction,
+  });
+
+  final int watchedEpisodes;
+  final int? totalEpisodes;
+  final bool large;
+  final _InformationActions? informationAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final total = totalEpisodes != null && totalEpisodes! > 0
+        ? totalEpisodes
+        : null;
+    final watched = total == null
+        ? (watchedEpisodes < 0 ? 0 : watchedEpisodes)
+        : watchedEpisodes.clamp(0, total);
+    final label = context.tr('Watched {value1} of {value2}', {
+      'value1': watched,
+      // Airing series may not have an announced total. Do not substitute the
+      // currently available episodes or invent a full-series count.
+      'value2': total ?? '?',
+    });
+    final palette = context.appPalette;
+    final labelStyle = Theme.of(context).textTheme.labelLarge!.copyWith(
+      color: palette.mutedText,
+      fontSize: large ? 13 : 11,
+      fontWeight: FontWeight.w600,
+    );
+    final progressLabel = Semantics(
+      label: label,
+      child: ExcludeSemantics(child: Text(label, style: labelStyle)),
+    );
+    return Column(
+      key: const ValueKey('anime-details-watch-progress'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (informationAction case final action?)
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final painter = TextPainter(
+                text: TextSpan(text: label, style: labelStyle),
+                textDirection: Directionality.of(context),
+                textScaler: MediaQuery.textScalerOf(context),
+              )..layout();
+              final fits =
+                  painter.width + 12 + action.preferredButtonWidth(context) <=
+                  constraints.maxWidth;
+              painter.dispose();
+              if (!fits) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    progressLabel,
+                    const SizedBox(height: 6),
+                    Align(
+                      alignment: AlignmentDirectional.centerEnd,
+                      child: action,
+                    ),
+                  ],
+                );
+              }
+              return Row(
+                children: [
+                  Expanded(child: progressLabel),
+                  const SizedBox(width: 12),
+                  action,
+                ],
+              );
+            },
+          )
+        else
+          progressLabel,
+        if (total != null) ...[
+          const SizedBox(height: 5),
+          ExcludeSemantics(
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(99),
+              child: LinearProgressIndicator(
+                key: const ValueKey('anime-details-watched-progress-bar'),
+                value: watched / total,
+                minHeight: 3,
+                backgroundColor: palette.mutedText.withValues(alpha: .16),
+                color: palette.accentBright,
+              ),
+            ),
+          ),
+        ],
+      ],
     );
   }
 }
@@ -1747,20 +2338,21 @@ class _EpisodeActions extends StatelessWidget {
   const _EpisodeActions({
     required this.selectedAvailability,
     required this.resumeAvailability,
+    required this.airingInfo,
     required this.autofocusPrimary,
     required this.selectedEpisode,
     required this.titlePreference,
     required this.resumeEpisode,
     required this.totalEpisodes,
     required this.isTelevision,
+    required this.watchedEpisodes,
+    required this.catalogEpisodeCount,
+    required this.informationAction,
     required this.hasProgress,
     required this.guestInWatchParty,
-    required this.resumePosition,
+    required this.resumeProgress,
     required this.resumeIsFiller,
     required this.selectedIsFiller,
-    required this.onDecrease,
-    required this.onIncrease,
-    required this.onSelectEpisode,
     required this.onBrowseEpisodes,
     required this.onPlayFromBeginning,
     required this.onResume,
@@ -1772,29 +2364,29 @@ class _EpisodeActions extends StatelessWidget {
     required this.watchPartyStarting,
     required this.watchPartyFocusNode,
     required this.skipFillerFocusNode,
-    required this.previousEpisodeFocusNode,
-    required this.episodePickerFocusNode,
-    required this.nextEpisodeFocusNode,
+    required this.browseEpisodesFocusNode,
     required this.showWatchPartyAction,
     required this.onWatchPartyPressed,
+    super.key,
   });
 
   final EpisodeAiringAvailability selectedAvailability;
   final EpisodeAiringAvailability resumeAvailability;
+  final ({String title, DateTime? date})? airingInfo;
   final bool autofocusPrimary;
   final int selectedEpisode;
   final TitleLanguagePreference titlePreference;
   final int resumeEpisode;
   final int totalEpisodes;
+  final int watchedEpisodes;
+  final int? catalogEpisodeCount;
+  final _InformationActions? informationAction;
   final bool isTelevision;
   final bool hasProgress;
   final bool guestInWatchParty;
-  final Duration? resumePosition;
+  final double? resumeProgress;
   final bool resumeIsFiller;
   final bool selectedIsFiller;
-  final VoidCallback? onDecrease;
-  final VoidCallback? onIncrease;
-  final VoidCallback? onSelectEpisode;
   final VoidCallback? onBrowseEpisodes;
   final VoidCallback? onPlayFromBeginning;
   final VoidCallback? onResume;
@@ -1806,27 +2398,36 @@ class _EpisodeActions extends StatelessWidget {
   final bool watchPartyStarting;
   final FocusNode watchPartyFocusNode;
   final FocusNode skipFillerFocusNode;
-  final FocusNode previousEpisodeFocusNode;
-  final FocusNode episodePickerFocusNode;
-  final FocusNode nextEpisodeFocusNode;
+  final FocusNode browseEpisodesFocusNode;
   final bool showWatchPartyAction;
   final VoidCallback? onWatchPartyPressed;
 
   @override
   Widget build(BuildContext context) {
     final large = MediaQuery.sizeOf(context).width >= 1500;
+    final roomy = MediaQuery.sizeOf(context).height >= 620;
     return Container(
       key: const ValueKey('episode-actions-panel'),
       width: double.infinity,
-      padding: EdgeInsets.all(large ? 22 : 8),
-      decoration: BoxDecoration(
-        color: const Color(0xF5111111),
-        borderRadius: BorderRadius.circular(large ? 20 : 14),
-        border: Border.all(color: Colors.white.withValues(alpha: .18)),
-      ),
+      padding: EdgeInsets.all(large ? 16 : (roomy ? 9 : 8)),
+      decoration: _episodePanelDecoration(context.appPalette),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (airingInfo case final info?) ...[
+            _EpisodeAiringHeader(info: info, large: large),
+            Divider(
+              color: TetoBoxStyle.outline(context.appPalette),
+              height: large ? 24 : 16,
+            ),
+          ],
+          _PersonalWatchProgress(
+            watchedEpisodes: watchedEpisodes,
+            totalEpisodes: catalogEpisodeCount,
+            large: large,
+            informationAction: informationAction,
+          ),
+          SizedBox(height: large ? 12 : 8),
           if (!guestInWatchParty) ...[
             if (resumeAvailability.isAvailable ||
                 selectedAvailability.isAvailable) ...[
@@ -1837,80 +2438,98 @@ class _EpisodeActions extends StatelessWidget {
                         context,
                         resumeAvailability,
                       )
-                    : resumePosition == null
-                    ? (hasProgress ? 'Resume' : 'Start watching')
-                    : 'Resume at ${_formatDuration(resumePosition!)}',
-                trailing: resumeAvailability.isAvailable
-                    ? 'EP-$resumeEpisode'
+                    : hasProgress
+                    ? context.tr('Resume Eps {value1}', {
+                        'value1': resumeEpisode,
+                      })
+                    : 'Start watching',
+                semanticsLabel: resumeAvailability.isAvailable && hasProgress
+                    ? context.tr('Resume Episode {value1}', {
+                        'value1': resumeEpisode,
+                      })
+                    : null,
+                trailing: resumeAvailability.isAvailable && hasProgress
+                    ? context.tr('{value1} of {value2}', {
+                        'value1': resumeEpisode,
+                        'value2': totalEpisodes,
+                      })
                     : null,
                 badge: resumeIsFiller ? 'FILLER' : null,
-                icon: Icons.play_arrow_rounded,
+                progress: resumeProgress,
+                icon: EpisodePanelGlyph.play,
                 primary: true,
                 autofocus: resumeAvailability.isAvailable && autofocusPrimary,
                 onPressed: onResume,
                 large: large,
               ),
-              SizedBox(height: large ? 14 : 6),
+              SizedBox(height: large ? 14 : (roomy ? 8 : 6)),
             ],
-            if (!selectedAvailability.isAvailable) ...[
-              _EpisodeAiringNotice(
-                availability: selectedAvailability,
-                large: large,
-              ),
-              SizedBox(height: large ? 14 : 6),
-            ] else ...[
-              _EpisodeActionButton(
-                key: const ValueKey('episode-action-restart'),
-                label: 'Play from beginning',
-                icon: Icons.replay_rounded,
-                onPressed: onPlayFromBeginning,
-                large: large,
-              ),
-              SizedBox(height: large ? 14 : 6),
-              _EpisodeActionButton(
-                key: const ValueKey('episode-action-selected'),
-                label: 'Play selected',
-                trailing: 'EP-$selectedEpisode',
-                badge: selectedIsFiller ? 'FILLER' : null,
-                icon: Icons.skip_next_rounded,
-                onPressed: onPlaySelected,
-                large: large,
-              ),
-              SizedBox(height: large ? 14 : 6),
+            if (selectedAvailability.isAvailable) ...[
+              if (hasProgress) ...[
+                _EpisodeActionButton(
+                  key: const ValueKey('episode-action-restart'),
+                  label: 'Play from beginning',
+                  icon: EpisodePanelGlyph.replay,
+                  onPressed: onPlayFromBeginning,
+                  large: large,
+                ),
+                SizedBox(height: large ? 14 : (roomy ? 8 : 6)),
+              ],
+              if (selectedEpisode != resumeEpisode ||
+                  !resumeAvailability.isAvailable) ...[
+                _EpisodeActionButton(
+                  key: const ValueKey('episode-action-selected'),
+                  label: 'Play selected',
+                  trailing: 'EP-$selectedEpisode',
+                  badge: selectedIsFiller ? 'FILLER' : null,
+                  icon: EpisodePanelGlyph.skip,
+                  onPressed: onPlaySelected,
+                  large: large,
+                ),
+                SizedBox(height: large ? 14 : (roomy ? 8 : 6)),
+              ],
             ],
           ],
+          if (onBrowseEpisodes != null) ...[
+            SizedBox(height: large ? 14 : (roomy ? 8 : 6)),
+            _EpisodeBrowserPrompt(
+              isTelevision: isTelevision,
+              large: large,
+              onPressed: onBrowseEpisodes!,
+              focusNode: browseEpisodesFocusNode,
+            ),
+          ],
+          Divider(
+            color: TetoBoxStyle.outline(context.appPalette),
+            height: large ? 32 : (roomy ? 22 : 18),
+          ),
           _EpisodeActionButton(
             key: const ValueKey('episode-action-manage-list'),
-            label: 'My List status',
-            icon: Icons.playlist_add_check_rounded,
-            trailingIcon: Icons.arrow_drop_down_rounded,
+            label: 'My List',
+            icon: EpisodePanelGlyph.add,
+            trailingIcon: EpisodePanelGlyph.next,
             onPressed: onManageList,
             large: large,
           ),
-          SizedBox(height: large ? 14 : 6),
+          SizedBox(height: large ? 14 : (roomy ? 8 : 6)),
           _EpisodeToggleButton(
             key: const ValueKey('episode-action-skip-filler'),
             value: skipFillerEpisodes,
             onPressed: onToggleSkipFiller,
             focusNode: skipFillerFocusNode,
-            onExitDown: watchPartyState.session?.role == WatchPartyRole.host
-                ? () {
-                    for (final node in <FocusNode>[
-                      nextEpisodeFocusNode,
-                      episodePickerFocusNode,
-                      previousEpisodeFocusNode,
-                    ]) {
-                      if (node.context != null && node.canRequestFocus) {
-                        node.requestFocus();
-                        return;
-                      }
-                    }
-                  }
-                : null,
+            onExitDown: () {
+              if (showWatchPartyAction &&
+                  watchPartyFocusNode.context != null &&
+                  watchPartyFocusNode.canRequestFocus) {
+                _resetEpisodeActionTraversal(watchPartyFocusNode);
+                watchPartyFocusNode.requestFocus();
+              }
+              // The final visible row is an edge, not a wrap back to Browse.
+            },
             large: large,
           ),
           if (showWatchPartyAction) ...[
-            SizedBox(height: large ? 14 : 6),
+            SizedBox(height: large ? 14 : (roomy ? 8 : 6)),
             _EpisodeWatchPartyAction(
               key: const ValueKey('episode-action-watch-together'),
               state: watchPartyState,
@@ -1922,71 +2541,19 @@ class _EpisodeActions extends StatelessWidget {
               large: large,
             ),
           ],
-          SizedBox(height: large ? 22 : 7),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Text(
-              context.tr("EPISODE"),
-              style: TextStyle(
-                color: context.appPalette.mutedText,
-                fontSize: large ? 13 : 10,
-                fontWeight: FontWeight.w800,
-                letterSpacing: 1.1,
-              ),
-            ),
-          ),
-          SizedBox(height: large ? 10 : 5),
-          Container(
-            height: large ? 68 : 44,
-            decoration: BoxDecoration(
-              color: const Color(0xFF191919),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: Colors.white.withValues(alpha: .14)),
-            ),
-            child: Row(
-              children: [
-                _EpisodeStepButton(
-                  key: const ValueKey('episode-step-previous'),
-                  icon: Icons.remove_rounded,
-                  label: 'Previous episode',
-                  onPressed: onDecrease,
-                  onBrowseEpisodes: onBrowseEpisodes,
-                  focusNode: previousEpisodeFocusNode,
-                ),
-                Expanded(
-                  child: _EpisodeSelectionButton(
-                    key: const ValueKey('episode-manual-selector'),
-                    selectedEpisode: selectedEpisode,
-                    totalEpisodes: totalEpisodes,
-                    onPressed: onSelectEpisode,
-                    onBrowseEpisodes: onBrowseEpisodes,
-                    focusNode: episodePickerFocusNode,
-                    large: large,
-                  ),
-                ),
-                _EpisodeStepButton(
-                  key: const ValueKey('episode-step-next'),
-                  icon: Icons.add_rounded,
-                  label: 'Next episode',
-                  onPressed: onIncrease,
-                  onBrowseEpisodes: onBrowseEpisodes,
-                  focusNode: nextEpisodeFocusNode,
-                ),
-              ],
-            ),
-          ),
-          if (onBrowseEpisodes != null) ...[
-            SizedBox(height: large ? 12 : 6),
-            _EpisodeBrowserPrompt(
-              isTelevision: isTelevision,
-              large: large,
-              onPressed: onBrowseEpisodes!,
-            ),
-          ],
         ],
       ),
     );
   }
+}
+
+void _resetEpisodeActionTraversal(FocusNode node) {
+  final context = node.context;
+  final scope = node.nearestScope;
+  if (context == null || scope == null) return;
+  // A programmatic jump is not a continuation of the previous D-pad route.
+  // Otherwise Up retraces the old Down history, even below the focused button.
+  FocusTraversalGroup.maybeOf(context)?.invalidateScopeData(scope);
 }
 
 class _EpisodeBrowserPrompt extends StatelessWidget {
@@ -1994,20 +2561,22 @@ class _EpisodeBrowserPrompt extends StatelessWidget {
     required this.isTelevision,
     required this.large,
     required this.onPressed,
+    required this.focusNode,
   });
 
   final bool isTelevision;
   final bool large;
   final VoidCallback onPressed;
+  final FocusNode focusNode;
 
   @override
   Widget build(BuildContext context) {
     final palette = context.appPalette;
-    final label = isTelevision
-        ? context.tr('Press ↓ to browse all episodes')
+    final gestureHint = isTelevision
+        ? context.tr('Browse all episodes')
         : context.tr('Swipe up or tap to browse all episodes');
     return Semantics(
-      label: label,
+      label: gestureHint,
       button: true,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
@@ -2016,41 +2585,40 @@ class _EpisodeBrowserPrompt extends StatelessWidget {
         },
         child: TvFocusable(
           onPressed: onPressed,
+          focusNode: focusNode,
           focusScale: 1.018,
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: BorderRadius.circular(TetoBoxStyle.radius),
           child: Container(
             key: const ValueKey('episode-browser-prompt'),
-            height: large ? 54 : 38,
-            padding: EdgeInsets.symmetric(horizontal: large ? 16 : 10),
-            decoration: BoxDecoration(
-              color: palette.accent.withValues(alpha: .12),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(
-                color: palette.accentBright.withValues(alpha: .46),
-              ),
-            ),
+            height: large
+                ? 68
+                : (MediaQuery.sizeOf(context).height >= 620 ? 50 : 44),
+            padding: EdgeInsets.symmetric(horizontal: large ? 22 : 13),
+            decoration: _episodeControlDecoration(palette),
             child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(
-                  isTelevision
-                      ? Icons.keyboard_arrow_down_rounded
-                      : Icons.swipe_up_alt_rounded,
-                  color: palette.accentBright,
-                  size: large ? 23 : 18,
+                EpisodePanelIcon(
+                  glyph: EpisodePanelGlyph.browse,
+                  color: palette.primaryText,
+                  size: large ? 27 : 19,
                 ),
-                SizedBox(width: large ? 10 : 6),
-                Flexible(
+                SizedBox(width: large ? 16 : 8),
+                Expanded(
                   child: Text(
-                    label,
+                    context.tr('Browse all episodes'),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       color: palette.primaryText,
-                      fontSize: large ? 14 : 11,
+                      fontSize: large ? 18 : 14,
                       fontWeight: FontWeight.w800,
                     ),
                   ),
+                ),
+                EpisodePanelIcon(
+                  glyph: EpisodePanelGlyph.next,
+                  color: palette.mutedText,
+                  size: large ? 25 : 19,
                 ),
               ],
             ),
@@ -2061,54 +2629,28 @@ class _EpisodeBrowserPrompt extends StatelessWidget {
   }
 }
 
-class _EpisodeAiringNotice extends StatelessWidget {
-  const _EpisodeAiringNotice({required this.availability, required this.large});
+class _EpisodeAiringHeader extends StatelessWidget {
+  const _EpisodeAiringHeader({required this.info, required this.large});
 
-  final EpisodeAiringAvailability availability;
+  final ({String title, DateTime? date}) info;
   final bool large;
 
   @override
   Widget build(BuildContext context) {
-    final isSeries =
-        availability.kind == EpisodeAiringAvailabilityKind.seriesUnaired;
-    final title = isSeries
-        ? context.tr('This series has not aired yet.')
-        : context.tr('Episode {episode} has not aired yet.', {
-            'episode': availability.episode ?? 1,
-          });
-    final expectedAt = availability.expectedAt;
-    final dateLabel = expectedAt == null
-        ? null
-        : context.tr(
-            isSeries
-                ? 'Expected premiere date: {date}'
-                : 'Expected air date: {date}',
-            {'date': TetoLocalizations.of(context).date(expectedAt)},
-          );
+    final dateLabel = info.date == null
+        ? context.tr('Date to be announced')
+        : TetoLocalizations.of(context).date(info.date!);
     return Semantics(
+      key: const ValueKey('episode-airing-header'),
       liveRegion: true,
-      label: dateLabel == null ? title : '$title $dateLabel',
-      child: Container(
-        key: const ValueKey('episode-unavailable-notice'),
-        width: double.infinity,
-        padding: EdgeInsets.symmetric(
-          horizontal: large ? 18 : 12,
-          vertical: large ? 14 : 9,
-        ),
-        decoration: BoxDecoration(
-          color: context.appPalette.accent.withValues(alpha: .12),
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(
-            color: context.appPalette.accentBright.withValues(alpha: .62),
-          ),
-        ),
+      label: '${info.title}. $dateLabel',
+      child: ExcludeSemantics(
         child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Icon(
               Icons.schedule_rounded,
               color: context.appPalette.accentBright,
-              size: large ? 26 : 19,
+              size: large ? 32 : 24,
             ),
             SizedBox(width: large ? 12 : 8),
             Expanded(
@@ -2116,7 +2658,9 @@ class _EpisodeAiringNotice extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    title,
+                    info.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       color: context.appPalette.primaryText,
                       fontSize: large ? 16 : 12,
@@ -2124,18 +2668,18 @@ class _EpisodeAiringNotice extends StatelessWidget {
                       fontWeight: FontWeight.w900,
                     ),
                   ),
-                  if (dateLabel != null) ...[
-                    SizedBox(height: large ? 6 : 3),
-                    Text(
-                      dateLabel,
-                      style: TextStyle(
-                        color: context.appPalette.mutedText,
-                        fontSize: large ? 13 : 10,
-                        height: 1.2,
-                        fontWeight: FontWeight.w700,
-                      ),
+                  SizedBox(height: large ? 4 : 3),
+                  Text(
+                    dateLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: context.appPalette.accentBright,
+                      fontSize: large ? 14 : 11,
+                      height: 1.2,
+                      fontWeight: FontWeight.w700,
                     ),
-                  ],
+                  ),
                 ],
               ),
             ),
@@ -2144,6 +2688,55 @@ class _EpisodeAiringNotice extends StatelessWidget {
       ),
     );
   }
+}
+
+({String title, DateTime? date})? _episodePanelAiringInfo(
+  BuildContext context,
+  AnimeSummary anime,
+  EpisodeAiringAvailability selected,
+  DateTime now,
+) {
+  if (selected.kind == EpisodeAiringAvailabilityKind.seriesUnaired) {
+    return (
+      title: localizedAiringHeaderTitle(
+        context,
+        seriesPremiere: true,
+        airingAt: selected.expectedAt,
+        now: now,
+      ),
+      date: selected.expectedAt,
+    );
+  }
+  if (selected.kind == EpisodeAiringAvailabilityKind.episodeUnaired) {
+    return (
+      title: selected.episode == anime.nextAiringEpisode
+          ? localizedAiringHeaderTitle(
+              context,
+              seriesPremiere: false,
+              airingAt: selected.expectedAt,
+              now: now,
+            )
+          : context.tr('Episode {episode} airing', {
+              'episode': selected.episode ?? 1,
+            }),
+      // A later episode must not borrow the immediate next episode's date.
+      date: selected.expectedAt,
+    );
+  }
+  if (animeAiringStatusLabel(anime.status) != 'AIRING') return null;
+  // Only an authoritative, future immediate-next schedule is displayed.
+  final date = nextEpisodeAiringCountdownLabel(anime: anime, now: now) == null
+      ? null
+      : anime.nextAiringAt;
+  return (
+    title: localizedAiringHeaderTitle(
+      context,
+      seriesPremiere: false,
+      airingAt: date,
+      now: now,
+    ),
+    date: date,
+  );
 }
 
 String _unavailableEpisodeActionLabel(
@@ -2158,11 +2751,7 @@ String _unavailableEpisodeActionLabel(
   EpisodeAiringAvailabilityKind.available => context.tr('Start watching'),
 };
 
-String? _animeDetailsStatusText(
-  BuildContext context,
-  AnimeSummary anime,
-  DateTime now,
-) {
+String? _animeDetailsStatusText(BuildContext context, AnimeSummary anime) {
   final rawStatus = anime.status?.trim();
   if (rawStatus == null || rawStatus.isEmpty) return null;
   final status = rawStatus
@@ -2172,10 +2761,7 @@ String? _animeDetailsStatusText(
       .where((part) => part.isNotEmpty)
       .map((part) => '${part[0].toUpperCase()}${part.substring(1)}')
       .join(' ');
-  final countdown = localizedNextEpisodeCountdown(context, anime, now: now);
-  final nextAiringAt = anime.nextAiringAt;
-  if (countdown == null || nextAiringAt == null) return context.tr(status);
-  return '${context.tr(status)} · $countdown · ${TetoLocalizations.of(context).date(nextAiringAt)}';
+  return context.tr(status);
 }
 
 class _EpisodeWatchPartyAction extends StatelessWidget {
@@ -2217,9 +2803,9 @@ class _EpisodeWatchPartyAction extends StatelessWidget {
         ? 'Starting Watch Party room'
         : 'Start Watch Party';
     final content = Container(
-      height: large ? 76 : 42,
+      height: large ? 76 : (MediaQuery.sizeOf(context).height >= 620 ? 49 : 42),
       padding: EdgeInsets.symmetric(horizontal: large ? 22 : 13),
-      color: const Color(0xFF1B1B1B),
+      decoration: _episodeControlDecoration(context.appPalette),
       child: LayoutBuilder(
         builder: (context, constraints) {
           final iconWidth = large ? 29.0 : 19.0;
@@ -2247,10 +2833,8 @@ class _EpisodeWatchPartyAction extends StatelessWidget {
                   child: const CircularProgressIndicator(strokeWidth: 2.5),
                 )
               else
-                Icon(
-                  active
-                      ? Icons.groups_rounded
-                      : Icons.person_add_alt_1_rounded,
+                EpisodePanelIcon(
+                  glyph: EpisodePanelGlyph.people,
                   size: large ? 29 : 19,
                   color: active
                       ? context.appPalette.accentBright
@@ -2351,6 +2935,12 @@ class _EpisodeWatchPartyAction extends StatelessWidget {
                     ),
                   ),
                 ),
+              if (!active && !starting)
+                EpisodePanelIcon(
+                  glyph: EpisodePanelGlyph.next,
+                  size: large ? 25 : 19,
+                  color: context.appPalette.mutedText,
+                ),
             ],
           );
         },
@@ -2375,7 +2965,7 @@ class _EpisodeWatchPartyAction extends StatelessWidget {
               focusNode: focusNode,
               onPressed: enabled ? onPressed! : () {},
               focusScale: 1.025,
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(TetoBoxStyle.radius),
               child: Opacity(opacity: starting ? .72 : 1, child: content),
             )
           : Opacity(opacity: starting ? .72 : .42, child: content),
@@ -2558,12 +3148,16 @@ class _EpisodeToggleButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final enabled = onPressed != null;
     final content = Container(
-      height: large ? 76 : 42,
+      height: large ? 76 : (MediaQuery.sizeOf(context).height >= 620 ? 49 : 42),
       padding: EdgeInsets.symmetric(horizontal: large ? 22 : 13),
-      color: const Color(0xFF1B1B1B),
+      decoration: _episodeControlDecoration(context.appPalette),
       child: Row(
         children: [
-          Icon(Icons.fast_forward_rounded, size: large ? 29 : 19),
+          EpisodePanelIcon(
+            glyph: EpisodePanelGlyph.skip,
+            size: large ? 29 : 19,
+            color: context.appPalette.primaryText,
+          ),
           SizedBox(width: large ? 16 : 8),
           Expanded(
             child: Text(
@@ -2577,24 +3171,7 @@ class _EpisodeToggleButton extends StatelessWidget {
               ),
             ),
           ),
-          Text(
-            value ? context.tr("ON") : context.tr("OFF"),
-            style: TextStyle(
-              color: value
-                  ? context.appPalette.accentBright
-                  : context.appPalette.mutedText,
-              fontSize: large ? 14 : 11,
-              fontWeight: FontWeight.w900,
-            ),
-          ),
-          SizedBox(width: large ? 12 : 7),
-          Icon(
-            value ? Icons.toggle_on_rounded : Icons.toggle_off_rounded,
-            color: value
-                ? context.appPalette.accentBright
-                : context.appPalette.mutedText,
-            size: large ? 36 : 27,
-          ),
+          TetoSwitchIndicator(value: value, compact: !large),
         ],
       ),
     );
@@ -2607,16 +3184,17 @@ class _EpisodeToggleButton extends StatelessWidget {
           ? TvFocusable(
               focusNode: focusNode,
               onKeyEvent: (_, event) {
-                if (event is KeyDownEvent &&
-                    event.logicalKey == LogicalKeyboardKey.arrowDown &&
+                if (event.logicalKey == LogicalKeyboardKey.arrowDown &&
                     onExitDown != null) {
-                  onExitDown!();
+                  if (event is KeyDownEvent || event is KeyRepeatEvent) {
+                    onExitDown!();
+                  }
                   return KeyEventResult.handled;
                 }
                 return KeyEventResult.ignored;
               },
               focusScale: 1.025,
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(TetoBoxStyle.radius),
               onPressed: onPressed!,
               child: content,
             )
@@ -2631,19 +3209,23 @@ class _EpisodeActionButton extends StatelessWidget {
     required this.label,
     required this.icon,
     required this.onPressed,
+    this.semanticsLabel,
     this.trailing,
     this.badge,
     this.trailingIcon,
+    this.progress,
     this.primary = false,
     this.autofocus = false,
     this.large = false,
   });
 
   final String label;
+  final String? semanticsLabel;
   final String? trailing;
   final String? badge;
-  final IconData? trailingIcon;
-  final IconData icon;
+  final EpisodePanelGlyph? trailingIcon;
+  final double? progress;
+  final EpisodePanelGlyph icon;
   final VoidCallback? onPressed;
   final bool primary;
   final bool autofocus;
@@ -2652,61 +3234,119 @@ class _EpisodeActionButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final enabled = onPressed != null;
+    final palette = context.appPalette;
+    final showProgress = primary && progress != null && progress! > 0;
+    final labelText = Text(
+      context.tr(label),
+      semanticsLabel: semanticsLabel,
+      maxLines: 1,
+      softWrap: false,
+      overflow: primary ? TextOverflow.visible : TextOverflow.ellipsis,
+      style: TextStyle(
+        color: palette.primaryText,
+        fontSize: large ? 18 : 14,
+        fontWeight: FontWeight.w800,
+      ),
+    );
     final content = Container(
-      height: large ? 76 : 42,
+      height: primary
+          ? (large ? 82 : (MediaQuery.sizeOf(context).height >= 620 ? 55 : 48))
+          : _episodeSecondaryActionHeight(context),
       padding: EdgeInsets.symmetric(horizontal: large ? 22 : 13),
-      color: primary ? context.appPalette.accent : const Color(0xFF1B1B1B),
-      child: Row(
+      decoration: primary
+          ? BoxDecoration(
+              gradient: LinearGradient(
+                colors: [
+                  palette.accent,
+                  Color.alphaBlend(
+                    Colors.black.withValues(alpha: .16),
+                    palette.accent,
+                  ),
+                ],
+              ),
+              borderRadius: BorderRadius.circular(TetoBoxStyle.radius),
+              border: Border.all(color: TetoBoxStyle.outline(palette)),
+            )
+          : _episodeControlDecoration(palette),
+      child: Stack(
+        fit: StackFit.expand,
         children: [
-          Icon(icon, size: large ? 29 : 19),
-          SizedBox(width: large ? 16 : 8),
-          Expanded(
-            child: Text(
-              context.tr(label),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: context.appPalette.primaryText,
-                fontSize: large ? 18 : 14,
-                fontWeight: FontWeight.w800,
+          Row(
+            children: [
+              EpisodePanelIcon(
+                glyph: icon,
+                size: large ? 29 : 19,
+                color: palette.primaryText,
               ),
-            ),
+              SizedBox(width: large ? 16 : 8),
+              Expanded(
+                child: primary
+                    ? FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: labelText,
+                      )
+                    : labelText,
+              ),
+              if (badge case final value?) ...[
+                Container(
+                  margin: EdgeInsets.only(right: large ? 12 : 7),
+                  padding: EdgeInsets.symmetric(
+                    horizontal: large ? 9 : 6,
+                    vertical: large ? 5 : 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: palette.accent.withValues(alpha: .24),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    value,
+                    style: TextStyle(
+                      color: palette.accentBright,
+                      fontSize: large ? 11 : 9,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: .7,
+                    ),
+                  ),
+                ),
+              ],
+              if (trailing case final value?)
+                Text(
+                  value,
+                  style: TextStyle(
+                    color: palette.primaryText.withValues(alpha: .8),
+                    fontSize: large ? 14 : 11,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              if (trailingIcon case final value?) ...[
+                if (trailing != null) SizedBox(width: large ? 10 : 6),
+                EpisodePanelIcon(
+                  glyph: value,
+                  size: large ? 25 : 19,
+                  color: palette.mutedText,
+                ),
+              ],
+            ],
           ),
-          if (badge case final value?) ...[
-            Container(
-              margin: EdgeInsets.only(right: large ? 12 : 7),
-              padding: EdgeInsets.symmetric(
-                horizontal: large ? 9 : 6,
-                vertical: large ? 5 : 3,
-              ),
-              decoration: BoxDecoration(
-                color: context.appPalette.accent.withValues(alpha: .24),
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Text(
-                value,
-                style: TextStyle(
-                  color: context.appPalette.accentBright,
-                  fontSize: large ? 11 : 9,
-                  fontWeight: FontWeight.w900,
-                  letterSpacing: .7,
+          if (showProgress)
+            Positioned(
+              left: large ? 68 : 40,
+              right: large ? 22 : 13,
+              bottom: large ? 9 : 4,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(99),
+                child: LinearProgressIndicator(
+                  key: const ValueKey('episode-resume-progress'),
+                  value: progress!.clamp(0.0, 1.0),
+                  minHeight: large ? 3 : 2,
+                  backgroundColor: palette.primaryText.withValues(alpha: .25),
+                  valueColor: AlwaysStoppedAnimation<Color>(
+                    palette.primaryText,
+                  ),
                 ),
               ),
             ),
-          ],
-          if (trailing case final value?)
-            Text(
-              value,
-              style: TextStyle(
-                color: Colors.white70,
-                fontSize: large ? 14 : 11,
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-          if (trailingIcon case final value?) ...[
-            if (trailing != null) SizedBox(width: large ? 10 : 6),
-            Icon(value, size: large ? 25 : 19, color: Colors.white70),
-          ],
         ],
       ),
     );
@@ -2720,158 +3360,9 @@ class _EpisodeActionButton extends StatelessWidget {
     return TvFocusable(
       autofocus: autofocus,
       focusScale: 1.025,
-      borderRadius: BorderRadius.circular(10),
+      borderRadius: BorderRadius.circular(TetoBoxStyle.radius),
       onPressed: onPressed!,
       child: content,
-    );
-  }
-}
-
-class _EpisodeSelectionButton extends StatelessWidget {
-  const _EpisodeSelectionButton({
-    super.key,
-    required this.selectedEpisode,
-    required this.totalEpisodes,
-    required this.onPressed,
-    required this.onBrowseEpisodes,
-    required this.focusNode,
-    required this.large,
-  });
-
-  final int selectedEpisode;
-  final int totalEpisodes;
-  final VoidCallback? onPressed;
-  final VoidCallback? onBrowseEpisodes;
-  final FocusNode focusNode;
-  final bool large;
-
-  @override
-  Widget build(BuildContext context) {
-    final enabled = onPressed != null;
-    final content = Container(
-      height: large ? 58 : 38,
-      alignment: Alignment.center,
-      padding: const EdgeInsets.symmetric(horizontal: 8),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Flexible(
-            child: Text(
-              context.tr("{value1} of {value2}", {
-                'value1': selectedEpisode,
-                'value2': totalEpisodes,
-              }),
-              textAlign: TextAlign.center,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontWeight: FontWeight.w900,
-                fontSize: large ? 16 : 13,
-              ),
-            ),
-          ),
-          if (enabled) ...[
-            const SizedBox(width: 6),
-            Icon(
-              Icons.edit_rounded,
-              size: large ? 18 : 14,
-              color: context.appPalette.mutedText,
-            ),
-          ],
-        ],
-      ),
-    );
-    if (!enabled) {
-      return Semantics(
-        label: context.tr("Episode {value1} of {value2}", {
-          'value1': selectedEpisode,
-          'value2': totalEpisodes,
-        }),
-        button: true,
-        enabled: false,
-        child: content,
-      );
-    }
-    return Semantics(
-      label: context.tr("Episode {value1} of {value2}. Choose episode number", {
-        'value1': selectedEpisode,
-        'value2': totalEpisodes,
-      }),
-      button: true,
-      enabled: true,
-      onTap: onPressed,
-      excludeSemantics: true,
-      child: TvFocusable(
-        focusNode: focusNode,
-        focusScale: 1.025,
-        borderRadius: BorderRadius.circular(9),
-        onPressed: onPressed!,
-        onKeyEvent: (_, event) {
-          if (onBrowseEpisodes == null ||
-              event is! KeyDownEvent ||
-              event.logicalKey != LogicalKeyboardKey.arrowDown) {
-            return KeyEventResult.ignored;
-          }
-          onBrowseEpisodes!();
-          return KeyEventResult.handled;
-        },
-        child: content,
-      ),
-    );
-  }
-}
-
-class _EpisodeStepButton extends StatelessWidget {
-  const _EpisodeStepButton({
-    super.key,
-    required this.icon,
-    required this.label,
-    required this.onPressed,
-    required this.onBrowseEpisodes,
-    required this.focusNode,
-  });
-
-  final IconData icon;
-  final String label;
-  final VoidCallback? onPressed;
-  final VoidCallback? onBrowseEpisodes;
-  final FocusNode focusNode;
-
-  @override
-  Widget build(BuildContext context) {
-    final content = SizedBox(
-      width: 48,
-      height: 48,
-      child: Icon(icon, size: 22),
-    );
-    if (onPressed == null) {
-      return Semantics(
-        label: label,
-        button: true,
-        enabled: false,
-        child: Opacity(opacity: .32, child: content),
-      );
-    }
-    return Semantics(
-      label: label,
-      button: true,
-      enabled: true,
-      child: TvFocusable(
-        focusNode: focusNode,
-        focusScale: 1.04,
-        borderRadius: BorderRadius.circular(9),
-        onPressed: onPressed!,
-        onKeyEvent: (_, event) {
-          if (onBrowseEpisodes == null ||
-              event is! KeyDownEvent ||
-              event.logicalKey != LogicalKeyboardKey.arrowDown) {
-            return KeyEventResult.ignored;
-          }
-          onBrowseEpisodes!();
-          return KeyEventResult.handled;
-        },
-        child: content,
-      ),
     );
   }
 }
@@ -2889,28 +3380,10 @@ class _DetailsBack extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: TvFocusable(
-        autofocus: autofocus,
-        focusNode: focusNode,
-        onPressed: onPressed,
-        borderRadius: BorderRadius.circular(10),
-        child: ColoredBox(
-          color: Color(0xCC111111),
-          child: Padding(
-            padding: EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.arrow_back_rounded, size: 20),
-                SizedBox(width: 8),
-                Text(context.tr("Back")),
-              ],
-            ),
-          ),
-        ),
-      ),
+    return TetoBackButton(
+      autofocus: autofocus,
+      focusNode: focusNode,
+      onPressed: onPressed,
     );
   }
 }
@@ -2935,56 +3408,17 @@ class _DetailsError extends StatelessWidget {
         children: [
           _DetailsBack(onPressed: onBack, autofocus: true),
           Expanded(
-            child: Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.cloud_off_rounded,
-                    size: 66,
-                    color: context.appPalette.mutedText,
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    context.tr("Could not load anime"),
-                    style: Theme.of(context).textTheme.headlineSmall,
-                  ),
-                  const SizedBox(height: 8),
-                  Text(message, style: Theme.of(context).textTheme.bodyMedium),
-                  const SizedBox(height: 20),
-                  TvFocusable(
-                    onPressed: onRetry,
-                    child: ColoredBox(
-                      color: context.appPalette.primaryText,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 18,
-                          vertical: 11,
-                        ),
-                        child: Text(
-                          context.tr("Retry"),
-                          style: TextStyle(
-                            color: context.appPalette.background,
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
+            child: TetoBrowseStatus(
+              icon: Icons.cloud_off_rounded,
+              title: 'Could not load anime',
+              message: message,
+              actions: TetoRetryButton(onPressed: onRetry),
             ),
           ),
         ],
       ),
     );
   }
-}
-
-String _formatDuration(Duration value) {
-  final minutes = value.inMinutes;
-  final seconds = value.inSeconds.remainder(60).toString().padLeft(2, '0');
-  return '$minutes:$seconds';
 }
 
 void _openEpisode(

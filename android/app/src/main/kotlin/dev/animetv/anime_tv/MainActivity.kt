@@ -39,6 +39,7 @@ import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.embedding.engine.FlutterShellArgs
 import io.flutter.plugin.common.MethodChannel
 import dev.animetv.anime_tv.security.AppDeepLinkPolicy
 import dev.animetv.anime_tv.player.Media3FlutterBridge
@@ -52,20 +53,20 @@ import java.util.zip.ZipFile
 import kotlin.math.abs
 
 class MainActivity : FlutterActivity() {
-    @Volatile private var aniyomiDeveloperEnabled = false
-    private var aniyomiHost: dev.animetv.anime_tv.aniyomi.AniyomiNativeHost? = null
-    private var aniyomiChannel: MethodChannel? = null
     private val channelName = "dev.tetotv/android_tv"
     private lateinit var channel: MethodChannel
     private lateinit var mediaSession: MediaSessionCompat
     private var media3Bridge: Media3FlutterBridge? = null
+    private var settingsTransferDiscovery: SettingsTransferDiscovery? = null
     private var pendingApkInstallResult: MethodChannel.Result? = null
     private var pendingApkPath: String? = null
+    private var pendingApkTestInstall = false
     private var pendingVoiceSearchResult: MethodChannel.Result? = null
     private var pendingLocalMediaResult: MethodChannel.Result? = null
     private data class PendingMangaBackup(
         val result: MethodChannel.Result,
         val exporting: Boolean,
+        val settingsBackup: Boolean = false,
         var encryptedBytes: ByteArray? = null,
     )
     private var pendingMangaBackup: PendingMangaBackup? = null
@@ -95,6 +96,15 @@ class MainActivity : FlutterActivity() {
     override fun getInitialRoute(): String? =
         AppDeepLinkPolicy.initialRouteForExportedActivity()
 
+    override fun getFlutterShellArgs(): FlutterShellArgs = FlutterShellArgs(
+        FlutterRendererCompatibility.shellArguments(
+            original = super.getFlutterShellArgs().toArray().toList(),
+            sdk = Build.VERSION.SDK_INT,
+            manufacturer = Build.MANUFACTURER,
+            model = Build.MODEL,
+        ),
+    )
+
     override fun onNewIntent(intent: Intent) {
         sanitizeIncomingAppLink(intent)
         super.onNewIntent(intent)
@@ -119,7 +129,6 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        configureAniyomiChannel(flutterEngine)
         media3Bridge?.close()
         media3Bridge = Media3FlutterBridge(this, flutterEngine)
         channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
@@ -128,11 +137,37 @@ class MainActivity : FlutterActivity() {
         channel.setMethodCallHandler { call, result ->
             try {
                 when (call.method) {
+                    "restartApplication" -> {
+                        if (isFinishing || isDestroyed) {
+                            result.error("RESTART_UNAVAILABLE", "TetoTV cannot restart right now. Try again.", null)
+                        } else {
+                            // The foreground Activity owns a non-cached Flutter
+                            // engine. Recreating it destroys that engine, then
+                            // runs Dart main() before account/provider startup.
+                            // No alarm, background launch, or process kill: those
+                            // can leave TV/Fire OS users stranded at the launcher.
+                            recreate()
+                            result.success(true)
+                        }
+                    }
+                    "advertiseSettingsTransfer" -> {
+                        val nearby = settingsTransferDiscovery ?: SettingsTransferDiscovery(this).also { settingsTransferDiscovery = it }
+                        nearby.advertise(call.argument<String>("session"), call.argument<Int>("port"), isTelevision(), result)
+                    }
+                    "startSettingsTransferDiscovery" -> {
+                        val nearby = settingsTransferDiscovery ?: SettingsTransferDiscovery(this).also { settingsTransferDiscovery = it }
+                        nearby.start(result)
+                    }
+                    "listSettingsTransferDevices" -> result.success(settingsTransferDiscovery?.snapshot() ?: emptyList<Map<String, Any>>())
+                    "stopSettingsTransferDiscovery" -> { settingsTransferDiscovery?.stopDiscovery(); result.success(null) }
+                    "stopSettingsTransferNearby" -> { settingsTransferDiscovery?.close(); result.success(null) }
                     "isTelevision" -> result.success(isTelevision())
                     "getDeviceProfile" -> result.success(deviceProfile())
                     "getAppVersion" -> result.success(appVersion())
                     "inspectApk" -> result.success(inspectApk(call.argument<String>("path")))
                     "installApk" -> installApk(call.argument<String>("path"), result)
+                    "installTestApk" -> installApk(call.argument<String>("path"), result, testInstall = true)
+                    "getTestApkInstallStatus" -> result.success(TestApkSelfUpdater.status(this))
                     "voiceSearch" -> startVoiceSearch(result)
                     "pickLocalVideo" -> pickLocalVideo(result)
                     "transcodeMangaArtwork" -> {
@@ -148,6 +183,14 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     "importMangaBackup" -> startMangaBackupPicker(result, encryptedJson = null)
+                    "importSettingsBackup" -> startMangaBackupPicker(result, encryptedJson = null, settingsBackup = true)
+                    "exportSettingsBackup" -> startMangaBackupPicker(
+                        result,
+                        encryptedJson = call.argument<String>("encryptedJson"),
+                        suggestedName = call.argument<String>("suggestedName"),
+                        exporting = true,
+                        settingsBackup = true,
+                    )
                     "exportMangaBackup" -> startMangaBackupPicker(
                         result,
                         encryptedJson = call.argument<String>("encryptedJson"),
@@ -195,6 +238,22 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "clearAppCache" -> clearAppCacheAsync(result)
+                    "recordPlayerCrashPhase" -> {
+                        val context = applicationContext
+                        val eventCode = call.argument<String>("eventCode")
+                        if (!AnonymousCrashStore.isPlayerBreadcrumb(eventCode)) {
+                            result.success(null)
+                        } else {
+                            runPlatformBlockingOperation(
+                                result = result,
+                                operationName = "Record player lifecycle",
+                                operation = {
+                                    AnonymousCrashStore.recordBreadcrumb(context, eventCode!!)
+                                    null
+                                },
+                            )
+                        }
+                    }
                     "setAnonymousCrashReportingEnabled" -> {
                         val context = applicationContext
                         val enabled = call.argument<Boolean>("enabled") ?: false
@@ -433,22 +492,24 @@ class MainActivity : FlutterActivity() {
         encryptedJson: String?,
         suggestedName: String? = null,
         exporting: Boolean = false,
+        settingsBackup: Boolean = false,
     ) {
         if (pendingMangaBackup != null) {
             result.error("MANGA_BACKUP_BUSY", "A manga backup operation is already open.", null)
             return
         }
-        val pending = PendingMangaBackup(result, exporting)
+        val pending = PendingMangaBackup(result, exporting, settingsBackup)
         pendingMangaBackup = pending
         fun launchPicker() {
             if (pendingMangaBackup !== pending || isFinishing || isDestroyed) return
             val picker = Intent(if (exporting) Intent.ACTION_CREATE_DOCUMENT else Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 type = "application/json"
+                if (settingsBackup) putExtra(Intent.EXTRA_LOCAL_ONLY, true)
                 if (exporting) {
                     putExtra(Intent.EXTRA_TITLE, suggestedName?.takeIf {
                         Regex("[A-Za-z0-9_-]{1,75}\\.json").matches(it)
-                    } ?: "TetoTV-Manga-Backup.json")
+                    } ?: if (settingsBackup) "TetoTV-Settings-Backup.json" else "TetoTV-Manga-Backup.json")
                     addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
                 } else {
                     putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/json", "text/plain", "application/octet-stream"))
@@ -471,13 +532,17 @@ class MainActivity : FlutterActivity() {
             platformBlockingExecutor.execute {
                 val bytes = runCatching {
                     val text = encryptedJson ?: error("Missing encrypted backup.")
-                    val encoded = MangaBackupDocumentCodec.encoded(text)
+                    val encoded = MangaBackupDocumentCodec.encoded(text,
+                        if (settingsBackup) MangaBackupDocumentCodec.SETTINGS_MAX_BYTES else MangaBackupDocumentCodec.MAX_BYTES)
                     // The Dart service validates the complete schema and AEAD;
-                    // native export also refuses obvious plaintext documents.
+                    // Unprotected SETTINGS files require an explicit Dart UI
+                    // warning. Manga backup files remain encrypted-only.
                     val envelope = org.json.JSONObject(text)
-                    require(envelope.optString("format") == "tetotv-manga-backup")
-                    require(envelope.optString("cipher") == "AES-256-GCM")
-                    require(envelope.optString("ciphertext").isNotEmpty())
+                    require(envelope.optString("format") == if (settingsBackup) "tetotv-settings-backup" else "tetotv-manga-backup")
+                    val encrypted = envelope.optString("cipher") == "AES-256-GCM" && envelope.optString("ciphertext").isNotEmpty()
+                    val plainSettings = settingsBackup && envelope.optInt("version") == 2 &&
+                        envelope.optString("protection") == "none" && envelope.optJSONObject("data") != null
+                    require(encrypted || plainSettings)
                     encoded
                 }
                 platformResultHandler.post {
@@ -520,14 +585,16 @@ class MainActivity : FlutterActivity() {
             platformBlockingExecutor.execute {
                 val outcome = runCatching {
                     if (exporting) {
-                        require(bytes != null && bytes.size <= MangaBackupDocumentCodec.MAX_BYTES)
+                        require(bytes != null && bytes.size <= if (pending.settingsBackup)
+                            MangaBackupDocumentCodec.SETTINGS_MAX_BYTES else MangaBackupDocumentCodec.MAX_BYTES)
                         resolver.openOutputStream(uri, "wt")?.use { stream ->
                             stream.write(bytes)
                             stream.flush()
                         } ?: error("Document is not writable.")
                         true
                     } else {
-                        resolver.openInputStream(uri)?.use(MangaBackupDocumentCodec::readUtf8)
+                        resolver.openInputStream(uri)?.use { input -> MangaBackupDocumentCodec.readUtf8(input,
+                            if (pending.settingsBackup) MangaBackupDocumentCodec.SETTINGS_MAX_BYTES else MangaBackupDocumentCodec.MAX_BYTES) }
                             ?: error("Document is not readable.")
                     }
                 }
@@ -715,6 +782,11 @@ class MainActivity : FlutterActivity() {
         if (externalProxyHandoffActive) externalProxyHandoffBackgrounded = true
         AnonymousCrashStore.recordBreadcrumb(this, "activity_paused")
         super.onPause()
+    }
+
+    override fun onStop() {
+        settingsTransferDiscovery?.close()
+        super.onStop()
     }
 
     override fun onResume() {
@@ -973,8 +1045,10 @@ class MainActivity : FlutterActivity() {
         if (requestCode == APK_INSTALL_PERMISSION_REQUEST_CODE) {
             val pending = pendingApkInstallResult
             val path = pendingApkPath
+            val testInstall = pendingApkTestInstall
             pendingApkInstallResult = null
             pendingApkPath = null
+            pendingApkTestInstall = false
             if (pending == null || path == null) return
             if (
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -1007,8 +1081,7 @@ class MainActivity : FlutterActivity() {
                     )
                     return
                 }
-                launchApkInstaller(File(path))
-                pending.success("launched")
+                launchVerifiedApk(File(path), pending, testInstall)
             } catch (error: Throwable) {
                 pending.error("APK_INSTALL", error.message, null)
             }
@@ -1175,11 +1248,17 @@ class MainActivity : FlutterActivity() {
         return mapOf(
             "versionName" to (info.versionName ?: "unknown"),
             "versionCode" to versionCode,
+            // Local install/update detection only; never sent to the server.
+            "installationRevision" to info.lastUpdateTime.toString(),
         )
     }
 
     @Suppress("DEPRECATION")
-    private fun installApk(path: String?, result: MethodChannel.Result) {
+    private fun installApk(
+        path: String?,
+        result: MethodChannel.Result,
+        testInstall: Boolean = false,
+    ) {
         if (pendingApkInstallResult != null) {
             result.error("APK_INSTALL_BUSY", "An update install is already pending.", null)
             return
@@ -1208,6 +1287,7 @@ class MainActivity : FlutterActivity() {
         ) {
             pendingApkInstallResult = result
             pendingApkPath = file.absolutePath
+            pendingApkTestInstall = testInstall
             try {
                 startActivityForResult(
                     Intent(
@@ -1219,12 +1299,29 @@ class MainActivity : FlutterActivity() {
             } catch (error: Throwable) {
                 pendingApkInstallResult = null
                 pendingApkPath = null
+                pendingApkTestInstall = false
                 result.error("APK_INSTALL_PERMISSION", error.message, null)
             }
             return
         }
-        launchApkInstaller(file)
-        result.success("launched")
+        launchVerifiedApk(file, result, testInstall)
+    }
+
+    private fun launchVerifiedApk(
+        file: File,
+        result: MethodChannel.Result,
+        testInstall: Boolean,
+    ) {
+        if (testInstall && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runPlatformBlockingOperation(
+                result = result,
+                operationName = "Prepare signed test update",
+                operation = { TestApkSelfUpdater.commit(applicationContext, file) },
+            )
+        } else {
+            launchApkInstaller(file)
+            result.success("launched")
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -1554,6 +1651,8 @@ class MainActivity : FlutterActivity() {
             "manufacturer" to Build.MANUFACTURER,
             "model" to Build.MODEL,
             "sdk" to Build.VERSION.SDK_INT,
+            "osVersion" to Build.VERSION.RELEASE,
+            "osBuild" to Build.ID,
             "abis" to Build.SUPPORTED_ABIS.toList(),
             "displayModes" to modes,
             "hdrTypes" to hdrTypes,
@@ -1823,98 +1922,12 @@ class MainActivity : FlutterActivity() {
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         media3Bridge?.close()
         media3Bridge = null
-        aniyomiDeveloperEnabled = false
-        aniyomiHost?.close()
-        aniyomiHost = null
-        aniyomiChannel?.setMethodCallHandler(null)
-        aniyomiChannel = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
-    private fun configureAniyomiChannel(engine: FlutterEngine) {
-        aniyomiHost?.close()
-        aniyomiDeveloperEnabled = false
-        aniyomiHost = dev.animetv.anime_tv.aniyomi.AniyomiNativeHost(applicationContext) {
-            aniyomiDeveloperEnabled && !isFinishing && !isDestroyed
-        }
-        aniyomiChannel?.setMethodCallHandler(null)
-        aniyomiChannel = MethodChannel(engine.dartExecutor.binaryMessenger, "dev.animetv.anime_tv/aniyomi").also { bridge ->
-            bridge.setMethodCallHandler { call, result ->
-                val host = aniyomiHost
-                try {
-                    if (host == null) {
-                        result.success(mapOf("ok" to false, "error" to "disabled"))
-                    } else if (call.method == "configure") {
-                        aniyomiDeveloperEnabled = call.argument<Boolean>("enabled") == true
-                        if (!aniyomiDeveloperEnabled) {
-                            if (call.argument<Boolean>("revokeApprovals") == true) host.revoke()
-                            else host.disable()
-                        }
-                        result.success(mapOf("ok" to true, "data" to host.status()))
-                    } else if (!aniyomiDeveloperEnabled) {
-                        result.success(mapOf("ok" to false, "error" to "disabled"))
-                    } else {
-                        when (call.method) {
-                            "status" -> result.success(mapOf("ok" to true, "data" to host.status()))
-                            "inspect" -> host.inspectApk(call.argument<String>("path") ?: "", call.argument<String>("kind") ?: "") { value ->
-                                platformResultHandler.post { result.success(value) }
-                            }
-                            "approve" -> {
-                                val inspectionId = call.argument<String>("inspectionId") ?: ""
-                                platformBlockingExecutor.execute {
-                                    val approved = host.approve(inspectionId)
-                                    platformResultHandler.post { result.success(approved) }
-                                }
-                            }
-                            "list" -> result.success(mapOf("ok" to true, "data" to mapOf("extensions" to host.listApproved())))
-                            "request" -> host.request(call.arguments as? Map<*, *> ?: emptyMap<String, Any>()) { value ->
-                                platformResultHandler.post { result.success(value) }
-                            }
-                            "fetchImage" -> host.fetchImage(
-                                call.arguments as? Map<*, *> ?: emptyMap<String, Any>(),
-                            ) { value ->
-                                platformResultHandler.post { result.success(value) }
-                            }
-                            "revoke" -> {
-                                host.revoke(call.argument<String>("extensionId"))
-                                result.success(mapOf("ok" to true, "data" to emptyMap<String, Any>()))
-                            }
-                            "cancel" -> {
-                                val rawRequestId = call.argument<Number>("requestId")
-                                if (rawRequestId == null) {
-                                    // Backwards-compatible legacy cancellation was process-wide.
-                                    host.cancelRequests()
-                                    result.success(mapOf("ok" to true, "data" to emptyMap<String, Any>()))
-                                } else {
-                                    val requestId = rawRequestId.toLong()
-                                    if (!rawRequestId.toDouble().isFinite() ||
-                                        rawRequestId.toDouble() != requestId.toDouble() ||
-                                        requestId !in 1..Int.MAX_VALUE.toLong()
-                                    ) {
-                                        result.success(mapOf("ok" to false, "error" to "invalid_request"))
-                                    } else {
-                                        host.cancelRequest(requestId)
-                                        result.success(mapOf("ok" to true, "data" to emptyMap<String, Any>()))
-                                    }
-                                }
-                            }
-                            else -> result.notImplemented()
-                        }
-                    }
-                } catch (_: Exception) {
-                    // Never return provider exception text, file paths, or credentials.
-                    result.success(mapOf("ok" to false, "error" to "native_failure"))
-                }
-            }
-        }
-    }
-
     override fun onDestroy() {
-        aniyomiDeveloperEnabled = false
-        aniyomiHost?.close()
-        aniyomiHost = null
-        aniyomiChannel?.setMethodCallHandler(null)
-        aniyomiChannel = null
+        settingsTransferDiscovery?.close()
+        settingsTransferDiscovery = null
         media3Bridge?.close()
         media3Bridge = null
         AnonymousCrashStore.recordBreadcrumb(this, "activity_destroyed")
@@ -1935,6 +1948,7 @@ class MainActivity : FlutterActivity() {
         )
         pendingApkInstallResult = null
         pendingApkPath = null
+        pendingApkTestInstall = false
         pendingVoiceSearchResult?.error(
             "VOICE_SEARCH_DESTROYED",
             "The Android TV activity closed before voice search returned.",

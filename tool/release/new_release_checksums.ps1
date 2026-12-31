@@ -27,14 +27,14 @@ if (Test-Path -LiteralPath $resolvedOutput) {
 
 $apkName = [IO.Path]::GetFileName($resolvedApk)
 $sourceName = [IO.Path]::GetFileName($resolvedNativeSource)
-if ($apkName -notmatch '^TetoTV-v[12]\.\d+\.\d+-universal\.apk$') {
+if ($apkName -notmatch '^TetoTV-v(?:0\.[1-9]\d*|1\.\d+(?:\.\d+)?|2\.\d+\.\d+)-universal\.apk$') {
     throw "APK name is not canonical: $apkName"
 }
-if ($sourceName -notmatch '^TetoTV-v[12]\.\d+\.\d+-native-playback-sources\.zip$') {
+if ($sourceName -notmatch '^TetoTV-v(?:0\.[1-9]\d*|1\.\d+(?:\.\d+)?|2\.\d+\.\d+)-native-playback-sources\.zip$') {
     throw "Native source bundle name is not canonical: $sourceName"
 }
-$apkTag = [regex]::Match($apkName, '^TetoTV-(v[12]\.\d+\.\d+)-').Groups[1].Value
-$sourceTag = [regex]::Match($sourceName, '^TetoTV-(v[12]\.\d+\.\d+)-').Groups[1].Value
+$apkTag = [regex]::Match($apkName, '^TetoTV-(v(?:0\.[1-9]\d*|1\.\d+(?:\.\d+)?|2\.\d+\.\d+))-').Groups[1].Value
+$sourceTag = [regex]::Match($sourceName, '^TetoTV-(v(?:0\.[1-9]\d*|1\.\d+(?:\.\d+)?|2\.\d+\.\d+))-').Groups[1].Value
 if ($apkTag -cne $sourceTag) {
     throw "APK and native source bundle versions do not match."
 }

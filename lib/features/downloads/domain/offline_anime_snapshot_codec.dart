@@ -80,6 +80,8 @@ Map<String, Object?> _encodeAnime(
   'nextAiringAt': anime.nextAiringAt?.toUtc().toIso8601String(),
   'isAdult': anime.isAdult,
   'metadataSource': anime.metadataSource.name,
+  'hasJapaneseVoiceCast': anime.hasJapaneseVoiceCast,
+  'countryOfOrigin': anime.countryOfOrigin,
   'studios': [
     for (final studio in anime.studios)
       <String, Object?>{'id': studio.id, 'name': studio.name},
@@ -165,6 +167,8 @@ AnimeSummary _decodeAnime(
     nextAiringAt: _dateTime(value['nextAiringAt']),
     isAdult: value['isAdult'] == true,
     metadataSource: metadataSource,
+    hasJapaneseVoiceCast: value['hasJapaneseVoiceCast'] == true,
+    countryOfOrigin: _nonEmptyString(value['countryOfOrigin']),
     studios: _decodeStudios(value['studios']),
     staff: _decodePeople(value['staff']),
     characters: _decodeCharacters(value['characters']),

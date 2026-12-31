@@ -2,6 +2,10 @@ import 'package:anime_tv/core/widgets/copyable_qr_interaction.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'dart:io';
+import 'package:analyzer/dart/analysis/utilities.dart';
+import 'package:analyzer/dart/ast/ast.dart';
+import 'package:analyzer/dart/ast/visitor.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -61,13 +65,90 @@ void main() {
     expect(clipboardText, encodedUrl);
     expect(find.text('Pairing link copied.'), findsOneWidget);
   });
+
+  testWidgets(
+    'expired click window and changed QR each require two fresh taps',
+    (tester) async {
+      await tester.pumpWidget(_testApp());
+      await tester.tap(find.byType(CopyableQrInteraction));
+      await tester.pump(const Duration(seconds: 1));
+      await tester.tap(find.byType(CopyableQrInteraction));
+      await tester.pump();
+      expect(clipboardText, isNull);
+      await tester.pumpWidget(_testApp(data: 'https://example.com/new-code'));
+      await tester.tap(find.byType(CopyableQrInteraction));
+      await tester.pump();
+      expect(clipboardText, isNull);
+      await tester.tap(find.byType(CopyableQrInteraction));
+      await tester.pump();
+      expect(clipboardText, 'https://example.com/new-code');
+    },
+  );
+
+  testWidgets('remote hold does not count as double selection', (tester) async {
+    final focus = FocusNode();
+    addTearDown(focus.dispose);
+    await tester.pumpWidget(_testApp(focusNode: focus));
+    focus.requestFocus();
+    await tester.pump();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.select);
+    await tester.sendKeyRepeatEvent(LogicalKeyboardKey.select);
+    await tester.pump();
+    expect(clipboardText, isNull);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.select);
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  test('every rendered QR in the app has the shared clipboard interaction', () {
+    var count = 0;
+    for (final file
+        in Directory('lib')
+            .listSync(recursive: true)
+            .whereType<File>()
+            .where((f) => f.path.endsWith('.dart'))) {
+      final visitor = _QrVisitor((node) {
+        count++;
+        var parent = node.parent;
+        while (parent != null &&
+            !((parent is InstanceCreationExpression &&
+                    parent.constructorName.type.name.lexeme ==
+                        'CopyableQrInteraction') ||
+                (parent is MethodInvocation &&
+                    parent.methodName.name == 'CopyableQrInteraction'))) {
+          parent = parent.parent;
+        }
+        expect(parent, isNotNull, reason: 'Uncopyable QR in ${file.path}');
+      });
+      parseString(content: file.readAsStringSync()).unit.accept(visitor);
+    }
+    expect(count, greaterThanOrEqualTo(6));
+  });
 }
 
-Widget _testApp({FocusNode? focusNode}) => MaterialApp(
+class _QrVisitor extends RecursiveAstVisitor<void> {
+  _QrVisitor(this.found);
+  final void Function(AstNode) found;
+  @override
+  void visitMethodInvocation(MethodInvocation node) {
+    if (node.methodName.name == 'QrImageView') found(node);
+    super.visitMethodInvocation(node);
+  }
+
+  @override
+  void visitInstanceCreationExpression(InstanceCreationExpression node) {
+    if (node.constructorName.type.name.lexeme == 'QrImageView') found(node);
+    super.visitInstanceCreationExpression(node);
+  }
+}
+
+Widget _testApp({
+  FocusNode? focusNode,
+  String data = 'https://example.com/pair?code=ABC123',
+}) => MaterialApp(
   home: Scaffold(
     body: Center(
       child: CopyableQrInteraction(
-        data: 'https://example.com/pair?code=ABC123',
+        data: data,
         semanticsLabel: 'Pairing QR code',
         confirmationMessage: 'Pairing link copied.',
         focusNode: focusNode,

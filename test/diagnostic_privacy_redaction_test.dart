@@ -6,6 +6,17 @@ import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('torrent metadata recovery details survive privacy redaction', () {
+    const details = {
+      'stage': 'metadata',
+      'reason': 'metadata_timeout',
+      'source_kind': 'direct_torrent',
+      'elapsed_ms': 45000,
+      'outcome': 'recoverable',
+    };
+    expect(sanitizeDiagnosticContext(details), details);
+  });
+
   test(
     'redacts media filenames, encoded URLs, private hosts, and auth headers',
     () {

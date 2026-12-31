@@ -2,6 +2,7 @@ import 'package:anime_tv/core/platform/android_tv_bridge.dart';
 import 'package:anime_tv/features/tracking/data/simkl_account_session.dart';
 import 'package:anime_tv/features/tracking/data/simkl_api_client.dart';
 import 'package:anime_tv/features/tracking/domain/tracking_repository.dart';
+import 'package:anime_tv/features/tracking/domain/anime_tracking_editor.dart';
 
 typedef SimklClientIdLoader = Future<String?> Function();
 typedef SimklAppVersionLoader = Future<String> Function();
@@ -10,7 +11,9 @@ class SimklTrackingRepository
     implements
         TrackingRepository,
         ExternalIdTrackingRepository,
-        ResolvedStatusTrackingRepository {
+        AutomaticCompletionTrackingRepository,
+        ResolvedStatusTrackingRepository,
+        AnimeTrackingEditorRepository {
   factory SimklTrackingRepository({
     required String accessToken,
     required SimklClientIdLoader clientIdLoader,
@@ -49,6 +52,35 @@ class SimklTrackingRepository
   Future<SimklAccountSession>? _sessionRequest;
 
   Future<SimklUserProfile> profile() async => (await _session()).profile();
+
+  @override
+  Future<AnimeTrackingEditorState> readAnimeEditor(TrackingMediaIds ids) async {
+    final row = await _completionRow(await _session(), _simklIds(ids));
+    return AnimeTrackingEditorState(
+      scale: AnimeScoreScale.ten,
+      score: row?.score == 0 ? null : row?.score,
+      status: row == null ? null : _trackingStatus(row.status),
+    );
+  }
+
+  @override
+  Future<void> updateAnimeScore({
+    required TrackingMediaIds ids,
+    required double? score,
+    required AnimeScoreScale expectedScale,
+  }) async {
+    AnimeScoreScale.ten.validate(score);
+    final session = await _session();
+    final row = await _completionRow(session, _simklIds(ids));
+    // Rating an absent SIMKL title implicitly changes its list membership.
+    if (row == null) {
+      throw StateError('Choose a watch status before rating on SIMKL.');
+    }
+    await session.setRating(
+      ids: SimklMediaIds(simkl: row.simklId),
+      rating: score?.toInt(),
+    );
+  }
 
   @override
   Future<List<TrackedAnime>> list(TrackingListStatus status) async {
@@ -123,6 +155,70 @@ class SimklTrackingRepository
         completedEpisodes: completedEpisodes,
       );
     }
+  }
+
+  @override
+  Future<void> updateProgressAndCompletion({
+    required TrackingMediaIds ids,
+    required int completedEpisodes,
+  }) async {
+    if (completedEpisodes <= 0) {
+      throw ArgumentError.value(completedEpisodes, 'completedEpisodes');
+    }
+    final session = await _session();
+    final simklIds = _simklIds(ids);
+    // Reject conflicting stable mappings before any history/status mutation.
+    await _completionRow(session, simklIds);
+    await updateProgressByIds(ids: ids, completedEpisodes: completedEpisodes);
+    final row = await _completionRow(session, simklIds);
+    if (row == null) {
+      throw StateError('SIMKL completion metadata is not available yet.');
+    }
+    final metadata = await session.client.animeCompletionMetadata(
+      SimklAnimeId(row.simklId),
+    );
+    if (trackingSeriesIsComplete(
+      completedEpisodes: completedEpisodes,
+      totalEpisodes: metadata.totalEpisodes,
+      finishedAiring: metadata.finishedAiring,
+    )) {
+      final actual = await session.setStatus(
+        ids: SimklMediaIds(simkl: row.simklId),
+        status: 'completed',
+      );
+      if (actual != 'completed') {
+        // SIMKL can normalize a request back to Watching if its catalog changed.
+        // Do not call this delivered until the service confirms Completed.
+        throw StateError('SIMKL has not confirmed Completed status.');
+      }
+    }
+  }
+
+  Future<SimklAnimeListEntry?> _completionRow(
+    SimklAccountSession session,
+    SimklMediaIds ids,
+  ) async {
+    final matches = (await session.animeLibrary())
+        .where(
+          (row) =>
+              (ids.simkl != null && ids.simkl == row.simklId) ||
+              (ids.anilist != null && ids.anilist == row.anilistId) ||
+              (ids.mal != null && ids.mal == row.malId),
+        )
+        .toList();
+    if (matches.length > 1) {
+      throw StateError('SIMKL returned ambiguous completion mappings.');
+    }
+    final row = matches.firstOrNull;
+    if (row != null &&
+        ((ids.simkl != null && ids.simkl != row.simklId) ||
+            (ids.anilist != null &&
+                row.anilistId != null &&
+                ids.anilist != row.anilistId) ||
+            (ids.mal != null && row.malId != null && ids.mal != row.malId))) {
+      throw StateError('SIMKL returned conflicting completion mappings.');
+    }
+    return row;
   }
 
   @override

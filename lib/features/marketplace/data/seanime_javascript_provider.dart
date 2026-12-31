@@ -5,10 +5,13 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:anime_tv/core/config/feature_availability.dart';
 import 'package:anime_tv/core/preferences/caption_language.dart';
 import 'package:anime_tv/core/preferences/playback_audio_preference.dart';
 import 'package:anime_tv/features/marketplace/domain/addon_models.dart';
+import 'package:anime_tv/features/marketplace/domain/web_provider_search_cancelled.dart';
 import 'package:anime_tv/features/marketplace/data/public_https_dio.dart';
+import 'package:anime_tv/features/marketplace/data/native_provider_worker_policy.dart';
 import 'package:anime_tv/features/manga/domain/manga_extension_models.dart';
 import 'package:anime_tv/features/streaming/domain/episode_identity_guard.dart';
 import 'package:anime_tv/features/streaming/domain/stream_resolver.dart';
@@ -17,9 +20,12 @@ import 'package:flutter/services.dart';
 import 'package:flutter_js/flutter_js.dart';
 import 'package:flutter_js/quickjs/quickjs_runtime2.dart';
 
+export 'package:anime_tv/features/marketplace/domain/web_provider_search_cancelled.dart';
+
 const seanimeProviderRuntimeLimit = Duration(milliseconds: 10500);
 const seanimeHlsEnrichmentBudget = Duration(milliseconds: 700);
 const seanimeMaximumExternalAudioTracks = 8;
+final _nativeProviderWorkers = NativeProviderWorkerPool();
 
 abstract interface class WebStreamingProvider {
   String get id;
@@ -28,13 +34,6 @@ abstract interface class WebStreamingProvider {
     EpisodeReference episode, {
     WebProviderCancellation? cancellation,
   });
-}
-
-class WebProviderSearchCancelled implements Exception {
-  const WebProviderSearchCancelled();
-
-  @override
-  String toString() => 'Web provider search cancelled.';
 }
 
 /// Cooperative cancellation shared by the provider worker pool and the
@@ -227,6 +226,11 @@ class SeanimeJavascriptProvider implements WebStreamingProvider {
           matchedEpisodeNumber: matchedEpisodeNumber,
           matchedSeasonNumber: matchedSeasonNumber,
           matchedSeriesTitle: matchedSeriesTitle,
+          matchedSeriesIds:
+              providerEpisodeIdentityFromWire({
+                'seriesIds': item['matchedSeriesIds'],
+              })?.seriesIds ??
+              const {},
         ),
       );
     }
@@ -312,6 +316,15 @@ class SeanimeJavascriptMangaProvider {
           title: title,
           synonyms: synonyms,
           year: _boundedMangaYear(item['year']),
+          metadata: MangaExtensionMetadata(
+            description: _optionalMangaProviderString(
+              item['description'],
+              maximum: 24000,
+            ),
+            author: _optionalMangaProviderString(item['author'], maximum: 512),
+            artist: _optionalMangaProviderString(item['artist'], maximum: 512),
+            genre: _optionalMangaProviderString(item['genre'], maximum: 1024),
+          ),
           image: image,
           imageHeaders: image == null
               ? const <String, String>{}
@@ -1597,9 +1610,17 @@ Future<List<Map<String, dynamic>>> _runProviderIsolate(
   required Duration timeout,
   WebProviderCancellation? cancellation,
 }) async {
+  if (!FeatureAvailability.seanimeSources) {
+    throw UnsupportedError('Seanime runtime is archived.');
+  }
   cancellation?.throwIfCancelled();
+  final workerLease = _nativeProviderWorkers.tryAcquire();
+  if (workerLease == null) {
+    throw StateError('Provider workers are still stopping. Try again shortly.');
+  }
   final responses = ReceivePort();
   final errors = ReceivePort();
+  final exits = ReceivePort();
   final completed = Completer<List<Map<String, dynamic>>>();
   final isolateStopped = Completer<void>();
   Isolate? isolate;
@@ -1609,14 +1630,14 @@ Future<List<Map<String, dynamic>>> _runProviderIsolate(
   StreamSubscription<dynamic>? errorSubscription;
   Timer? deadline;
   void Function()? removeCancellationListener;
+  // Keep this separate from result delivery: the parent may stop waiting for
+  // results before a wedged native worker can return safely to its event loop.
+  final exitSubscription = exits.listen((dynamic _) {
+    workerLease.release();
+    if (!isolateStopped.isCompleted) isolateStopped.complete();
+    exits.close();
+  });
   try {
-    removeCancellationListener = cancellation?.addListener(() {
-      cancellationRequested = true;
-      controlPort?.send('cancel');
-      if (!completed.isCompleted) {
-        completed.completeError(const WebProviderSearchCancelled());
-      }
-    });
     isolate = await Isolate.spawn<List<Object?>>(
       _providerIsolateEntry,
       [responses.sendPort, input],
@@ -1626,9 +1647,11 @@ Future<List<Map<String, dynamic>>> _runProviderIsolate(
       paused: true,
       debugName: 'TetoTV provider ${input['id']}',
     );
+    // The worker is still paused. Register an independent lifetime listener
+    // before it runs, while preserving result/onExit FIFO on the result port.
+    isolate.addOnExitListener(exits.sendPort);
     responseSubscription = responses.listen((dynamic message) {
       if (message == null) {
-        if (!isolateStopped.isCompleted) isolateStopped.complete();
         if (!completed.isCompleted) {
           completed.completeError(
             StateError('Provider worker exited before returning a result.'),
@@ -1684,6 +1707,16 @@ Future<List<Map<String, dynamic>>> _runProviderIsolate(
         );
       }
     });
+    // Register after the asynchronous spawn. addListener immediately invokes
+    // the callback for an already-cancelled search, and the await below
+    // handles that error in the same turn before it can reach the app hook.
+    removeCancellationListener = cancellation?.addListener(() {
+      cancellationRequested = true;
+      controlPort?.send('cancel');
+      if (!completed.isCompleted) {
+        completed.completeError(const WebProviderSearchCancelled());
+      }
+    });
     final pauseCapability = isolate.pauseCapability;
     if (pauseCapability != null) isolate.resume(pauseCapability);
     return await completed.future;
@@ -1691,25 +1724,26 @@ Future<List<Map<String, dynamic>>> _runProviderIsolate(
     removeCancellationListener?.call();
     deadline?.cancel();
     // Let the worker unwind _executeProvider's finally block and free its
-    // native QuickJS heap. A forced kill remains a bounded fallback for a
-    // wedged native call, but is no longer the normal cancellation path.
-    if (!isolateStopped.isCompleted) {
+    // native QuickJS heap. Never interrupt an active native callback with an
+    // immediate kill: doing so can crash the entire app in the FFI return stub.
+    if (isolate != null && !isolateStopped.isCompleted) {
       cancellationRequested = true;
       controlPort?.send('cancel');
       try {
         // The native bytecode deadline is six seconds. Waiting beyond it lets
         // even a worker currently stuck in synchronous JavaScript unwind and
-        // dispose its 48 MiB-bounded heap before forced termination.
+        // dispose its 48 MiB-bounded heap before requesting event-boundary exit.
         await isolateStopped.future.timeout(const Duration(milliseconds: 7500));
       } on TimeoutException {
-        isolate?.kill(priority: Isolate.immediate);
+        isolate.kill(priority: nativeProviderWorkerShutdownPriority);
         try {
           await isolateStopped.future.timeout(
             const Duration(milliseconds: 250),
           );
         } on TimeoutException {
-          // The isolate is already kill-requested; closing local ports below
-          // prevents this search from retaining any Dart-side resources.
+          // Do not escalate to immediate kill. Keep the independent exit
+          // listener and worker slot until this native call actually unwinds.
+          // New searches cannot spawn unlimited replacement native heaps.
         }
       }
     }
@@ -1717,6 +1751,11 @@ Future<List<Map<String, dynamic>>> _runProviderIsolate(
     await errorSubscription?.cancel();
     responses.close();
     errors.close();
+    if (isolate == null) {
+      workerLease.release();
+      await exitSubscription.cancel();
+      exits.close();
+    }
   }
 }
 
@@ -1945,6 +1984,7 @@ Future<List<Map<String, dynamic>>> _executeProvider(
             ).slice(0, 8);
           const episodeNumber = ${input['episode']};
           const requestedSeason = ${input['requestedSeason'] ?? 'null'};
+          const requestedMalId = ${input['malId'] ?? 'null'};
           const preferredSubtitleLanguage = ${jsonEncode(input['preferredSubtitleLanguage'] ?? 'eng')};
           const preferredAudioMode = ${jsonEncode(input['preferredAudioMode'] ?? 'all')};
           // Match Seanime's documented provider contract exactly. Providers
@@ -2171,7 +2211,12 @@ Future<List<Map<String, dynamic>>> _executeProvider(
           // Playback identity must use only provider-owned episode fields or
           // explicit episode syntax. A numeric URL/id segment can help legacy
           // lookup, but is not trustworthy enough to reject playback.
-          const explicitEpisodeNumberOf = item => {
+          const episodeNumberInText = raw => {
+            const text = String(raw || '');
+            const match = text.match(/(?:^|[^a-z0-9])(?:s\\d{1,3}\\s*e|episodes?|ep|e)\\s*[-_.:#]?\\s*([0-9]+(?:\\.[0-9]+)?)/i);
+            return match ? Number(match[1]) : NaN;
+          };
+          const structuredEpisodeNumberOf = item => {
             if (!item || typeof item !== 'object') return NaN;
             const values = [
               item.number, item.episodeNumber, item.episode_number,
@@ -2180,21 +2225,19 @@ Future<List<Map<String, dynamic>>> _executeProvider(
             for (const raw of values) {
               if (raw == null || raw === '') continue;
               const direct = Number(raw);
-              if (Number.isInteger(direct) && direct > 0) return direct;
-              const text = String(raw);
-              let match = text.match(/s\\d{1,3}\\s*e([0-9]+)/i);
-              if (!match) {
-                match = text.match(/(?:episode|ep|e)\\s*[-_.:#]?\\s*([0-9]+)/i);
-              }
-              if (match) return Number(match[1]);
+              if (Number.isFinite(direct) && direct > 0) return direct;
+              const embedded = episodeNumberInText(raw);
+              if (Number.isFinite(embedded)) return embedded;
             }
+            return NaN;
+          };
+          const explicitEpisodeNumberOf = item => {
+            if (!item || typeof item !== 'object') return NaN;
+            const structured = structuredEpisodeNumberOf(item);
+            if (Number.isFinite(structured)) return structured;
             for (const raw of [item.title, item.name, item.label]) {
-              const text = String(raw || '');
-              let match = text.match(/s\\d{1,3}\\s*e([0-9]+)/i);
-              if (!match) {
-                match = text.match(/(?:episode|ep|e)\\s*[-_.:#]?\\s*([0-9]+)/i);
-              }
-              if (match) return Number(match[1]);
+              const embedded = episodeNumberInText(raw);
+              if (Number.isFinite(embedded)) return embedded;
             }
             return NaN;
           };
@@ -2728,13 +2771,22 @@ Future<List<Map<String, dynamic>>> _executeProvider(
                   score(candidateName, title),
                 );
                 const mediaId = valueFrom(item, ['anilistId', 'aniListId', 'idAniList']);
-                const idBonus = Number(mediaId) === media.id ? 2000 : 0;
+                const malId = valueFrom(item, ['malId', 'myAnimeListId', 'idMal']);
+                const aniListNumber = Number(mediaId);
+                const malNumber = Number(malId);
+                const hasAniList = Number.isInteger(aniListNumber) && aniListNumber > 0;
+                const hasMal = Number.isInteger(malNumber) && malNumber > 0;
+                if ((media.id > 0 && hasAniList && aniListNumber !== media.id) ||
+                    (requestedMalId != null && hasMal && malNumber !== requestedMalId)) {
+                  return;
+                }
+                const idBonus = (hasAniList && aniListNumber === media.id) ||
+                  (hasMal && malNumber === requestedMalId) ? 2000 : 0;
                 if (requestedSeason != null && requestedSeason > 1 &&
                     titleSeason == null && structuredSeason == null && idBonus === 0) {
                   return;
                 }
                 const candidateYear = candidateYearOf(item);
-                if (titleScore < 0) return;
                 if (idBonus === 0 && titleScore < 300) return;
                 let yearPenalty = 0;
                 if (releaseYear > 0 && candidateYear != null &&
@@ -2768,7 +2820,7 @@ Future<List<Map<String, dynamic>>> _executeProvider(
                   );
                 }
                 const providerOrderBonus = Math.max(0, 39 - index);
-                const points = titleScore + idBonus + providerOrderBonus - yearPenalty;
+                const points = Math.max(0, titleScore) + idBonus + providerOrderBonus - yearPenalty;
                 const key = candidateKey(item);
                 const existing = candidates.get(key);
                 if (!existing || points > existing.points) {
@@ -2905,12 +2957,25 @@ Future<List<Map<String, dynamic>>> _executeProvider(
                   }
                 }
               }
-              episode = episodes.find(
-                item => Math.abs(episodeNumberOf(item) - episodeNumber) < 0.01
-              );
-              if (!episode && episodes.length === 1 && episodeNumber === 1) {
-                episode = episodes[0];
-              }
+              const compatibleSeason = item => {
+                const season = seasonNumberOf(item);
+                return requestedSeason == null || !Number.isFinite(season) ||
+                  season === requestedSeason;
+              };
+              const structured = episodes.filter(item => compatibleSeason(item) &&
+                structuredEpisodeNumberOf(item) === episodeNumber);
+              const labels = structured.length ? [] : episodes.filter(item =>
+                compatibleSeason(item) && !Number.isFinite(structuredEpisodeNumberOf(item)) &&
+                explicitEpisodeNumberOf(item) === episodeNumber);
+              const legacy = structured.length || labels.length ? [] : episodes.filter(item =>
+                compatibleSeason(item) && !Number.isFinite(explicitEpisodeNumberOf(item)) &&
+                Math.abs(episodeNumberOf(item) - episodeNumber) < 0.01);
+              const matches = structured.length ? structured : labels.length ? labels : legacy;
+              if (matches.length === 1) episode = matches[0];
+              if (!episode && !matches.length && episodes.length === 1 &&
+                  episodeNumber === 1 && compatibleSeason(episodes[0]) &&
+                  !Number.isFinite(explicitEpisodeNumberOf(episodes[0])) &&
+                  !Number.isFinite(episodeNumberOf(episodes[0]))) episode = episodes[0];
               if (episode) {
                 selected = candidate;
                 break;
@@ -3061,6 +3126,10 @@ Future<List<Map<String, dynamic>>> _executeProvider(
                     matchedEpisodeNumber: explicitEpisodeNumberOf(episode),
                     matchedSeasonNumber: seasonNumberOf(episode),
                     matchedSeriesTitle: candidateTitle(selected.item),
+                    matchedSeriesIds: {
+                      anilist: valueFrom(selected.item, ['anilistId', 'aniListId', 'idAniList']),
+                      mal: valueFrom(selected.item, ['malId', 'myAnimeListId', 'idMal']),
+                    },
                   });
                 }
               } catch (error) {
@@ -3222,6 +3291,10 @@ String _mangaProviderInvocationSource(Map<String, Object?> input) {
                 title: boundedString(item.title, 512),
                 synonyms: synonyms,
                 year: boundedNumber(item.year) ?? boundedString(item.year, 16),
+                description: boundedString(item.description, 24000) ?? boundedString(item.synopsis, 24000),
+                author: boundedString(item.author, 512),
+                artist: boundedString(item.artist, 512),
+                genre: boundedString(item.genre, 1024),
                 image: boundedString(item.image, 2048),
                 // Current community extensions use both `headers` (the
                 // original Seanime shape) and `imageHeaders` (the explicit

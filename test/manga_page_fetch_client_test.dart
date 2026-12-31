@@ -813,6 +813,49 @@ void main() {
     },
   );
 
+  test(
+    'expired page links are distinguished and not cached or retried',
+    () async {
+      final failures = <MangaPageFetchException>[];
+      final adapter = _PageRoutingAdapter({
+        'https://pages.example/expired': (_) => ResponseBody.fromBytes(
+          utf8.encode('private-source-response'),
+          HttpStatus.gone,
+        ),
+      });
+      final client = _client(adapter, reportFailure: failures.add);
+      addTearDown(client.close);
+      final resource = MangaRemotePageResource(
+        uri: Uri.parse('https://pages.example/expired'),
+      );
+      for (var attempt = 0; attempt < 2; attempt++) {
+        await expectLater(
+          client.fetch(resource),
+          throwsA(
+            isA<MangaPageFetchException>()
+                .having((error) => error.reasonCode, 'reason', 'http_gone')
+                .having((error) => error.statusCode, 'status', HttpStatus.gone)
+                .having(
+                  (error) => error.message,
+                  'message',
+                  'This manga page link has expired or was removed by the source.',
+                ),
+          ),
+        );
+      }
+      expect(adapter.requests, hasLength(2));
+      expect(failures, hasLength(2));
+      expect(
+        jsonEncode(failures.first.diagnosticDetails),
+        isNot(contains('private')),
+      );
+      expect(
+        jsonEncode(failures.first.diagnosticDetails),
+        isNot(contains('pages.example')),
+      );
+    },
+  );
+
   test('reports a bounded reason without request details', () async {
     final reported = Completer<MangaPageFetchException>();
     final adapter = _PageRoutingAdapter(<String, _PageResponseFactory>{

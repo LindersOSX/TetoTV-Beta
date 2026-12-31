@@ -35,6 +35,36 @@ and the MPL-covered source snapshots when redistributing the APK.
 
 ## Security and lifecycle boundary
 
+### Bounded playback cache (source-built Android extension)
+
+The updated Android engine uses a 64–128 MiB disk-backed piece cache rather
+than retaining the complete selected episode. It chooses the budget from
+available app-cache storage and reserves 128 MiB for the device (at least
+192 MiB free is required to start). This is disk capacity, **not** an
+equivalent Java/RAM allocation. It does not make direct torrents storage-free.
+
+Only a limited read-ahead window is wanted. Previously read, unwanted pieces
+can be evicted after pending writes/hashes finish; the engine's piece state is
+updated before a slot is reused. Backward seeks re-request and re-verify
+discarded pieces. Live readers, hashing and peer queues are bounded, and the
+HTTP server reuses a 64 KiB buffer per reader. Seed connections remain open
+when the current read-ahead window finishes. Playback still depends on peers
+and supported video codecs.
+
+The native extension in `tool/native/torrent_cache` is applied only to the
+pinned disposable source tree by `prepare_sources.py`. Build both Android
+ABIs before packaging; merely compiling Dart/Kotlin against the older JNI
+artifacts does not enable the cache. An older/Windows JNI runtime without the
+versioned extension keeps the existing full-file storage guard. Do not label
+that fallback as bounded-cache playback. Published release artifacts are not
+modified by changes to these sources.
+
+`tool/native/torrent_cache/tests` uses synthetic content only. The native
+fixture checks cache wraps, v1/v2 verification, corrupt-piece rejection,
+abandoned partials, backward seeks, simultaneous readers, cleanup, and a
+loopback-only peer transfer; no public torrent is downloaded. Real Android
+TV/Fire TV seek, low-storage, suspend and lifecycle checks remain necessary.
+
 - ARM64 and ARM32 report the capability on 4 KiB and 16 KiB page-size devices.
   The TetoTV ARMv7 source build explicitly links 16 KiB maximum/common page
   sizes because NDK r28's default ARMv7 layout is only 4 KiB-aligned.
@@ -46,8 +76,9 @@ and the MPL-covered source snapshots when redistributing the APK.
   after libtorrent verifies them.
 - Multi-file torrents fail closed unless one video matches the requested
   episode or an explicit valid file index. Single-video torrents may use that
-  sole video. The selected video is capped at 6 GiB and the app keeps at least
-  256 MiB free.
+  sole video. The legacy full-file fallback caps the selected video at 6 GiB
+  and requires its size plus a 256 MiB reserve. The bounded extension instead
+  enforces the cache budget and rejects excessive piece sizes/counts.
 - Closing or cancelling the playback lease removes the active torrent and
   alert listener, disables DHT and peer transports, pauses the process-lifetime
   engine, stops the foreground service, closes the loopback server, and deletes
@@ -57,6 +88,15 @@ and the MPL-covered source snapshots when redistributing the APK.
   lease cleanup runs when Android removes the app task.
 
 ## Release checks
+
+The picker can show free space before a direct start. On full-file runtimes,
+a single-file result's displayed size plus the reserve is an estimate, not a
+guarantee; batch and missing sizes are not estimated. If the native check
+rejects a file for size or space, **Show smaller releases** keeps the existing
+audio/search filters and lists candidates with known sizes within the available
+budget. For bounded-cache Android, the minimum buffer and reserve are independent
+of the video size, so the picker instead asks the viewer to free space or choose
+a web/debrid stream. Native validation remains authoritative on every attempt.
 
 Before distributing a build, compile the Android app and run its JVM tests.
 Build the universal APK, run Android SDK

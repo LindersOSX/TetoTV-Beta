@@ -1,20 +1,34 @@
 # Manga repositories
 
-TetoTV's core Manga reader does not require Developer Mode. Its preference is
-enabled by default, first-run setup asks whether to keep it enabled, and it can be disabled
+TetoTV's Manga reader does not require Experimental options; access follows the Manga preference.
+The preference is enabled by default, and it can be disabled
 in **Settings > Services**. The new-source UI accepts user-added Seanime/Teto
-Marketplace repositories containing compatible
-`manga-provider` extensions. It does not offer a new OPDS/data-catalog setup flow,
-load Android APK extensions, or provide a default catalog, Marketplace repository,
-or provider.
+Marketplace repositories containing compatible `manga-provider` extensions,
+or separately user-added Aniyomi/Mihon catalogs. It does not offer a new
+OPDS/data-catalog setup flow or provide a default catalog, repository, or provider.
 
-Experimental Aniyomi repository and APK-extension compatibility is separate and
-remains available only while Developer Mode is enabled. Disabling Developer
-Mode revokes Aniyomi discovery and reader paths without deleting saved local
-data or blocking core Manga.
+Aniyomi repositories and APK extensions are integrated into Manage Sources.
+Anime and manga extensions do not require Experimental options; Manga extensions
+respect the reader's preference. Disabling that preference blocks Manga access
+without deleting saved local data or revoking approved anime extensions.
+
+Aniyomi catalogs accept legacy/canonical JSON, Protobuf `index.pb`, and gzip
+compression. Compressed and inflated documents are each limited to 2 MiB;
+the same identity, resource URL, signer-claim and complexity checks apply after
+decoding. Both Aniyomi anime and Mihon manga Protobuf field layouts are recognized;
+the catalog's extension namespace and API determine its actual content kind.
+Recognized obsolete JSON migration placeholders can make one bounded request to
+the same repository's sibling `index.pb`. This recovery does not download, approve,
+or execute an extension. Other delegated catalogs are not fetched automatically.
+Anime APIs 14/16/17
+and Manga APIs 1.4/1.5/1.6 are implemented within the existing isolated subset.
+Catalog/API compatibility does not enable private servers, authenticated
+extension preferences, native transport helpers, or arbitrary APK capabilities.
 
 Previously saved OPDS 1.x Atom feeds, OPDS 2.0 JSON feeds and data-only TetoTV
-repository definitions remain usable under **Previously saved catalogs**.
+repository definitions remain usable under **Manage sources > Installed >
+Previously saved catalogs**, including their enable, credential, sync, and removal
+controls where applicable.
 Existing library entries and completed downloads are not removed by this UI
 change. The OPDS/schema sections below document retained legacy compatibility,
 not a second recommended path for adding new sources.
@@ -47,34 +61,35 @@ add only services and material they are authorized to use.
 
 ## In-app repository flow
 
-The Manga **Sources** page directs new additions to extensions and retains
-already-saved OPDS/declarative catalogs in a separate legacy section:
+All source management lives in **Settings > Manage sources**. The Manga hub
+contains only Library, Browse and Downloads; it has no duplicate source-management
+tab, button or page. Empty Browse directs viewers to the shared Settings area.
 
-1. **Manga repositories** accepts public HTTPS Seanime/Teto Marketplace JSON
-   URLs that the viewer enters. The field always starts blank.
-2. **Manga extensions** lists `manga-provider` entries from those repositories.
-   Supported JavaScript and TypeScript entries can be installed; entries that
-   declare another runtime remain visible as unsupported. The viewer must
-   explicitly confirm each install or update and can enable, disable, or
-   uninstall it independently.
-3. **Browse installed sources** searches enabled extensions and can open a
-   title, save it to the local library, read chapters, or start a compatible
-   chapter download.
+1. **Add manually** accepts viewer-entered public HTTPS repository URLs. Choose
+   **Seanime repository** or **Aniyomi repository**; the latter offers Web Streams
+   and Manga. Repository fields always start blank and have no live URL suggestions.
+2. **Browse** offers a Manga filter across both repository families. Supported
+   JavaScript/TypeScript entries use the restricted Seanime runtime; supported
+   native entries use the separate Aniyomi compatibility subset. Unsupported
+   APIs remain clearly unavailable. Loading catalog metadata never approves an
+   extension: each install or update needs explicit confirmation.
+3. **Installed** manages existing providers and retained legacy catalogs.
+   Enable, disable, and uninstall controls operate independently of repositories.
+4. Manga **Browse** remains focused on finding titles in enabled sources, saving
+   them to the local library, reading chapters, and compatible chapter downloads.
 
 The extension catalog can be filtered by name, author, and declared language.
-Its list is built lazily so repositories containing hundreds of entries do
-not create hundreds of off-screen controls at once. This page manages the same
-user-added Marketplace repository list used by the main Marketplace. Disabling
+Seanime cards are built lazily and Aniyomi catalogs use bounded paging, so
+repositories containing hundreds of entries do not create hundreds of off-screen
+controls at once. Disabling
 or removing a repository therefore hides its catalog and future updates for
 both manga and anime providers. It does not silently uninstall extensions that
 were already installed.
 
-Mihon/Tachiyomi `index.pb` URLs are detected and rejected before they are
-saved or fetched as Marketplace JSON. Their entries point to native Android
-extension APKs, which are not compatible with TetoTV's restricted
-JavaScript/TypeScript manga-provider runtime. The provided URL format is
-therefore an example of a different repository family, not a supported or
-bundled TetoTV source.
+Native Aniyomi/Mihon catalogs belong to the Aniyomi importer, not the Seanime
+Marketplace JSON parser. Their APK entries have a different executable contract
+and security model. Successful catalog import does not imply that every entry's
+API, preference, transport helper, or device capability is implemented.
 
 ## Seanime-format manga-provider extensions
 
@@ -104,8 +119,9 @@ and use only services and material you are authorized to access. Technical
 compatibility is not a safety, content, availability, terms, or legality
 review.
 
-TetoTV does not directly support Tachiyomi/Mihon APK extensions. Those are
-Android packages with a different executable contract and security model.
+Tachiyomi/Mihon APK extensions do not run in the Seanime JavaScript/TypeScript
+isolate. They require explicit approval and a supported API in the separate
+Aniyomi compatibility subset described above.
 
 ## Request and redirect limits
 

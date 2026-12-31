@@ -5,6 +5,7 @@ import 'package:anime_tv/core/widgets/poster_metadata_overlay.dart';
 import 'package:anime_tv/features/settings/presentation/privacy_screen.dart';
 import 'package:anime_tv/features/settings/presentation/third_party_notices_screen.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -19,12 +20,16 @@ void main() {
   testWidgets('privacy and notices use the active Theme Studio palette', (
     tester,
   ) async {
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: AppTheme.darkFor(palette),
-        home: const PrivacyScreen(),
-      ),
-    );
+    // Large bundled documents decode in an isolate outside the fake test clock.
+    await tester.runAsync(() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.darkFor(palette),
+          home: const PrivacyScreen(),
+        ),
+      );
+      await rootBundle.loadString('docs/PRIVACY.md');
+    });
     await tester.pumpAndSettle();
 
     expect(
@@ -54,7 +59,9 @@ void main() {
     expect(header.style?.color, palette.primaryText);
   });
 
-  testWidgets('poster score badge uses the active accent', (tester) async {
+  testWidgets('poster score and year badges use the active accent', (
+    tester,
+  ) async {
     await tester.pumpWidget(
       MaterialApp(
         theme: AppTheme.darkFor(palette),
@@ -73,7 +80,7 @@ void main() {
             decoration.color == palette.accent;
       }),
     );
-    expect(accentBadge, findsOneWidget);
+    expect(accentBadge, findsNWidgets(2));
   });
 
   test('remaining non-player screens do not bypass Theme Studio colors', () {

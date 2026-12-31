@@ -176,7 +176,13 @@ void main() {
         );
         await player.setAudioTrack(selectedAudio);
         await waitUntil(() => player.state.track.audio.id == selectedAudio.id);
-        await backend.setDecoderMode('software');
+        try {
+          await backend.setDecoderMode('software');
+        } on PlatformException catch (error) {
+          // Some emulator images expose only a hardware-tagged decoder. The
+          // non-mutating preflight rejection is valid; playback must survive it.
+          expect(error.code, 'media3_unsupported');
+        }
         await waitUntil(
           () =>
               (player.state.width ?? 0) > 0 &&
@@ -198,6 +204,119 @@ void main() {
         final screenshot = await backend.screenshot(format: 'image/png');
         expect(screenshot, isNotNull);
         expect(screenshot!.take(8), [137, 80, 78, 71, 13, 10, 26, 10]);
+        // Real native timing changes preserve pause, rate and explicit track choices.
+        for (final offset in [250, -250, 0]) {
+          await backend.setOptions({
+            'audioDelayMs': offset,
+            'subtitleDelayMs': offset,
+          });
+          await waitUntil(
+            () =>
+                (player.state.width ?? 0) > 0 &&
+                !player.state.buffering &&
+                player.state.track.audio.id == selectedAudio.id &&
+                player.state.track.subtitle.language == 'es',
+          );
+          expect(player.state.playing, isFalse);
+          expect(player.state.rate, 1.25);
+          expect(
+            await backend.readProperty('tetotv-audio-delay-ms'),
+            '$offset',
+          );
+          if (offset != 0) {
+            await player.play();
+            await tester.pump(const Duration(milliseconds: 400));
+            await player.pause();
+            await tester.pump(const Duration(milliseconds: 200));
+            final sampleRate = int.parse(
+              (await backend.readProperty('tetotv-audio-sample-rate'))!,
+            );
+            final frames = await backend.readProperty(
+              offset > 0
+                  ? 'tetotv-audio-timing-inserted-frames'
+                  : 'tetotv-audio-timing-dropped-frames',
+            );
+            expect(int.parse(frames!), sampleRate * offset.abs() ~/ 1000);
+            final positionBeforeRateChange = player.state.position;
+            await player.setRate(1.5);
+            await waitUntil(
+              () =>
+                  (player.state.width ?? 0) > 0 &&
+                  !player.state.buffering &&
+                  player.state.rate == 1.5,
+            );
+            expect(player.state.playing, isFalse);
+            expect(
+              (player.state.position - positionBeforeRateChange).inMilliseconds
+                  .abs(),
+              lessThanOrEqualTo(250),
+            );
+            await player.setRate(1.25);
+            await waitUntil(
+              () =>
+                  (player.state.width ?? 0) > 0 &&
+                  !player.state.buffering &&
+                  player.state.rate == 1.25,
+            );
+          }
+        }
+        // Both native surface types capture a genuinely post-seek JPEG while paused.
+        await player.seek(const Duration(seconds: 1));
+        await tester.pump(const Duration(milliseconds: 80));
+        final preview = await backend.seekPreview(const Duration(seconds: 1));
+        expect(preview, isNotNull);
+        expect(preview!.bytes.take(2), [255, 216]);
+        expect(
+          (preview.position.inMilliseconds - 1000).abs(),
+          lessThanOrEqualTo(500),
+        );
+        expect(player.state.playing, isFalse);
+
+        final timed = await File(
+          '${temporary.path}/timed.vtt',
+        ).writeAsString('WEBVTT\n\n00:02.000 --> 00:02.400\nTiming test\n');
+        await player.setSubtitleTrack(
+          SubtitleTrack.uri(
+            timed.uri.toString(),
+            title: 'Timing',
+            language: 'en',
+          ),
+        );
+        await waitUntil(() => player.state.track.subtitle.language == 'en');
+        for (final check in [
+          (500, 2100, 0),
+          (500, 2600, 1),
+          (-500, 1600, 1),
+          (-500, 2100, 0),
+        ]) {
+          await backend.setOptions({'subtitleDelayMs': check.$1});
+          await player.seek(Duration(milliseconds: check.$2));
+          final captionWait = Stopwatch()..start();
+          while (captionWait.elapsed < const Duration(seconds: 3)) {
+            await tester.pump(const Duration(milliseconds: 200));
+            if (await backend.readProperty('tetotv-subtitle-cue-count') ==
+                    '${check.$3}' &&
+                captionWait.elapsed >= const Duration(milliseconds: 600)) {
+              break;
+            }
+          }
+          expect(
+            await backend.readProperty('tetotv-subtitle-cue-count'),
+            '${check.$3}',
+            reason:
+                'offset=${check.$1}, target=${check.$2}, actual=${player.state.position}, duration=${player.state.duration}, selection=${player.state.track.subtitle.id}',
+          );
+          expect(player.state.playing, isFalse);
+        }
+        await backend.setOptions({'audioDelayMs': 250, 'subtitleDelayMs': 500});
+        await player.setSubtitleTrack(
+          SubtitleTrack.uri(
+            spanish.uri.toString(),
+            title: 'Spanish',
+            language: 'es',
+          ),
+        );
+        await waitUntil(() => player.state.track.subtitle.language == 'es');
         for (final fit in ['cover', 'fill', 'contain']) {
           await backend.setOptions({'fit': fit});
           await tester.pump(const Duration(milliseconds: 200));

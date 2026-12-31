@@ -1,15 +1,15 @@
 package dev.animetv.anime_tv.player
 
+import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Color
-import android.graphics.Typeface
 import android.net.Uri
 import android.os.Handler
+import android.os.Build
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.util.Base64
-import android.util.TypedValue
 import android.view.LayoutInflater
 import android.view.PixelCopy
 import android.view.SurfaceView
@@ -28,11 +28,10 @@ import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.Timeline
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.DefaultLoadControl
-import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
@@ -42,7 +41,6 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.extractor.metadata.Chapter
 import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import dev.animetv.anime_tv.R
 import io.flutter.embedding.engine.FlutterEngine
@@ -83,7 +81,11 @@ class Media3FlutterBridge(context: Context, engine: FlutterEngine) :
             object : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
                 override fun create(context: Context, viewId: Int, args: Any?): PlatformView {
                     val params = args as? Map<*, *>
-                    val surfaceType = Media3BridgePolicy.surfaceType(params?.get("surfaceType"))
+                    val surfaceType = Media3BridgePolicy.effectiveSurfaceType(
+                        Media3BridgePolicy.surfaceType(params?.get("surfaceType")),
+                        Build.MANUFACTURER,
+                        Build.MODEL,
+                    )
                     val id = params?.get("id") as? Number
                     val session = id?.toLong()?.let(sessions::get)
                         ?: throw IllegalArgumentException("Media3 player is unavailable")
@@ -156,7 +158,15 @@ class Media3FlutterBridge(context: Context, engine: FlutterEngine) :
                     )
                     return
                 }
-                "setRate" -> session.setRate(requireNotNull(Media3BridgePolicy.number(call.argument<Any?>("rate"), 0.25, 4.0)).toFloat())
+                "setRate" -> {
+                    session.setRate(requireNotNull(Media3BridgePolicy.number(call.argument<Any?>("rate"), 0.25, 4.0)).toFloat()) { error ->
+                        runCatching {
+                        if (error == null) result.success(null)
+                        else result.error(error, "Media3 could not apply playback timing. Retry or restart the stream.", null)
+                        }
+                    }
+                    return
+                }
                 "setVolume" -> session.setVolume(requireNotNull(Media3BridgePolicy.number(call.argument<Any?>("volume"), 0.0, 1.0)).toFloat())
                 "setAudioTrack" -> session.setTrack(call.argument<String>("trackId").orEmpty(), C.TRACK_TYPE_AUDIO)
                 "setSubtitleTrack" -> session.setTrack(call.argument<String>("trackId").orEmpty(), C.TRACK_TYPE_TEXT)
@@ -168,7 +178,13 @@ class Media3FlutterBridge(context: Context, engine: FlutterEngine) :
                         result.error("unsupported_options", "These controls are unavailable in Media3.", mapOf("options" to unsupported))
                         return
                     }
-                    session.setOptions(options)
+                    session.setOptions(options) { error ->
+                        runCatching {
+                        if (error == null) result.success(null)
+                        else result.error(error, "Media3 could not apply playback timing. Retry or restart the stream.", null)
+                        }
+                    }
+                    return
                 }
                 "addSubtitleTrack" -> {
                     result.success(session.addSubtitle(call.arguments as? Map<*, *> ?: emptyMap<Any, Any>()))
@@ -178,6 +194,12 @@ class Media3FlutterBridge(context: Context, engine: FlutterEngine) :
                     session.screenshot(call.argument<String>("format") ?: "image/jpeg") { bytes ->
                         runCatching { result.success(bytes) }
                     }
+                    return
+                }
+                "seekPreview" -> {
+                    val epoch = requireNotNull(Media3BridgePolicy.integer(call.argument<Any?>("openId"), 1))
+                    val target = requireNotNull(Media3BridgePolicy.integer(call.argument<Any?>("positionMs")))
+                    session.seekPreview(epoch, target) { preview -> runCatching { result.success(preview) } }
                     return
                 }
                 "readProperty" -> { result.success(session.readProperty(call.argument<String>("property").orEmpty())); return }
@@ -191,8 +213,11 @@ class Media3FlutterBridge(context: Context, engine: FlutterEngine) :
             result.error("media3_unsupported", "The selected format or decoder is unavailable in Media3 on this device.", null)
         } catch (_: IllegalArgumentException) {
             result.error("media3_invalid_argument", "Invalid Media3 playback argument.", null)
-        } catch (_: Exception) {
-            result.error("media3_command_failed", "Media3 could not complete the playback command.", null)
+        } catch (error: Exception) {
+            // Only closed classifications leave native code, never exception
+            // messages, stack frames, media URLs, or request headers.
+            result.error("media3_command_failed", "Media3 could not complete the playback command.",
+                mapOf("exceptionKind" to Media3BridgePolicy.exceptionKind(error)))
         }
     }
 
@@ -381,7 +406,15 @@ private class Media3VideoView(context: Context, private val session: Media3Sessi
         setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
         setKeepContentOnPlayerReset(false)
     }
-    init { session.attach(video) }
+    private val captions = TetoCaptionView(context)
+    init {
+        video.subtitleView?.let { original ->
+            val parent = original.parent as ViewGroup
+            original.visibility = View.INVISIBLE
+            parent.addView(captions, parent.indexOfChild(original) + 1, original.layoutParams)
+        }
+        session.attach(video, surfaceType, captions)
+    }
     override fun getView(): View = video
     override fun dispose() { session.detach(video) }
 }
@@ -399,11 +432,15 @@ private class Media3Session(
     private data class OpenRequest(val uri: String, val headers: Map<String, String>, val openId: Long, val subtitles: List<Sidecar>, val audioTracks: List<AudioSidecar>, val mimeType: String?, val endMs: Long?)
     private var request: OpenRequest? = null
     private var player: ExoPlayer? = null
+    private var codecAdapters: Media3CodecAdapterFactory? = null
+    private var audioTimingProcessor: Media3AudioTimingProcessor? = null
     private var releaseThread: Thread? = null
     private var releaseRequiredWaitState = false
     private var httpClient: OkHttpClient? = null
     private var activeMediaSourceFactory: DefaultMediaSourceFactory? = null
     private var view: PlayerView? = null
+    private var captions: TetoCaptionView? = null
+    private var attachedSurfaceType = "detached"
     private val callbacks = Media3CallbackEpoch()
     private var eventGeneration = 0L
     private var openId = 0L
@@ -412,6 +449,10 @@ private class Media3Session(
     // a completed PixelCopy must still recycle its destination bitmap.
     private val screenshotHandler = Handler(Looper.getMainLooper())
     private var pendingScreenshot: Media3ScreenshotResult? = null
+    private var previewFrames = Media3SeekPreview()
+    private var pendingPreview: Runnable? = null
+    private var previewReply: ((Map<String, Any?>?) -> Unit)? = null
+    private var reconfigurationSerial = 0L
     private var desiredPlaying = false
     private var rate = 1f
     private var volume = 1f
@@ -427,6 +468,9 @@ private class Media3Session(
     private val options = mutableMapOf<String, Any?>()
     private var decoderName: String? = null
     private var firstFrameAfterMs: Long? = null
+    private var audioUnderrunCount = 0
+    private var audioSinkErrorCount = 0
+    private var videoCodecErrorCount = 0
     private var openStartedMs = 0L
     private var terminalError: String? = null
     private var externalAudioFallbackApplied = false
@@ -460,9 +504,9 @@ private class Media3Session(
             val fields = item as? Map<*, *> ?: throw IllegalArgumentException("invalid_audio_sidecar")
             parseAudioSidecar(fields)
         }
-        val mimeType = (raw["mimeType"] as? String)?.lowercase()?.substringBefore(';')?.trim()
-        require(mimeType == null || mimeType in setOf(MimeTypes.APPLICATION_M3U8, "application/x-mpegurl", MimeTypes.APPLICATION_MPD, "video/mp4", "video/webm", "video/x-matroska", "video/mp2t", "application/octet-stream"))
-        val next = OpenRequest(uri, headers, nextOpenId, parsed, parsedAudio, if (mimeType == "application/x-mpegurl") MimeTypes.APPLICATION_M3U8 else mimeType, endMs)
+        val mimeType = Media3BridgePolicy.playbackMime(raw["mimeType"] as? String)
+        val next = OpenRequest(uri, headers, nextOpenId, parsed, parsedAudio, mimeType, endMs)
+        reconfigurationSerial++
         releasePlayer()
         request = next
         openId = nextOpenId
@@ -484,6 +528,9 @@ private class Media3Session(
         terminalError = null
         decoderName = null
         firstFrameAfterMs = null
+        audioUnderrunCount = 0
+        audioSinkErrorCount = 0
+        videoCodecErrorCount = 0
         openStartedMs = SystemClock.elapsedRealtime()
         trackOverrides.clear()
         chapters.clear()
@@ -499,26 +546,49 @@ private class Media3Session(
         val dataSource = DefaultDataSource.Factory(context,
             OkHttpDataSource.Factory(http).setDefaultRequestProperties(open.headers))
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSource)
+        val subtitleDelayMs = Media3Timing.delay(options["subtitleDelayMs"] ?: 0)
+        if (subtitleDelayMs != 0L) mediaSourceFactory.setSubtitleParserFactory(Media3SubtitleTimingParserFactory(subtitleDelayMs))
         activeMediaSourceFactory = mediaSourceFactory
         val software = decoderMode == "software"
         val selector = MediaCodecSelector { mime, secure, tunneling ->
             val decoders = MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunneling)
             if (software && mime.startsWith("video/")) decoders.filter { it.softwareOnly } else decoders
         }
+        val renderers = Media3RenderersFactory(context,
+            Media3Timing.delay(options["audioDelayMs"] ?: 0),
+            Media3Timing.delay(options["subtitleDelayMs"] ?: 0))
+        renderers.setEnableDecoderFallback(true).setMediaCodecSelector(selector)
+        codecAdapters = renderers.codecAdapters
+        audioTimingProcessor = renderers.audioTimingProcessor
+        val memory = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val bufferBudget = Media3BufferBudget.resolve(
+            lowRam = memory?.isLowRamDevice == true,
+            memoryClassMb = memory?.memoryClass,
+            maxHeapBytes = Runtime.getRuntime().maxMemory(),
+            is64Bit = Process.is64Bit(),
+        )
         val native = ExoPlayer.Builder(context)
             // Release completion below relies on the default per-player owned
             // PlaybackLooperProvider. Never introduce a shared/external
             // playback looper without replacing that ownership barrier.
             .setLooper(Looper.getMainLooper())
-            .setRenderersFactory(DefaultRenderersFactory(context).setEnableDecoderFallback(true).setMediaCodecSelector(selector))
+            .setRenderersFactory(renderers)
             .setMediaSourceFactory(mediaSourceFactory)
-            .setLoadControl(DefaultLoadControl.Builder().setTargetBufferBytes(48 * 1024 * 1024).build())
+            .setLoadControl(bufferBudget.createLoadControl())
             .setReleaseTimeoutMs(Media3BridgePolicy.RELEASE_TIMEOUT_MS)
             .setDetachSurfaceTimeoutMs(500)
             .build()
         player = native
+        val frames = Media3SeekPreview()
+        previewFrames = frames
+        native.setVideoFrameMetadataListener { presentationTimeUs, releaseTimeNs, _, _ ->
+            frames.record(presentationTimeUs, releaseTimeNs)
+        }
         fun active() = !disposed && callbacks.accepts(ticket) && player === native && eventOpenId == openId
         native.addListener(object : Player.Listener {
+            override fun onCues(cueGroup: CueGroup) {
+                if (active()) captions?.setCues(cueGroup.cues)
+            }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 if (!active()) return
                 if (Media3PlaybackContract.shouldClearPlayIntent(playWhenReady, reason)) {
@@ -547,6 +617,15 @@ private class Media3Session(
             }
             override fun onPlayerError(error: PlaybackException) {
                 if (!active()) return
+                if (Media3BridgePolicy.isDeviceVideoCompatibilityFailure(error)) {
+                    // This is the primary video format, not an optional audio
+                    // sidecar. Send it directly to app source/library recovery.
+                    terminalError = "ERROR_CODE_FIRE_TV_HEVC_2160_UNSUPPORTED"
+                    desiredPlaying = false
+                    handler.removeCallbacks(tick)
+                    emitState("error")
+                    return
+                }
                 if (Media3BridgePolicy.shouldRetryPrimaryWithoutExternalAudio(
                         externalAudioCount = open.audioTracks.size,
                         alreadyRetried = externalAudioFallbackApplied,
@@ -581,6 +660,15 @@ private class Media3Session(
             }
         })
         native.addAnalyticsListener(object : AnalyticsListener {
+            override fun onAudioUnderrun(eventTime: AnalyticsListener.EventTime, bufferSize: Int, bufferSizeMs: Long, elapsedSinceLastFeedMs: Long) {
+                if (active()) audioUnderrunCount++
+            }
+            override fun onAudioSinkError(eventTime: AnalyticsListener.EventTime, audioSinkError: Exception) {
+                if (active()) audioSinkErrorCount++
+            }
+            override fun onVideoCodecError(eventTime: AnalyticsListener.EventTime, videoCodecError: Exception) {
+                if (active()) videoCodecErrorCount++
+            }
             override fun onVideoDecoderInitialized(eventTime: AnalyticsListener.EventTime, name: String, initializedTimestampMs: Long, initializationDurationMs: Long) {
                 if (active()) decoderName = Media3BridgePolicy.safeDecoderName(name)
             }
@@ -608,7 +696,7 @@ private class Media3Session(
         factory: DefaultMediaSourceFactory,
     ): MediaSource {
         val primarySource = factory.createMediaSource(mediaItem(open))
-        return if (open.audioTracks.isEmpty()) {
+        val combined = if (open.audioTracks.isEmpty()) {
             primarySource
         } else {
             val audioSources = open.audioTracks.mapIndexed { index, audio ->
@@ -630,6 +718,9 @@ private class Media3Session(
                 *audioSources.toTypedArray(),
             )
         }
+        val delayMs = Media3Timing.delay(options["subtitleDelayMs"] ?: 0)
+        return if (delayMs > 0) Media3SubtitlePrerollSource(combined, delayMs * 1_000L)
+        else combined
     }
 
     private fun mediaItem(open: OpenRequest): MediaItem = MediaItem.Builder()
@@ -648,8 +739,27 @@ private class Media3Session(
 
     fun play() { desiredPlaying = true; player?.playWhenReady = foreground; scheduleTick(); emitState() }
     fun pause() { desiredPlaying = false; player?.pause(); emitState() }
-    fun seek(positionMs: Long) { player?.seekTo(request?.endMs?.let { minOf(positionMs, it) } ?: positionMs); emitState() }
-    fun setRate(value: Float) { rate = value; player?.setPlaybackSpeed(value); emitState() }
+    fun seek(positionMs: Long) {
+        cancelScreenshot()
+        val target = request?.endMs?.let { minOf(positionMs, it) } ?: positionMs
+        previewFrames.seek(target, System.nanoTime())
+        player?.seekTo(target)
+        emitState()
+    }
+    fun setRate(value: Float, complete: (String?) -> Unit) {
+        if (rate == value) { complete(null); return }
+        val open = request
+        val position = player?.currentPosition?.coerceAtLeast(0) ?: 0
+        val reopen = open != null && Media3Timing.delay(options["audioDelayMs"] ?: 0) != 0L
+        if (reopen) {
+            reconfigure(requireNotNull(open), position, { rate = value }, complete)
+        } else {
+            rate = value
+            player?.setPlaybackSpeed(value)
+            emitState()
+            complete(null)
+        }
+    }
     fun setVolume(value: Float) { volume = value; player?.volume = value; emitState() }
     fun stop() { cancelScreenshot(); desiredPlaying = false; player?.pause(); player?.stop(); handler.removeCallbacks(tick); emitState() }
     fun setForeground(value: Boolean) {
@@ -664,6 +774,17 @@ private class Media3Session(
         require(mode in setOf("hardware", "software"))
         if (mode == decoderMode) return
         val mime = player?.videoFormat?.sampleMimeType
+        val format = player?.videoFormat
+        if (mode == "software" && format != null &&
+            Media3BridgePolicy.avoidKnownCorruptVideoFormat(
+                Build.MANUFACTURER, Build.MODEL, Build.VERSION.SDK_INT,
+                mime, format.width, format.height,
+            )
+        ) {
+            // Preflight rejection is non-mutating; never release a decoder
+            // only to try the software path confirmed to fail on this format.
+            throw UnsupportedOperationException("software_decoder_unavailable_for_format")
+        }
         if (mode == "software" && request != null && mime == null) {
             throw UnsupportedOperationException("software_decoder_not_yet_known")
         }
@@ -678,20 +799,75 @@ private class Media3Session(
         if (open != null) createPlayer(open, position)
     }
 
-    fun setOptions(patch: Map<*, *>) {
+    fun setOptions(patch: Map<*, *>, complete: (String?) -> Unit) {
         require(patch.keys.all { it is String })
         patch["fit"]?.let { require(it in setOf("contain", "cover", "fill")) }
         patch["subtitleSize"]?.let { require(Media3BridgePolicy.number(it, 8.0, 100.0) != null) }
         patch["subtitlePosition"]?.let { require(Media3BridgePolicy.number(it, 0.0, 100.0) != null) }
-        for (key in listOf("subtitleColor", "subtitleBackground")) patch[key]?.let {
+        patch["subtitleOutlineWidth"]?.let { require(Media3BridgePolicy.number(it, 0.0, 8.0) != null) }
+        for (key in listOf("subtitleColor", "subtitleBackground", "subtitleOutlineColor")) patch[key]?.let {
             require(Media3BridgePolicy.integer(it, Int.MIN_VALUE.toLong(), 0xffffffffL) != null)
         }
         patch["subtitleBold"]?.let { require(it is Boolean) }
+        patch["subtitleOverrideStyles"]?.let { require(it is Boolean) }
+        patch["subtitleOverridePosition"]?.let { require(it is Boolean) }
+        patch["subtitleVerticalAnchor"]?.let { require(it in setOf("top", "center", "bottom")) }
+        for (key in listOf("audioDelayMs", "subtitleDelayMs")) {
+            if (patch.containsKey(key)) Media3Timing.delay(patch[key])
+        }
         for (key in listOf("audioLanguage", "subtitleLanguage")) patch[key]?.let {
             require(it is String && Regex("^[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8}){0,2}$").matches(it))
         }
-        patch.forEach { (key, value) -> options[key as String] = value }
-        applyOptions()
+        val timingChanged = listOf("audioDelayMs", "subtitleDelayMs").any { key ->
+            patch.containsKey(key) && Media3Timing.delay(patch[key]) != Media3Timing.delay(options[key] ?: 0)
+        }
+        val open = request
+        val position = player?.currentPosition?.coerceAtLeast(0) ?: 0
+        // Validate everything before releasing or committing preferences. Reuse the existing
+        // owned decoder-release barrier; never overlap native players to apply an offset.
+        val commit = { patch.forEach { (key, value) -> options[key as String] = value } }
+        if (timingChanged && open != null) reconfigure(open, position, commit, complete)
+        else { commit(); applyOptions(); complete(null) }
+    }
+
+    private fun reconfigure(open: OpenRequest, positionMs: Long,
+        commit: () -> Unit, complete: (String?) -> Unit,
+    ) {
+        val serial = ++reconfigurationSerial
+        val startedMs = SystemClock.elapsedRealtime()
+        // The same authoritative thread barrier as route teardown, but asynchronous:
+        // native pause/release stays available while a slow codec finishes shutting down.
+        releasePlayer(requireImmediateCompletion = false)
+        val poll = object : Runnable {
+            override fun run() {
+                if (disposed || reconfigurationSerial != serial || request !== open) {
+                    complete("media3_closed")
+                    return
+                }
+                if (playbackThreadAlive) {
+                    if (SystemClock.elapsedRealtime() - startedMs < Media3BridgePolicy.RELEASE_TOTAL_TIMEOUT_MS) {
+                        handler.postDelayed(this, Media3BridgePolicy.RELEASE_POLL_INTERVAL_MS)
+                    } else {
+                        terminalError = "ERROR_CODE_TIMEOUT"
+                        desiredPlaying = false
+                        emitState("error")
+                        complete("media3_release_pending")
+                    }
+                    return
+                }
+                try {
+                    commit()
+                    createPlayer(open, positionMs)
+                    complete(null)
+                } catch (_: Exception) {
+                    terminalError = "ERROR_CODE_FAILED_RUNTIME_CHECK"
+                    desiredPlaying = false
+                    emitState("error")
+                    complete("media3_command_failed")
+                }
+            }
+        }
+        poll.run()
     }
 
     private fun applyOptions() {
@@ -708,33 +884,34 @@ private class Media3Session(
                 "fill" -> AspectRatioFrameLayout.RESIZE_MODE_FILL
                 else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
             }
-            surface.subtitleView?.apply {
-                // Keep native cue positioning, styled text and bitmap captions.
-                setApplyEmbeddedStyles(true)
-                (options["subtitleSize"] as? Number)?.let { setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, it.toFloat()) }
-                (options["subtitlePosition"] as? Number)?.let { setBottomPaddingFraction(((100f - it.toFloat()) / 100f).coerceIn(0f, 0.9f)) }
-                setStyle(CaptionStyleCompat(
-                    (options["subtitleColor"] as? Number)?.toInt() ?: Color.WHITE,
-                    (options["subtitleBackground"] as? Number)?.toInt() ?: Color.TRANSPARENT,
-                    Color.TRANSPARENT, CaptionStyleCompat.EDGE_TYPE_OUTLINE, Color.BLACK,
-                    if (options["subtitleBold"] == true) Typeface.DEFAULT_BOLD else Typeface.DEFAULT,
-                ))
-            }
+            captions?.configure(options)
         }
     }
 
-    fun attach(surface: PlayerView) {
+    fun attach(surface: PlayerView, surfaceType: String, captionView: TetoCaptionView) {
+        require(surfaceType == "surface" || surfaceType == "texture")
         if (view === surface) return
         cancelScreenshot()
         view?.player = null
+        captions?.setCues(emptyList())
         view = surface
+        captions = captionView
+        captionView.setCues(player?.currentCues?.cues ?: emptyList())
+        attachedSurfaceType = surfaceType
         surface.player = player
         applyOptions()
+        emitState()
     }
     fun detach(surface: PlayerView) {
         if (view === surface) cancelScreenshot()
         surface.player = null
-        if (view === surface) view = null
+        if (view === surface) {
+            captions?.setCues(emptyList())
+            captions = null
+            view = null
+            attachedSurfaceType = "detached"
+            emitState()
+        }
     }
 
     fun addSubtitle(raw: Map<*, *>): Map<String, Any?> {
@@ -790,7 +967,7 @@ private class Media3Session(
     private fun parseAudioSidecar(raw: Map<*, *>): AudioSidecar {
         val uri = raw["uri"] as? String ?: throw IllegalArgumentException("invalid_audio_sidecar")
         require(Media3BridgePolicy.ownedLoopbackAudioUri(uri))
-        val mime = requireNotNull(Media3BridgePolicy.externalAudioMime(raw["mimeType"] as? String)) {
+        val mime = requireNotNull(Media3BridgePolicy.normalizedExternalAudioMime(raw["mimeType"] as? String)) {
             "invalid_audio_sidecar_mime"
         }
         fun label(key: String, max: Int) = (raw[key] as? String)
@@ -799,7 +976,7 @@ private class Media3Session(
             uri,
             label("title", 160),
             label("language", 32),
-            if (mime == "application/x-mpegurl") MimeTypes.APPLICATION_M3U8 else mime,
+            mime,
         )
     }
 
@@ -890,7 +1067,8 @@ private class Media3Session(
         val native = player
         val state = linkedMapOf<String, Any?>(
             "id" to id, "openId" to openId, "generation" to eventGeneration, "type" to type,
-            "positionMs" to (native?.currentPosition?.coerceAtLeast(0) ?: 0L),
+            "positionMs" to Media3Timing.positionMs(native?.currentPosition ?: 0L,
+                request?.endMs ?: native?.duration ?: 0L),
             "durationMs" to (native?.duration?.takeIf { it > 0 } ?: 0L),
             "bufferMs" to (native?.totalBufferedDuration?.coerceAtLeast(0) ?: 0L),
             "playing" to (native != null && Media3PlaybackContract.playing(
@@ -913,18 +1091,43 @@ private class Media3Session(
     private fun metrics(): Map<String, Any?> {
         val native = player ?: return emptyMap()
         val result = linkedMapOf<String, Any?>()
+        result["surfaceType"] = attachedSurfaceType
+        result["androidSdk"] = Build.VERSION.SDK_INT
+        result["audioDelayMs"] = Media3Timing.delay(options["audioDelayMs"] ?: 0)
+        result["subtitleDelayMs"] = Media3Timing.delay(options["subtitleDelayMs"] ?: 0)
+        result["subtitleCueCount"] = native.currentCues.cues.size
+        audioTimingProcessor?.let {
+            result["audioTimingInsertedFrames"] = it.insertedFrames
+            result["audioTimingDroppedFrames"] = it.droppedFrames
+        }
         decoderName?.let { result["decoderName"] = it }
-        val mime = native.videoFormat?.sampleMimeType
-        if (mime != null && decoderName != null) {
-            runCatching { MediaCodecSelector.DEFAULT.getDecoderInfos(mime, false, false).firstOrNull { it.name == decoderName } }.getOrNull()?.let {
-                if (it.softwareOnly) result["activeHwdec"] = "no"
-                else if (it.hardwareAccelerated) result["activeHwdec"] = "mediacodec"
+        // The adapter already has the selected codec's metadata. Avoid taking
+        // MediaCodecUtil's global decoder-cache lock on the UI thread every
+        // time diagnostics poll while another thread discovers a codec.
+        codecAdapters?.videoQueueing?.let { video ->
+            video.mode?.let { mode ->
+                result["codecQueueingMode"] = mode
+                result["codecQueueingCompatibility"] = video.compatibility
             }
+            video.activeHwdec?.let { result["activeHwdec"] = it }
         }
         firstFrameAfterMs?.let { result["firstFrameAfterMs"] = it }
         if (externalAudioFallbackApplied) result["externalAudioFallback"] = true
         Media3BridgePolicy.codec(native.videoFormat?.sampleMimeType)?.let { result["codec"] = it }
         Media3BridgePolicy.codec(native.audioFormat?.sampleMimeType)?.let { result["audioCodec"] = it }
+        result["dolbyVision"] = native.videoFormat?.sampleMimeType == MimeTypes.VIDEO_DOLBY_VISION
+        native.videoFormat?.colorInfo?.let { color ->
+            result["colorSpace"] = color.colorSpace
+            result["colorRange"] = color.colorRange
+            result["colorTransfer"] = color.colorTransfer
+            result["hdrStaticMetadata"] = color.hdrStaticInfo != null
+        }
+        native.audioFormat?.sampleRate?.takeIf { it > 0 }?.let { result["audioSampleRate"] = it }
+        native.audioFormat?.channelCount?.takeIf { it > 0 }?.let { result["audioChannelCount"] = it }
+        // Names match the Dart adapter and performance sampler contract.
+        result["audioUnderruns"] = audioUnderrunCount
+        result["audioSinkErrors"] = audioSinkErrorCount
+        result["videoCodecErrors"] = videoCodecErrorCount
         native.videoFormat?.frameRate?.takeIf { it.isFinite() && it > 0 }?.let { result["sourceFps"] = it.toDouble() }
         native.videoFormat?.bitrate?.takeIf { it > 0 }?.let { result["videoBitrate"] = it }
         native.audioFormat?.bitrate?.takeIf { it > 0 }?.let { result["audioBitrate"] = it }
@@ -1054,7 +1257,54 @@ private class Media3Session(
         } finally { bitmap.recycle() }
     }
 
-    private fun cancelScreenshot() { pendingScreenshot?.complete(null) }
+    fun seekPreview(expectedOpenId: Long, targetMs: Long, reply: (Map<String, Any?>?) -> Unit) {
+        cancelPreview()
+        val native = player
+        if (disposed || !foreground || native == null || expectedOpenId != openId) {
+            reply(null)
+            return
+        }
+        val frames = previewFrames
+        val startedMs = SystemClock.elapsedRealtime()
+        previewReply = reply
+        var capturing = false
+        val poll = object : Runnable {
+            override fun run() {
+                if (pendingPreview !== this) return
+                if (disposed || !foreground || player !== native || expectedOpenId != openId ||
+                    SystemClock.elapsedRealtime() - startedMs >= 1_800
+                ) { cancelPreview(); return }
+                if (capturing) { screenshotHandler.postDelayed(this, 20); return }
+                val frame = frames.ready(targetMs, System.nanoTime())
+                if (frame == null) { screenshotHandler.postDelayed(this, 20); return }
+                // Wait for a newly decoded, presented frame, not just seekTo's immediate
+                // position update. Capture the existing surface; no second decoder/network.
+                capturing = true
+                screenshotHandler.postDelayed(this, 20)
+                screenshot("image/jpeg") { bytes ->
+                    if (pendingPreview !== this) return@screenshot
+                    screenshotHandler.removeCallbacks(this)
+                    val completion = previewReply
+                    previewReply = null
+                    pendingPreview = null
+                    completion?.invoke(if (bytes != null && frames.isCurrent(frame) && player === native)
+                        mapOf("bytes" to bytes, "positionMs" to frame.positionMs) else null)
+                }
+            }
+        }
+        pendingPreview = poll
+        screenshotHandler.post(poll)
+    }
+
+    private fun cancelPreview() {
+        pendingPreview?.let(screenshotHandler::removeCallbacks)
+        pendingPreview = null
+        val reply = previewReply
+        previewReply = null
+        reply?.invoke(null)
+    }
+
+    private fun cancelScreenshot() { cancelPreview(); pendingScreenshot?.complete(null) }
 
     private fun scheduleTick() {
         handler.removeCallbacks(tick)
@@ -1073,47 +1323,47 @@ private class Media3Session(
         handler.removeCallbacks(tick)
         val old = player
         player = null
+        codecAdapters = null
+        audioTimingProcessor = null
         runCatching { view?.player = null }
+        captions?.setCues(emptyList())
         val client = httpClient
         httpClient = null
         activeMediaSourceFactory = null
-        client?.dispatcher?.cancelAll()
-        try {
-            // Media3 performs codec teardown on its playback thread and bounds
-            // the main-looper wait with the configured release timeout. The
-            // default Builder gives this player its own playback thread; that
-            // thread ending is the public, observable completion barrier.
-            if (old != null) {
-                val ownedPlaybackThread = old.playbackLooper.thread
-                releaseThread = ownedPlaybackThread
-                Media3ProcessReleaseSafety.track(ownedPlaybackThread)
-                try {
-                    old.release()
-                } catch (_: RuntimeException) {
-                    releaseRequiredWaitState = true
-                }
-                if (ownedPlaybackThread.isAlive) {
-                    releaseRequiredWaitState = true
-                    if (requireImmediateCompletion) {
-                        throw Media3ReleasePendingException()
-                    }
-                } else {
-                    releaseThread = null
-                }
+        if (client != null) Media3NetworkCleanup.release(client)
+        // Media3 performs codec teardown on its playback thread and bounds
+        // the main-looper wait with the configured release timeout. The
+        // default Builder gives this player its own playback thread; that
+        // thread ending is the public, observable completion barrier.
+        if (old != null) {
+            val ownedPlaybackThread = old.playbackLooper.thread
+            releaseThread = ownedPlaybackThread
+            Media3ProcessReleaseSafety.track(ownedPlaybackThread)
+            try {
+                old.release()
+            } catch (_: RuntimeException) {
+                releaseRequiredWaitState = true
             }
-        } finally {
-            client?.connectionPool?.evictAll()
-            client?.dispatcher?.executorService?.shutdown()
+            if (ownedPlaybackThread.isAlive) {
+                releaseRequiredWaitState = true
+                if (requireImmediateCompletion) {
+                    throw Media3ReleasePendingException()
+                }
+            } else {
+                releaseThread = null
+            }
         }
     }
 
     fun dispose() {
         if (disposed) return
         disposed = true
+        reconfigurationSerial++
         try {
             releasePlayer(requireImmediateCompletion = false)
         } finally {
             view = null
+            captions = null
             request = null
             sidecarAliases.clear()
             trackOverrides.clear()

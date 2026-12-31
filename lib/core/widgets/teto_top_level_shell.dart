@@ -1,4 +1,5 @@
 import 'package:anime_tv/core/layout/adaptive_layout.dart';
+import 'package:anime_tv/core/desktop/desktop_shortcuts.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
 import 'package:anime_tv/core/tv/tv_navigation.dart';
 import 'package:anime_tv/features/home/presentation/main_navigation_bar.dart';
@@ -71,6 +72,7 @@ class TetoTopLevelShell extends ConsumerStatefulWidget {
     this.autofocusRail = false,
     this.onActiveDestinationPressed,
     this.tvHeaderBuilder,
+    this.tvContentTopPadding = 68,
     this.tvHeaderFocusNodes = const <FocusNode>[],
     this.onTvProfileLeft,
     this.onTvProfileDown,
@@ -86,6 +88,10 @@ class TetoTopLevelShell extends ConsumerStatefulWidget {
   final bool autofocusRail;
   final VoidCallback? onActiveDestinationPressed;
   final TetoTopLevelTvHeaderBuilder? tvHeaderBuilder;
+
+  /// Destinations with a compact heading beside the fixed TV header can use
+  /// its top row instead of reserving a separate blank header strip.
+  final double tvContentTopPadding;
   final List<FocusNode> tvHeaderFocusNodes;
   final VoidCallback? onTvProfileLeft;
   final VoidCallback? onTvProfileDown;
@@ -189,6 +195,7 @@ class _TetoTopLevelShellState extends ConsumerState<TetoTopLevelShell> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(windowsNavigationFocusRequestProvider, (_, _) => _focusRail());
     final size = MediaQuery.sizeOf(context);
     final uiTarget = ref.watch(adaptiveUiTargetProvider);
     final isTelevision = uiTarget == AdaptiveUiTarget.television;
@@ -213,8 +220,12 @@ class _TetoTopLevelShellState extends ConsumerState<TetoTopLevelShell> {
     final railMetrics = isPhoneLandscape
         ? phoneLandscapeNavigationRailMetrics(
             widget.preferences.navigationChromeSize,
+            scale: widget.preferences.navigationChromeScale,
           )
-        : homeNavigationRailMetrics(widget.preferences.navigationChromeSize);
+        : homeNavigationRailMetrics(
+            widget.preferences.navigationChromeSize,
+            scale: widget.preferences.navigationChromeScale,
+          );
     final railWidth = railMetrics.width;
     final responsive = context.responsiveScreenPadding;
     final safeAreaMinimum = usesSideNavigation
@@ -223,7 +234,7 @@ class _TetoTopLevelShellState extends ConsumerState<TetoTopLevelShell> {
     final contentPadding = usesTvRail
         ? EdgeInsets.fromLTRB(
             size.width >= 1400 ? 34 : 28,
-            68,
+            widget.tvContentTopPadding,
             size.width >= 1400 ? 34 : 28,
             24,
           )

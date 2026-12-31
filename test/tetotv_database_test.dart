@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:anime_tv/core/diagnostics/diagnostic_incident_bus.dart';
 
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -6,6 +7,34 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 void main() {
   setUpAll(sqfliteFfiInit);
+
+  test(
+    'correlated provider failures retain health without a duplicate incident',
+    () async {
+      final database = await databaseFactoryFfi.openDatabase(
+        inMemoryDatabasePath,
+      );
+      addTearDown(database.close);
+      await _createReliabilityFixtureTables(database);
+      final incidents = <DiagnosticIncident>[];
+      diagnosticIncidentListener = incidents.add;
+      addTearDown(() => diagnosticIncidentListener = null);
+      final store = TetoTvDatabase.forTesting(database);
+      final health = await store.recordProviderFailure(
+        'http-addon:test',
+        'Invalid stream response',
+        stage: 'stream_extraction',
+        reason: 'invalid_response',
+        reportIncident: false,
+      );
+      expect(health.totalFailures, 1);
+      expect(health.lastFailureStage, 'stream_extraction');
+      expect(health.lastFailureReason, 'invalid_response');
+      expect(incidents, isEmpty);
+      await store.recordProviderFailure('other-provider', 'Provider failed.');
+      expect(incidents.single.component, 'provider-failure');
+    },
+  );
 
   test('configures WAL with a query before enabling foreign keys', () async {
     final database = _RecordingDatabase();
@@ -207,16 +236,22 @@ void main() {
       await _createReliabilityFixtureTables(database);
       final store = TetoTvDatabase.forTesting(database);
 
+      final incidents = <DiagnosticIncident>[];
+      diagnosticIncidentListener = incidents.add;
+      addTearDown(() => diagnosticIncidentListener = null);
       await store.recordStreamFailure(
         deviceKey: 'living-room',
         infoHash: 'ABCDEF',
         reason: 'first failure',
+        reportIncident: false,
       );
       await store.recordStreamFailure(
         deviceKey: 'living-room',
         infoHash: 'abcdef',
         reason: 'second failure',
+        reportIncident: false,
       );
+      expect(incidents, isEmpty);
       final streamFailure = (await database.query('stream_failures')).single;
       expect(streamFailure['info_hash'], 'abcdef');
       expect(streamFailure['failure_count'], 2);

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:dio/dio.dart';
+import 'package:anime_tv/core/network/service_health_interceptor.dart';
 
 typedef SimklClock = DateTime Function();
 typedef SimklDelay = Future<void> Function(Duration duration);
@@ -289,7 +290,9 @@ class SimklApiClient {
                maxRedirects: 0,
              ),
            ),
-       _postScheduler = postScheduler ?? _defaultSimklPostScheduler;
+       _postScheduler = postScheduler ?? _defaultSimklPostScheduler {
+    withServiceHealthMonitoring(_dio, MonitoredService.simkl);
+  }
 
   final Dio _dio;
   final String _accessToken;
@@ -416,6 +419,36 @@ class SimklApiClient {
     return List.unmodifiable(result);
   }
 
+  /// Final catalog metadata, separate from watchlist counters which can mean
+  /// episodes aired so far. The canonical ID comes from the verified library.
+  Future<({int? totalEpisodes, bool finishedAiring})> animeCompletionMetadata(
+    SimklAnimeId animeId,
+  ) async {
+    final response = await _get<Map<String, dynamic>>(
+      '/anime/${animeId.value}',
+      queryParameters: const {'extended': 'full'},
+    );
+    final data = response.data;
+    final rawId = _map(data?['ids'])?['simkl'];
+    final canonicalId = rawId is int
+        ? rawId
+        : rawId is String
+        ? int.tryParse(rawId)
+        : null;
+    if (canonicalId != animeId.value) {
+      throw const SimklApiException(
+        statusCode: 200,
+        code: 'invalid_completion_metadata',
+      );
+    }
+    return (
+      totalEpisodes: data?['total_episodes'] is int
+          ? data!['total_episodes'] as int
+          : null,
+      finishedAiring: data?['status'] == 'ended',
+    );
+  }
+
   /// Loads the authoritative current SIMKL IDs for deletion reconciliation.
   Future<Set<int>> animeLibraryIds() async {
     final response = await _get<Map<String, dynamic>>(
@@ -530,6 +563,36 @@ class SimklApiClient {
       code: 'invalid_list_update_response',
     );
   });
+
+  Future<void> setAnimeRating({required SimklMediaIds ids, int? rating}) =>
+      _postScheduler.schedule(() async {
+        if (rating != null && (rating < 1 || rating > 10)) {
+          throw ArgumentError.value(rating, 'rating');
+        }
+        final response = await _post<Map<String, dynamic>>(
+          rating == null ? '/sync/ratings/remove' : '/sync/ratings',
+          data: {
+            'shows': [
+              {'ids': ids.toJson(), 'rating': ?rating},
+            ],
+          },
+        );
+        _validateMutation(
+          response.data,
+          successKey: rating == null ? 'deleted' : 'added',
+          code: 'invalid_rating_response',
+        );
+        final result = _map(
+          response.data?[rating == null ? 'deleted' : 'added'],
+        );
+        final shows = result?['shows'];
+        if (shows is! num || shows != 1) {
+          throw const SimklApiException(
+            statusCode: 201,
+            code: 'unconfirmed_rating',
+          );
+        }
+      });
 
   Future<void> removeAnime(SimklMediaIds ids) =>
       _postScheduler.schedule(() async {

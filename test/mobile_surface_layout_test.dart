@@ -40,6 +40,13 @@ void main() {
     (name: 'landscape', size: Size(800, 360)),
   ]) {
     testWidgets('core phone surfaces fit in ${entry.name}', (tester) async {
+      final previousErrorHandler = FlutterError.onError;
+      FlutterErrorDetails? layoutDetails;
+      FlutterError.onError = (details) {
+        layoutDetails = details;
+        previousErrorHandler?.call(details);
+      };
+      addTearDown(() => FlutterError.onError = previousErrorHandler);
       tester.view.physicalSize = entry.size;
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.resetPhysicalSize);
@@ -72,6 +79,7 @@ void main() {
         const AccountsScreen(),
       ];
       for (final screen in screens) {
+        layoutDetails = null;
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
@@ -116,7 +124,8 @@ void main() {
         expect(
           layoutException,
           isNull,
-          reason: '${screen.runtimeType} overflowed in ${entry.name}',
+          reason:
+              '${screen.runtimeType} overflowed in ${entry.name}\n${layoutDetails ?? ''}',
         );
         expect(
           find.byKey(const ValueKey('phone-bottom-navigation')),
@@ -184,9 +193,15 @@ void main() {
       );
       expect(
         FocusManager.instance.primaryFocus?.debugLabel,
-        entry.name == 'landscape' ? 'home.header-search' : 'home.watch-now',
+        entry.name == 'landscape' ? 'home.notifications' : 'home.watch-now',
       );
       if (entry.name == 'landscape') {
+        final hero = tester.getRect(find.byKey(const ValueKey('home-hero')));
+        final header = tester.getRect(
+          find.byKey(const ValueKey('home-top-right-header')),
+        );
+        expect(header.top, lessThan(hero.bottom));
+        expect(header.left, greaterThan(hero.left));
         await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
         await tester.pump();
         expect(
@@ -265,12 +280,12 @@ void main() {
             findsOneWidget,
           );
           expect(
-            find.byKey(const ValueKey('appearance-navigation-card')),
+            find.byKey(const ValueKey('open-display-studio')),
             findsOneWidget,
           );
           expect(
-            find.byKey(const ValueKey('appearance-home-screen-card')),
-            findsOneWidget,
+            find.byKey(const ValueKey('appearance-home-shelves-card')),
+            findsNothing,
           );
           expect(find.text('Expand all'), findsNothing);
           expect(

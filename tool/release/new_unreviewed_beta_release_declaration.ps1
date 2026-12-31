@@ -64,10 +64,10 @@ foreach ($confirmation in @(
 $pubspecText = Get-Content -Raw -LiteralPath (Join-Path $repositoryRoot "pubspec.yaml")
 $versionMatch = [regex]::Match(
     $pubspecText,
-    '(?m)^version:\s*(2\.\d+\.\d+)\+\d+\s*$'
+    '(?m)^version:\s*([12]\.\d+\.\d+)\+\d+\s*$'
 )
 if (-not $versionMatch.Success) {
-    throw "pubspec.yaml does not contain a supported Beta 2.x release version."
+    throw "pubspec.yaml does not contain a supported Beta 1.x.x or transitional 2.x.x release version."
 }
 $releaseTag = "v$($versionMatch.Groups[1].Value)"
 

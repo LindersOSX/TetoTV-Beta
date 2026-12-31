@@ -14,6 +14,25 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 void main() {
+  testWidgets(
+    'private HTTP phone pairing shows matching digits on a narrow screen',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final api = _DialogApi(session: _dialogSession(http: true));
+      await tester.pumpWidget(_harness(api: api, onController: (_) {}));
+      await tester.tap(find.text('OPEN'));
+      await tester.pumpAndSettle();
+      expect(find.text('123456'), findsOneWidget);
+      expect(
+        find.textContaining('Private add-on links are encrypted'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Update the pairing service'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
   testWidgets('shows the QR and code with CANCEL focused on a narrow phone', (
     tester,
   ) async {
@@ -33,7 +52,7 @@ void main() {
       tester.widget<QrImageView>(find.byType(QrImageView)).semanticsLabel,
       'qr code',
     );
-    expect(find.text('ABCD-EFGH'), findsOneWidget);
+    expect(find.text('ABCDEFGH'), findsOneWidget);
     expect(find.byType(CopyableCodeInteraction), findsOneWidget);
     expect(
       find.textContaining('https://pair.example/source-pair'),
@@ -213,17 +232,20 @@ Widget _harness({
   );
 }
 
-SourcePairingSession _dialogSession() => SourcePairingSession(
-  pairingId: 'dialog-session',
-  deviceCode: 'd' * 48,
-  userCode: 'ABCD-EFGH',
-  verificationUri: Uri.parse('https://pair.example/source-pair'),
-  verificationUriComplete: Uri.parse(
-    'https://pair.example/source-pair?code=ABCD-EFGH',
-  ),
-  expiresAt: DateTime.now().add(const Duration(hours: 1)),
-  pollInterval: const Duration(hours: 1),
-);
+SourcePairingSession _dialogSession({bool http = false}) =>
+    SourcePairingSession(
+      pairingId: 'dialog-session',
+      deviceCode: 'd' * 48,
+      userCode: 'ABCD-EFGH',
+      verificationUri: Uri.parse('https://pair.example/source-pair'),
+      verificationUriComplete: Uri.parse(
+        'https://pair.example/source-pair?code=ABCD-EFGH',
+      ),
+      expiresAt: DateTime.now().add(const Duration(hours: 1)),
+      pollInterval: const Duration(hours: 1),
+      sourceTypes: http ? const ['http_addon'] : const [],
+      confirmationCode: http ? '123456' : null,
+    );
 
 class _DialogApi implements SourcePairingApi {
   _DialogApi({

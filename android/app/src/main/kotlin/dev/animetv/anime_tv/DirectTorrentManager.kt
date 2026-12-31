@@ -3,6 +3,7 @@ package dev.animetv.anime_tv
 import android.content.Context
 import android.os.StatFs
 import org.libtorrent4j.AlertListener
+import org.libtorrent4j.FileStorage
 import org.libtorrent4j.Priority
 import org.libtorrent4j.SessionManager
 import org.libtorrent4j.SessionParams
@@ -30,7 +31,10 @@ import java.security.SecureRandom
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -46,6 +50,9 @@ internal data class DirectTorrentStartResult(
 internal class DirectTorrentException(
     val code: String,
     safeMessage: String,
+    val availableBytes: Long? = null,
+    val requiredBytes: Long? = null,
+    val boundedBuffer: Boolean = false,
 ) : Exception(safeMessage)
 
 internal enum class DirectTorrentEngineAcquireAction { START, RESUME }
@@ -129,7 +136,11 @@ internal object DirectTorrentEngine {
             try {
                 when (action) {
                     DirectTorrentEngineAcquireAction.START -> {
-                        session.start(SessionParams(networkSettings(enabled = true)))
+                        val params = SessionParams(networkSettings(enabled = true))
+                        if (DirectTorrentCacheNative.available && !DirectTorrentCacheNative.configure(params.swig())) {
+                            throw DirectTorrentException("DIRECT_TORRENT_CACHE_FAILED", "The bounded torrent cache is unavailable.")
+                        }
+                        session.start(params)
                         state.markStarted()
                     }
                     DirectTorrentEngineAcquireAction.RESUME -> Unit
@@ -239,6 +250,19 @@ internal object DirectTorrentEngine {
     }
 
     private fun networkSettings(enabled: Boolean): SettingsPack = SettingsPack()
+        // TV boxes share limited RAM with their decoder and Flutter. Bound
+        // peer queues and metadata independently of the disk cache capacity.
+        .setInteger(settings_pack.int_types.connections_limit.swigValue(), 32)
+        .setInteger(settings_pack.int_types.max_out_request_queue.swigValue(), 32)
+        .setInteger(settings_pack.int_types.max_allowed_in_request_queue.swigValue(), 32)
+        .setInteger(settings_pack.int_types.max_queued_disk_bytes.swigValue(), 512 * 1024)
+        .setInteger(settings_pack.int_types.send_buffer_watermark.swigValue(), 128 * 1024)
+        .setInteger(settings_pack.int_types.max_peer_recv_buffer_size.swigValue(), 128 * 1024)
+        .setInteger(settings_pack.int_types.max_metadata_size.swigValue(), 4 * 1024 * 1024)
+        .setInteger(settings_pack.int_types.max_piece_count.swigValue(), DirectTorrentBufferPolicy.MAX_PIECES)
+        // Completing the current read-ahead window is not completing the
+        // episode. Keep useful seed connections for the next window/seek.
+        .setBoolean(settings_pack.bool_types.close_redundant_connections.swigValue(), false)
         .setBoolean(settings_pack.bool_types.enable_outgoing_utp.swigValue(), enabled)
         .setBoolean(settings_pack.bool_types.enable_incoming_utp.swigValue(), enabled)
         .setBoolean(settings_pack.bool_types.enable_outgoing_tcp.swigValue(), enabled)
@@ -263,6 +287,7 @@ internal object DirectTorrentEngine {
 internal class DirectTorrentManager(
     context: Context,
     private val sessionId: String = UUID.randomUUID().toString(),
+    private val windowsFilesystem: Boolean = false,
 ) : AutoCloseable {
     private val appContext = context.applicationContext
     private val stopped = AtomicBoolean(false)
@@ -279,9 +304,14 @@ internal class DirectTorrentManager(
     private val downloadSubmitted = AtomicBoolean(false)
     private val cacheRoot = File(appContext.cacheDir, CACHE_ROOT_NAME)
     private val sessionRoot = File(cacheRoot, sessionId)
-    private val clientExecutor = Executors.newFixedThreadPool(3) { task ->
+    private val clientExecutor = ThreadPoolExecutor(0, 3, 30L, TimeUnit.SECONDS, SynchronousQueue()) { task ->
         Thread(task, "TetoTV-direct-torrent-http").apply { isDaemon = true }
     }
+    private val clients = ConcurrentHashMap.newKeySet<Socket>()
+    private val readerOffsets = mutableMapOf<Any, Long>()
+    private var wantedPieces = emptySet<Int>()
+    private val boundedCache = DirectTorrentCacheNative.available
+    private var cacheCapacity = 0L
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
     private var selectedFile: File? = null
@@ -370,11 +400,29 @@ internal class DirectTorrentManager(
         requireNumberingSchemeEvidence: Boolean = false,
     ): DirectTorrentStartResult {
         validateMagnet(magnetUri)
-        prepareCacheRoot()
         ensureRunning()
         try {
             DirectTorrentEngine.acquire(alertListener)
             engineAcquired.set(true)
+            // Only the engine lease owner may prune stale cache directories.
+            // A concurrent start must not delete the currently playing cache
+            // while it is still waiting to acquire that lease.
+            prepareCacheRoot()
+            ensureRunning()
+            if (boundedCache) {
+                val available = StatFs(sessionRoot.absolutePath).availableBytes
+                cacheCapacity = DirectTorrentBufferPolicy.cacheBytes(available)
+                    ?: throw DirectTorrentException(
+                        "DIRECT_TORRENT_STORAGE_LOW",
+                        "Not enough space for the temporary torrent buffer.",
+                        availableBytes = available,
+                        requiredBytes = DirectTorrentBufferPolicy.MIN_CACHE_BYTES + DirectTorrentBufferPolicy.RESERVE_BYTES,
+                        boundedBuffer = true,
+                    )
+                if (!DirectTorrentCacheNative.prepare(sessionRoot.absolutePath, cacheCapacity)) {
+                    throw DirectTorrentException("DIRECT_TORRENT_CACHE_FAILED", "The temporary torrent buffer could not be prepared.")
+                }
+            }
             val flags = TorrentFlags.DEFAULT_DONT_DOWNLOAD.or_(
                 TorrentFlags.SEQUENTIAL_DOWNLOAD,
             )
@@ -457,6 +505,20 @@ internal class DirectTorrentManager(
                 isPadFile = storage.padFileAt(index),
             )
         }
+        val unsafeDesktopPath = windowsFilesystem && candidates.any {
+            !DirectTorrentPolicy.isSafeWindowsRelativePath(it.relativePath)
+        }
+        val desktopSymlink = windowsFilesystem && (0 until info.numFiles()).any { index ->
+            val flags = storage.fileFlags(index)
+            try { flags.to_int() and FileStorage.FLAG_SYMLINK.to_int() != 0 }
+            finally { flags.delete() }
+        }
+        if (unsafeDesktopPath || desktopSymlink) {
+            throw DirectTorrentException(
+                "DIRECT_TORRENT_UNSAFE_PATH",
+                "The torrent contains an unsafe Windows file path.",
+            )
+        }
         val selected = DirectTorrentPolicy.chooseVideoFile(
             candidates,
             episode,
@@ -477,7 +539,7 @@ internal class DirectTorrentManager(
                 "No supported episode video was found in this torrent.",
             )
         }
-        if (selected.size > DIRECT_TORRENT_MAX_FILE_BYTES) {
+        if (!boundedCache && selected.size > DIRECT_TORRENT_MAX_FILE_BYTES) {
             throw DirectTorrentException(
                 "DIRECT_TORRENT_FILE_LIMIT",
                 "The selected video is larger than the 6 GB temporary-storage limit.",
@@ -485,12 +547,14 @@ internal class DirectTorrentManager(
         }
         val availableBytes = StatFs(sessionRoot.absolutePath).availableBytes
         if (
-            availableBytes > 0L &&
+            !boundedCache && availableBytes > 0L &&
             availableBytes < selected.size + DIRECT_TORRENT_MIN_FREE_RESERVE_BYTES
         ) {
             throw DirectTorrentException(
                 "DIRECT_TORRENT_STORAGE_LOW",
                 "There is not enough free temporary storage for this video.",
+                availableBytes = availableBytes,
+                requiredBytes = selected.size + DIRECT_TORRENT_MIN_FREE_RESERVE_BYTES,
             )
         }
 
@@ -504,8 +568,11 @@ internal class DirectTorrentManager(
             )
         }
 
+        if (boundedCache && !DirectTorrentBufferPolicy.metadataSupported(info.pieceLength(), info.numPieces())) {
+            throw DirectTorrentException("DIRECT_TORRENT_CACHE_METADATA_LIMIT", "This torrent's piece layout is too large for the bounded buffer. Choose another release.")
+        }
         val priorities = Priority.array(Priority.IGNORE, info.numFiles())
-        priorities[selected.index] = Priority.TOP_PRIORITY
+        if (!boundedCache) priorities[selected.index] = Priority.TOP_PRIORITY
         handle.prioritizeFiles(priorities)
         selectedFile = resolvedFile
         selectedFileSize = selected.size
@@ -527,9 +594,9 @@ internal class DirectTorrentManager(
         firstFilePiece = (selectedFileOffset / pieceLength).toInt()
         lastFilePiece = ((selectedFileOffset + selectedFileSize - 1L) / pieceLength).toInt()
         contentType = mimeTypeFor(selected.relativePath)
-        handle.setSequentialRange(firstFilePiece, lastFilePiece)
+        if (!boundedCache) handle.setSequentialRange(firstFilePiece, lastFilePiece)
         handle.resume()
-        prioritizeForOffset(handle, 0L)
+        if (boundedCache) updateReaderWindow(handle, null, 0L) else prioritizeForOffset(handle, 0L)
     }
 
     private fun startLoopbackServer(handle: TorrentHandle): Int {
@@ -545,7 +612,15 @@ internal class DirectTorrentManager(
             {
                 while (!stopped.get()) {
                     val socket = runCatching { server.accept() }.getOrNull() ?: break
-                    clientExecutor.execute { serveClient(socket, handle) }
+                    clients.add(socket)
+                    try {
+                        clientExecutor.execute {
+                            try { serveClient(socket, handle) } finally { clients.remove(socket) }
+                        }
+                    } catch (_: RejectedExecutionException) {
+                        clients.remove(socket)
+                        runCatching { socket.close() }
+                    }
                 }
             },
             "TetoTV-direct-torrent-accept",
@@ -607,7 +682,7 @@ internal class DirectTorrentManager(
                 output.flush()
                 if (request.method == "HEAD") return
 
-                prioritizeForOffset(handle, selectedRange.start)
+                if (!boundedCache) prioritizeForOffset(handle, selectedRange.start)
                 streamRange(output, handle, selectedRange)
             } catch (_: Throwable) {
                 // Deliberately do not log the exception. Native and filesystem
@@ -625,32 +700,69 @@ internal class DirectTorrentManager(
         var position = range.start
         var remaining = range.length
         var randomAccess: RandomAccessFile? = null
+        val reader = Any()
+        val buffer = ByteArray(HTTP_CHUNK_BYTES)
+        var lastPiece = -1
         try {
             while (remaining > 0L && !stopped.get()) {
-                val chunkSize = minOf(HTTP_CHUNK_BYTES.toLong(), remaining).toInt()
+                val piece = ((selectedFileOffset + position) / pieceLength).toInt()
+                if (boundedCache && piece != lastPiece) {
+                    updateReaderWindow(handle, reader, position)
+                    lastPiece = piece
+                }
+                // Native reads never cross a torrent-piece boundary. Returned
+                // bytes are checked against the live verified piece state.
+                val pieceRemaining = pieceLength - ((selectedFileOffset + position) % pieceLength)
+                val chunkSize = minOf(HTTP_CHUNK_BYTES.toLong(), remaining, pieceRemaining).toInt()
                 waitForPieces(handle, position, chunkSize)
                 ensureRunning()
-                if (randomAccess == null) randomAccess = RandomAccessFile(file, "r")
-                randomAccess.seek(position)
-                val buffer = ByteArray(chunkSize)
-                var filled = 0
-                while (filled < buffer.size) {
-                    val read = randomAccess.read(buffer, filled, buffer.size - filled)
-                    if (read < 0) {
-                        throw DirectTorrentException(
-                            "DIRECT_TORRENT_READ_FAILED",
-                            "The temporary stream ended unexpectedly.",
-                        )
+                if (boundedCache) {
+                    val read = DirectTorrentCacheNative.read(sessionRoot.absolutePath, piece,
+                        ((selectedFileOffset + position) % pieceLength).toInt(), buffer, chunkSize)
+                    if (read == 0) {
+                        // A simultaneous range request can evict an old piece
+                        // after havePiece(). Re-request; never return slot data
+                        // belonging to a different episode position.
+                        updateReaderWindow(handle, reader, position, force = true)
+                        continue
                     }
-                    filled += read
+                    if (read != chunkSize) throw DirectTorrentException("DIRECT_TORRENT_READ_FAILED", "The temporary torrent buffer could not be read.")
+                } else {
+                    if (randomAccess == null) randomAccess = RandomAccessFile(file, "r")
+                    randomAccess.seek(position)
+                    randomAccess.readFully(buffer, 0, chunkSize)
                 }
-                output.write(buffer)
+                output.write(buffer, 0, chunkSize)
                 output.flush()
                 position += chunkSize
                 remaining -= chunkSize
             }
         } finally {
             runCatching { randomAccess?.close() }
+            if (boundedCache) updateReaderWindow(handle, reader, null)
+        }
+    }
+
+    private fun updateReaderWindow(handle: TorrentHandle, reader: Any?, offset: Long?, force: Boolean = false) {
+        synchronized(priorityLock) {
+            if (stopped.get()) return
+            if (reader != null) {
+                if (offset == null) readerOffsets.remove(reader) else readerOffsets[reader] = offset
+            }
+            val offsets = if (reader == null) listOf(0L) else readerOffsets.values.toList()
+            val wanted = DirectTorrentBufferPolicy.wantedPieces(offsets, selectedFileOffset,
+                selectedFileSize, pieceLength, cacheCapacity)
+            if (wanted == wantedPieces && !force) return
+            handle.clearPieceDeadlines()
+            // Only a bounded read-ahead window is wanted. File priority must
+            // remain zero so the engine cannot download an entire season pack.
+            for (piece in wantedPieces - wanted) handle.piecePriority(piece, Priority.IGNORE)
+            for (piece in wanted) handle.piecePriority(piece, Priority.TOP_PRIORITY)
+            offsets.forEach { at ->
+                val piece = ((selectedFileOffset + at) / pieceLength).toInt()
+                for (index in piece..minOf(lastFilePiece, piece + 1)) handle.setPieceDeadline(index, (index - piece) * 125)
+            }
+            wantedPieces = wanted
         }
     }
 
@@ -705,6 +817,7 @@ internal class DirectTorrentManager(
         metadataReady.countDown()
         synchronized(pieceSignal) { pieceSignal.notifyAll() }
         runCatching { serverSocket?.close() }
+        clients.forEach { runCatching { it.close() } }
         runCatching { acceptThread?.interrupt() }
         clientExecutor.shutdownNow()
         var removalConfirmed = true
@@ -735,10 +848,11 @@ internal class DirectTorrentManager(
             }
         }
         if (!removalConfirmed) DirectTorrentEngine.poison()
+        if (boundedCache) DirectTorrentCacheNative.forget(sessionRoot.absolutePath)
+        deleteSessionCache()
         if (engineAcquired.compareAndSet(true, false)) {
             DirectTorrentEngine.release(alertListener)
         }
-        deleteSessionCache()
     }
 
     private fun prepareCacheRoot() {
@@ -868,6 +982,6 @@ internal class DirectTorrentManager(
         private const val LOOPBACK_BACKLOG = 8
         private const val REQUEST_HEADER_TIMEOUT_MS = 10_000
         private const val MAX_REQUEST_HEADER_BYTES = 16 * 1_024
-        private const val HTTP_CHUNK_BYTES = 128 * 1_024
+        private const val HTTP_CHUNK_BYTES = 64 * 1_024
     }
 }

@@ -28,6 +28,17 @@ String preferredPlaybackAudioLanguage({
   return configured.isEmpty ? globalPreference.audioLanguage : configured;
 }
 
+/// Search ranking only treats an explicit language as a specific preference.
+/// `auto` retains legacy Dub/Sub behavior for sources without track metadata.
+String preferredTorrentAudioLanguage({
+  required String globalLanguage,
+  String seriesLanguage = 'eng',
+  bool seriesPreferenceSet = false,
+}) => canonicalCaptionLanguageCode(
+  seriesPreferenceSet ? seriesLanguage : globalLanguage,
+  fallback: 'auto',
+);
+
 PlaybackAudioPreference? playbackAudioPreferenceForLanguage(String? value) {
   final normalized = (value ?? '').trim().toLowerCase().replaceAll('_', '-');
   if (const {'eng', 'en', 'english', 'en-us', 'en-gb'}.contains(normalized)) {

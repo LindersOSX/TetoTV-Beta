@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:anime_tv/core/config/feature_availability.dart';
 import 'package:anime_tv/core/storage/storage_providers.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:anime_tv/features/manga/application/manga_feature_availability.dart';
@@ -93,9 +94,10 @@ final marketplaceControllerProvider =
         ref.watch(addonStoreProvider),
         ref.watch(marketplaceClientProvider),
         scheduleCompatibilityTests: true,
+        sourcesEnabled: FeatureAvailability.seanimeSources,
         isMangaReaderAvailable: () => ref.read(mangaFeatureAvailableProvider),
       );
-      Future.microtask(controller.load);
+      if (FeatureAvailability.seanimeSources) Future.microtask(controller.load);
       return controller;
     });
 
@@ -148,15 +150,17 @@ class MarketplaceController extends StateNotifier<MarketplaceState> {
     Future<void> Function(Uri uri)? targetValidator,
     ProviderCompatibilityRunner? compatibilityRunner,
     bool Function()? isMangaReaderAvailable,
+    bool sourcesEnabled = true,
     bool scheduleCompatibilityTests = false,
     Duration compatibilityTestInterval = providerCompatibilityTestInterval,
   }) : _targetValidator = targetValidator ?? validatePublicNetworkTarget,
        _compatibilityRunner =
            compatibilityRunner ?? runProviderCompatibilityTest,
        _isMangaReaderAvailable = isMangaReaderAvailable ?? (() => true),
+       _sourcesEnabled = sourcesEnabled,
        _scheduleCompatibilityTests = scheduleCompatibilityTests,
        _compatibilityTestInterval = compatibilityTestInterval,
-       super(const MarketplaceState()) {
+       super(MarketplaceState(loading: sourcesEnabled)) {
     if (scheduleCompatibilityTests &&
         compatibilityTestInterval <= Duration.zero) {
       throw ArgumentError.value(
@@ -172,6 +176,7 @@ class MarketplaceController extends StateNotifier<MarketplaceState> {
   final Future<void> Function(Uri uri) _targetValidator;
   final ProviderCompatibilityRunner _compatibilityRunner;
   final bool Function() _isMangaReaderAvailable;
+  final bool _sourcesEnabled;
   final bool _scheduleCompatibilityTests;
   final Duration _compatibilityTestInterval;
   Timer? _compatibilityTestTimer;
@@ -180,7 +185,7 @@ class MarketplaceController extends StateNotifier<MarketplaceState> {
   void _rescheduleCompatibilityTests() {
     _compatibilityTestTimer?.cancel();
     _compatibilityTestTimer = null;
-    if (!_scheduleCompatibilityTests || !mounted) return;
+    if (!_sourcesEnabled || !_scheduleCompatibilityTests || !mounted) return;
     final enabledProviders = state.installed.where(
       (addon) => addon.enabled && addon.manifest.isOnlineStreamProvider,
     );
@@ -208,6 +213,7 @@ class MarketplaceController extends StateNotifier<MarketplaceState> {
   }
 
   Future<void> load() async {
+    if (!_sourcesEnabled) return;
     try {
       final repositories = await _store.repositories();
       final installed = await _store.installedAddons();
@@ -230,6 +236,10 @@ class MarketplaceController extends StateNotifier<MarketplaceState> {
   }
 
   Future<void> refresh({bool refreshNetwork = true}) async {
+    if (!_sourcesEnabled) {
+      state = state.copyWith(catalog: const [], loading: false);
+      return;
+    }
     state = state.copyWith(loading: true);
     final enabled = state.repositories.where((item) => item.enabled).toList();
     final results = await Future.wait(
@@ -332,6 +342,7 @@ class MarketplaceController extends StateNotifier<MarketplaceState> {
     String rawUrl, {
     bool refreshAfterAdd = true,
   }) async {
+    if (!_sourcesEnabled) return 'Seanime sources are temporarily unavailable.';
     final uri = safePublicHttpsUri(rawUrl);
     if (uri == null) return 'Enter a public HTTPS repository URL.';
     final compatibility = inspectExtensionRepositoryUri(uri);
@@ -435,6 +446,9 @@ class MarketplaceController extends StateNotifier<MarketplaceState> {
   }
 
   Future<void> install(MarketplaceAddon addon) async {
+    if (!_sourcesEnabled) {
+      throw StateError('Seanime sources are temporarily unavailable.');
+    }
     _requireMangaReader(addon);
     if (!addon.isCompatible) {
       throw const FormatException('This provider runtime is not supported.');
@@ -540,6 +554,7 @@ class MarketplaceController extends StateNotifier<MarketplaceState> {
   }
 
   Future<void> testAddon(InstalledStreamingAddon addon) async {
+    if (!_sourcesEnabled) return;
     _compatibilityTestTimer?.cancel();
     _compatibilityTestTimer = null;
     try {
@@ -550,7 +565,7 @@ class MarketplaceController extends StateNotifier<MarketplaceState> {
   }
 
   Future<void> testAllInstalledProviders({bool onlyDue = false}) async {
-    if (_compatibilitySweepRunning) return;
+    if (!_sourcesEnabled || _compatibilitySweepRunning) return;
     final now = DateTime.now();
     final providers = state.installed
         .where((addon) {

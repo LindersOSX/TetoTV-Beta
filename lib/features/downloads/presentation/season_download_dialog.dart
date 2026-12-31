@@ -1,3 +1,5 @@
+import 'package:anime_tv/core/config/feature_availability.dart';
+import 'package:anime_tv/core/widgets/teto_dialog.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
 import 'package:anime_tv/features/downloads/domain/season_download_plan.dart';
@@ -7,7 +9,7 @@ Future<SeasonDownloadSelection?> showSeasonDownloadDialog(
   BuildContext context, {
   required bool directTorrentAvailable,
 }) {
-  return showDialog<SeasonDownloadSelection>(
+  return showTetoDialog<SeasonDownloadSelection>(
     context: context,
     builder: (_) =>
         _SeasonDownloadDialog(directTorrentAvailable: directTorrentAvailable),
@@ -15,7 +17,7 @@ Future<SeasonDownloadSelection?> showSeasonDownloadDialog(
 }
 
 Future<bool> confirmDirectSeasonDownload(BuildContext context) async {
-  return await showDialog<bool>(
+  return await showTetoDialog<bool>(
         context: context,
         barrierDismissible: false,
         builder: (dialogContext) => AlertDialog(
@@ -58,7 +60,9 @@ class _SeasonDownloadDialog extends StatefulWidget {
 
 class _SeasonDownloadDialogState extends State<_SeasonDownloadDialog> {
   SeasonDownloadQuality _quality = SeasonDownloadQuality.best;
-  SeasonDownloadSourcePolicy _source = SeasonDownloadSourcePolicy.automatic;
+  SeasonDownloadSourcePolicy _source = FeatureAvailability.webStreams
+      ? SeasonDownloadSourcePolicy.automatic
+      : SeasonDownloadSourcePolicy.debrid;
 
   @override
   Widget build(BuildContext context) {
@@ -98,30 +102,33 @@ class _SeasonDownloadDialogState extends State<_SeasonDownloadDialog> {
                     title: context.tr("Source"),
                     children: [
                       for (final source in SeasonDownloadSourcePolicy.values)
-                        _SelectionTile(
-                          key: ValueKey(
-                            'season-download-source-${source.name}',
+                        if (FeatureAvailability.webStreams ||
+                            source == SeasonDownloadSourcePolicy.debrid ||
+                            source == SeasonDownloadSourcePolicy.directTorrent)
+                          _SelectionTile(
+                            key: ValueKey(
+                              'season-download-source-${source.name}',
+                            ),
+                            label: context.tr(source.displayName),
+                            description:
+                                source ==
+                                        SeasonDownloadSourcePolicy
+                                            .directTorrent &&
+                                    !widget.directTorrentAvailable
+                                ? context.tr(
+                                    "Enable direct torrent streaming in Settings",
+                                  )
+                                : context.tr(source.description),
+                            selected: _source == source,
+                            accent: palette.accentBright,
+                            onPressed:
+                                source ==
+                                        SeasonDownloadSourcePolicy
+                                            .directTorrent &&
+                                    !widget.directTorrentAvailable
+                                ? null
+                                : () => setState(() => _source = source),
                           ),
-                          label: context.tr(source.displayName),
-                          description:
-                              source ==
-                                      SeasonDownloadSourcePolicy
-                                          .directTorrent &&
-                                  !widget.directTorrentAvailable
-                              ? context.tr(
-                                  "Enable direct torrent streaming in Settings",
-                                )
-                              : context.tr(source.description),
-                          selected: _source == source,
-                          accent: palette.accentBright,
-                          onPressed:
-                              source ==
-                                      SeasonDownloadSourcePolicy
-                                          .directTorrent &&
-                                  !widget.directTorrentAvailable
-                              ? null
-                              : () => setState(() => _source = source),
-                        ),
                     ],
                   ),
                 ),

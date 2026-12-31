@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'package:anime_tv/core/widgets/teto_confirmation_dialog.dart';
+import 'package:anime_tv/core/widgets/tv_text_input.dart';
 
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
 import 'package:anime_tv/core/preferences/playback_audio_preference.dart';
@@ -24,6 +26,73 @@ void main() {
   setUp(() {
     FlutterSecureStorage.setMockInitialValues({});
   });
+
+  for (final plex in [false, true]) {
+    testWidgets(
+      '${plex ? 'Plex' : 'Jellyfin'} HTTP requires explicit consent',
+      (tester) async {
+        final harness = await _pumpMedia(
+          tester,
+          mode: InterfaceMode.television,
+          localState: const LocalMediaState(loaded: true),
+        );
+        final connect = find.text(plex ? 'Connect Plex' : 'Connect Jellyfin');
+        await tester.scrollUntilVisible(
+          connect,
+          240,
+          scrollable: find
+              .descendant(
+                of: find.byKey(const ValueKey('local-media-page-scroll')),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
+        await tester.pumpAndSettle();
+        final address = tester.widget<TvTextInput>(
+          find.byWidgetPredicate(
+            (widget) =>
+                widget is TvTextInput &&
+                widget.focusNode?.debugLabel ==
+                    (plex
+                        ? 'local-media.plex.address'
+                        : 'local-media.jellyfin.address'),
+          ),
+        );
+        address.controller.text = plex
+            ? 'http://192.168.1.20:32400'
+            : 'http://192.168.1.20:8096';
+        await tester.tap(connect);
+        await tester.pumpAndSettle();
+        expect(find.byType(TetoConfirmationDialog), findsOneWidget);
+        expect(
+          find.text('Use an unencrypted local connection?'),
+          findsOneWidget,
+        );
+        expect(harness.local.state.connection, isNull);
+        expect(harness.plex.state.connection, isNull);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        expect(find.byType(TetoConfirmationDialog), findsNothing);
+        expect(harness.local.state.connection, isNull);
+        expect(harness.plex.state.connection, isNull);
+        expect(
+          FocusManager.instance.primaryFocus?.debugLabel,
+          plex ? 'local-media.plex.connect' : 'local-media.jellyfin.connect',
+        );
+        await tester.tap(connect);
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.widgetWithText(TetoPanelButton, 'Connect on private network'),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          plex ? harness.plex.state.connection : harness.local.state.connection,
+          isNotNull,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 
   testWidgets(
     'Modern Your Media traverses off-screen server rows and restores from rail',
@@ -157,7 +226,7 @@ void main() {
       localState: const LocalMediaState(loaded: true),
     );
 
-    expect(find.text('Back'), findsOneWidget);
+    expect(find.byIcon(Icons.arrow_back_rounded), findsOneWidget);
     expect(
       FocusManager.instance.primaryFocus?.debugLabel,
       'local-media.unified-search',

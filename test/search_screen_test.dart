@@ -5,6 +5,10 @@ import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/core/tv/tv_shortcuts.dart';
 import 'package:anime_tv/core/widgets/tv_text_input.dart';
 import 'package:anime_tv/features/catalog/application/catalog_providers.dart';
+import 'package:anime_tv/features/catalog/application/anime_audio_availability_provider.dart';
+import 'package:anime_tv/features/auth/application/tracking_token_service.dart';
+import 'package:anime_tv/features/tracking/application/anime_tracking_editor_service.dart';
+import 'package:anime_tv/features/tracking/domain/anime_tracking_editor.dart';
 import 'package:anime_tv/features/catalog/application/localized_anime_title_provider.dart';
 import 'package:anime_tv/features/catalog/data/anilist_catalog_client.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
@@ -41,6 +45,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
+            animeDubCatalogProvider.overrideWith((_) async => null),
             catalogClientProvider.overrideWithValue(client),
             localizedAnimeTitleProvider.overrideWith((_, _) async {
               translatedTitleRequests++;
@@ -80,7 +85,10 @@ void main() {
     final client = _DeferredCatalogClient();
     await tester.pumpWidget(
       ProviderScope(
-        overrides: [catalogClientProvider.overrideWithValue(client)],
+        overrides: [
+          animeDubCatalogProvider.overrideWith((_) async => null),
+          catalogClientProvider.overrideWithValue(client),
+        ],
         child: const MaterialApp(home: SearchScreen(initialQuery: 'old')),
       ),
     );
@@ -115,7 +123,10 @@ void main() {
     final client = _DeferredCatalogClient();
     await tester.pumpWidget(
       ProviderScope(
-        overrides: [catalogClientProvider.overrideWithValue(client)],
+        overrides: [
+          animeDubCatalogProvider.overrideWith((_) async => null),
+          catalogClientProvider.overrideWithValue(client),
+        ],
         child: const MaterialApp(home: SearchScreen(initialQuery: 'missing')),
       ),
     );
@@ -146,7 +157,10 @@ void main() {
     );
     await tester.pumpWidget(
       ProviderScope(
-        overrides: [catalogClientProvider.overrideWithValue(client)],
+        overrides: [
+          animeDubCatalogProvider.overrideWith((_) async => null),
+          catalogClientProvider.overrideWithValue(client),
+        ],
         child: const MaterialApp(home: SearchScreen()),
       ),
     );
@@ -158,13 +172,40 @@ void main() {
     expect(find.text('Results for “Cowboy Bebop”'), findsOneWidget);
   });
 
+  testWidgets('search recovery retries the same query and restores results', (
+    tester,
+  ) async {
+    final client = _RetryCatalogClient();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          animeDubCatalogProvider.overrideWith((_) async => null),
+          catalogClientProvider.overrideWithValue(client),
+        ],
+        child: const MaterialApp(home: SearchScreen(initialQuery: 'retry me')),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Search failed'), findsOneWidget);
+    expect(find.byKey(const ValueKey('browse-status-panel')), findsOneWidget);
+    await tester.tap(find.text('Retry'));
+    await tester.pumpAndSettle();
+    expect(client.queries, ['retry me', 'retry me']);
+    expect(find.text('Recovered result'), findsOneWidget);
+    expect(find.text('Search failed'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('built-in keyboard submission focuses the first result', (
     tester,
   ) async {
     final client = _DeferredCatalogClient();
     await tester.pumpWidget(
       ProviderScope(
-        overrides: [catalogClientProvider.overrideWithValue(client)],
+        overrides: [
+          animeDubCatalogProvider.overrideWith((_) async => null),
+          catalogClientProvider.overrideWithValue(client),
+        ],
         child: const MaterialApp(home: SearchScreen()),
       ),
     );
@@ -197,7 +238,10 @@ void main() {
     final client = _DeferredCatalogClient();
     await tester.pumpWidget(
       ProviderScope(
-        overrides: [catalogClientProvider.overrideWithValue(client)],
+        overrides: [
+          animeDubCatalogProvider.overrideWith((_) async => null),
+          catalogClientProvider.overrideWithValue(client),
+        ],
         child: const MaterialApp(home: SearchScreen()),
       ),
     );
@@ -241,7 +285,10 @@ void main() {
 
       await tester.pumpWidget(
         ProviderScope(
-          overrides: [catalogClientProvider.overrideWithValue(client)],
+          overrides: [
+            animeDubCatalogProvider.overrideWith((_) async => null),
+            catalogClientProvider.overrideWithValue(client),
+          ],
           child: MaterialApp.router(
             routerConfig: router,
             builder: (_, child) => TvShortcuts(child: child!),
@@ -291,7 +338,10 @@ void main() {
 
       await tester.pumpWidget(
         ProviderScope(
-          overrides: [catalogClientProvider.overrideWithValue(client)],
+          overrides: [
+            animeDubCatalogProvider.overrideWith((_) async => null),
+            catalogClientProvider.overrideWithValue(client),
+          ],
           child: const MaterialApp(home: SearchScreen(initialQuery: 'focus')),
         ),
       );
@@ -370,6 +420,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          animeDubCatalogProvider.overrideWith((_) async => null),
           settingsPreferencesProvider.overrideWith(
             (_) => _ClassicSettingsController(),
           ),
@@ -480,7 +531,10 @@ void main() {
       final client = _DeferredCatalogClient();
       await tester.pumpWidget(
         ProviderScope(
-          overrides: [catalogClientProvider.overrideWithValue(client)],
+          overrides: [
+            animeDubCatalogProvider.overrideWith((_) async => null),
+            catalogClientProvider.overrideWithValue(client),
+          ],
           child: const MaterialApp(home: SearchScreen(initialQuery: query)),
         ),
       );
@@ -532,63 +586,79 @@ void main() {
     }
   });
 
-  testWidgets('holding an unwatched search result can add it to Planning', (
-    tester,
-  ) async {
-    FlutterSecureStorage.setMockInitialValues({
-      TrackingProvider.anilist.tokenStorageKey: 'anilist-token',
-      TrackingProvider.myAnimeList.tokenStorageKey: 'mal-token',
-    });
-    final client = _DeferredCatalogClient();
-    final repositories = <TrackingProvider, _SearchRecordingRepository>{};
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          catalogClientProvider.overrideWithValue(client),
-          trackingHomeProvider.overrideWith(
-            (_) async => const TrackingHomeData(
-              watching: [],
-              planToWatch: [],
-              completed: [],
+  testWidgets(
+    'holding a search result opens the shared editor for the selected account',
+    (tester) async {
+      FlutterSecureStorage.setMockInitialValues({
+        TrackingProvider.anilist.tokenStorageKey: 'anilist-token',
+        TrackingProvider.myAnimeList.tokenStorageKey: 'mal-token',
+      });
+      final client = _DeferredCatalogClient();
+      final repositories = <TrackingProvider, _SearchRecordingRepository>{};
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            animeDubCatalogProvider.overrideWith((_) async => null),
+            catalogClientProvider.overrideWithValue(client),
+            trackingHomeProvider.overrideWith(
+              (_) async => const TrackingHomeData(
+                watching: [],
+                planToWatch: [],
+                completed: [],
+              ),
             ),
-          ),
-          trackingRepositoryFactoryProvider.overrideWithValue((provider, _) {
-            return repositories.putIfAbsent(
-              provider,
-              _SearchRecordingRepository.new,
-            );
-          }),
-        ],
-        child: const MaterialApp(home: SearchScreen(initialQuery: 'new')),
-      ),
-    );
-    await tester.pump();
-    client.complete('new', [
-      const AnimeSummary(
-        id: 31,
-        idMal: 41,
-        title: 'Brand New Show',
-        description: '',
-        episodes: 12,
-        score: null,
-      ),
-    ]);
-    await tester.pump();
+            animeTrackingEditorServiceProvider.overrideWithValue(
+              AnimeTrackingEditorService(
+                tokens: TrackingTokenService(const FlutterSecureStorage()),
+                factory: (provider, _) => repositories.putIfAbsent(
+                  provider,
+                  _SearchRecordingRepository.new,
+                ),
+              ),
+            ),
+            trackingRepositoryFactoryProvider.overrideWithValue((provider, _) {
+              return repositories.putIfAbsent(
+                provider,
+                _SearchRecordingRepository.new,
+              );
+            }),
+          ],
+          child: const MaterialApp(home: SearchScreen(initialQuery: 'new')),
+        ),
+      );
+      await tester.pump();
+      client.complete('new', [
+        const AnimeSummary(
+          id: 31,
+          idMal: 41,
+          title: 'Brand New Show',
+          description: '',
+          episodes: 12,
+          score: null,
+        ),
+      ]);
+      await tester.pump();
 
-    await tester.longPress(find.text('Brand New Show'));
-    await tester.pumpAndSettle();
-    expect(find.text('Planning'), findsOneWidget);
+      await tester.longPress(find.text('Brand New Show'));
+      await tester.pumpAndSettle();
+      expect(find.text('Planning'), findsOneWidget);
 
-    await tester.tap(find.text('Planning'));
-    await tester.pumpAndSettle();
+      await tester.tap(find.text('Planning'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('anime-tracker-save')));
+      await tester.pumpAndSettle();
 
-    expect(repositories[TrackingProvider.anilist]!.statusUpdates, [
-      (mediaId: 31, status: TrackingListStatus.planToWatch),
-    ]);
-    expect(repositories[TrackingProvider.myAnimeList]!.statusUpdates, [
-      (mediaId: 41, status: TrackingListStatus.planToWatch),
-    ]);
-  });
+      expect(repositories[TrackingProvider.anilist]!.statusUpdates, [
+        (mediaId: 31, status: TrackingListStatus.planToWatch),
+      ]);
+      expect(
+        repositories[TrackingProvider.myAnimeList]?.statusUpdates ?? [],
+        isEmpty,
+        reason:
+            'The shared editor writes only the explicitly selected account.',
+      );
+    },
+  );
 }
 
 bool _focusedControl(WidgetTester tester, Finder label) {
@@ -612,6 +682,17 @@ AnimeSummary _anime(int id, String title) => AnimeSummary(
   episodes: 1,
   score: null,
 );
+
+class _RetryCatalogClient extends _DeferredCatalogClient {
+  final queries = <String>[];
+
+  @override
+  Future<List<AnimeSummary>> search(String term, {int page = 1}) async {
+    queries.add(term);
+    if (queries.length == 1) throw StateError('Temporary catalog failure');
+    return [_anime(44, 'Recovered result')];
+  }
+}
 
 class _DeferredCatalogClient extends AniListCatalogClient {
   _DeferredCatalogClient()
@@ -646,7 +727,19 @@ class _ClassicSettingsController extends SettingsPreferencesController {
   Future<void> load() async {}
 }
 
-class _SearchRecordingRepository implements TrackingRepository {
+class _SearchRecordingRepository
+    implements TrackingRepository, AnimeTrackingEditorRepository {
+  @override
+  Future<AnimeTrackingEditorState> readAnimeEditor(
+    TrackingMediaIds ids,
+  ) async => const AnimeTrackingEditorState(scale: AnimeScoreScale.ten);
+  @override
+  Future<void> updateAnimeScore({
+    required TrackingMediaIds ids,
+    required double? score,
+    required AnimeScoreScale expectedScale,
+  }) async {}
+
   final statusUpdates = <({int mediaId, TrackingListStatus status})>[];
   final removals = <int>[];
 

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:anime_tv/core/diagnostics/explicit_diagnostics_reporter.dart';
+import 'package:anime_tv/core/diagnostics/diagnostic_incident_bus.dart';
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,6 +13,29 @@ void main() {
   final now = DateTime.utc(2026, 8, 22, 18);
 
   setUpAll(sqfliteFfiInit);
+
+  test(
+    'durable diagnostic failures forward only redacted technical context',
+    () async {
+      final received = <DiagnosticIncident>[];
+      diagnosticIncidentListener = received.add;
+      addTearDown(() => diagnosticIncidentListener = null);
+      final database = _DiagnosticExecutor(_DiagnosticDisk());
+      await persistDiagnosticEvent(
+        database,
+        component: 'player-failure',
+        severity: 'error',
+        message: 'Failed https://private.example/video?token=secret',
+        context: {'token': 'private-token', 'file_path': '/private/show.mkv'},
+      );
+      expect(received, hasLength(1));
+      final event = received.single;
+      expect(event.severity, 'error');
+      expect(event.message, isNot(contains('private.example')));
+      expect(jsonEncode(event.context), isNot(contains('private-token')));
+      expect(jsonEncode(event.context), isNot(contains('/private/show.mkv')));
+    },
+  );
 
   test('48-hour boundary is inclusive and older events are counted', () async {
     final database = _DiagnosticExecutor(_DiagnosticDisk());
@@ -212,8 +236,8 @@ void main() {
           'reason_code': 'playable_streams_found',
           'runtime': 'experimental_http_subset',
           'runtime_revision': 'quickjs-2026.09',
-          'anime_api_versions': ['14', '16'],
-          'manga_api_versions': ['1.4', '1.5'],
+          'anime_api_versions': ['14', '16', '17'],
+          'manga_api_versions': ['1.4', '1.5', '1.6'],
           'capabilities': {
             'currentHosterFlow': true,
             'lazyVideoResolution': true,
@@ -242,9 +266,12 @@ void main() {
           'execution_ms': 345,
           'total_ms': 357,
           'broker_failure': 'network',
+          'broker_reason': 'client_network_interceptor',
           'broker_redirect_count': 1,
           'broker_response_size_bucket': '64to128k',
           'broker_status_class': '2xx',
+          'broker_status_code': 200,
+          'capability_code': 'catalog_only',
           'native_code': 'extension_execution_failed',
           'native_stage': 'source_operation',
           'native_reason_code': 'io',
@@ -292,8 +319,11 @@ void main() {
       expect(context['execution_ms'], 345);
       expect(context['total_ms'], 357);
       expect(context['broker_failure'], 'network');
+      expect(context['broker_reason'], 'client_network_interceptor');
       expect(context['broker_redirect_count'], 1);
       expect(context['broker_status_class'], '2xx');
+      expect(context['broker_status_code'], 200);
+      expect(context['capability_code'], 'catalog_only');
       expect(context['video_returned_count'], 5);
       expect(context['external_audio_track_count'], 2);
       expect(context['rejected_external_audio_count'], 1);
@@ -325,8 +355,8 @@ void main() {
       expect(exportedContext['api_version'], '16');
       expect(exportedContext['source_language'], 'pt-br');
       expect(exportedContext['runtime_revision'], 'quickjs-2026.09');
-      expect(exportedContext['anime_api_versions'], ['14', '16']);
-      expect(exportedContext['manga_api_versions'], ['1.4', '1.5']);
+      expect(exportedContext['anime_api_versions'], ['14', '16', '17']);
+      expect(exportedContext['manga_api_versions'], ['1.4', '1.5', '1.6']);
       expect(exportedContext['worker_capacity'], 4);
       expect(exportedContext['queued_count'], 2);
       expect(exportedContext['active_count'], 3);
@@ -334,9 +364,12 @@ void main() {
       expect(exportedContext['execution_ms'], 345);
       expect(exportedContext['total_ms'], 357);
       expect(exportedContext['broker_failure'], 'network');
+      expect(exportedContext['broker_reason'], 'client_network_interceptor');
       expect(exportedContext['broker_redirect_count'], 1);
       expect(exportedContext['broker_response_size_bucket'], '64to128k');
       expect(exportedContext['broker_status_class'], '2xx');
+      expect(exportedContext['broker_status_code'], 200);
+      expect(exportedContext['capability_code'], 'catalog_only');
       expect(exportedContext['native_code'], 'extension_execution_failed');
       expect(exportedContext['native_stage'], 'source_operation');
       expect(exportedContext['native_reason_code'], 'io');
@@ -452,6 +485,24 @@ void main() {
       );
     },
   );
+
+  test('Aniyomi broker reason never accepts arbitrary diagnostic text', () {
+    for (final value in [
+      'PRIVATE_CANARY',
+      'https://private.example/token',
+      'none',
+      123,
+    ]) {
+      final result =
+          sanitizeDiagnosticContext({
+                'broker_reason': value,
+              }, component: 'aniyomi-runtime')!
+              as Map;
+      expect(result.containsKey('broker_reason'), isFalse);
+      expect(jsonEncode(result), isNot(contains('PRIVATE_CANARY')));
+      expect(jsonEncode(result), isNot(contains('private.example')));
+    }
+  });
 
   test('Aniyomi-only identity keys cannot escape their closed schema', () {
     final ordinary =

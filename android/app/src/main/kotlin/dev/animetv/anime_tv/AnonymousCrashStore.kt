@@ -19,6 +19,7 @@ import java.io.StringWriter
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.security.MessageDigest
+import java.util.concurrent.RejectedExecutionException
 import java.util.zip.GZIPInputStream
 
 /**
@@ -44,6 +45,7 @@ object AnonymousCrashStore {
     // leave the device, and the existing 1,800/4,000-character summaries remain.
     internal const val MAX_NATIVE_TRACE_BYTES = 1_048_576
     private const val MAX_NATIVE_PROTO_FIELDS = 65_536
+    private val artTraceHeader = Regex("""(?m)^----- pid [0-9]{1,10} at [^\r\n]{1,120} -----\r?$""")
     // Android ANR traces can place the main-thread stack after a long runtime
     // and GC preamble. Reading only 64 KB repeatedly captured that preamble
     // while dropping the thread that explained the freeze.
@@ -61,6 +63,9 @@ object AnonymousCrashStore {
     private var processBuildInitialized = false
     private var processBuild: CrashBuildMetadata? = null
 
+    @Volatile
+    private var processPlayerPhase: CrashBreadcrumb? = null
+
     /**
      * Records one fixed, privacy-safe lifecycle marker for crash correlation.
      *
@@ -73,6 +78,7 @@ object AnonymousCrashStore {
         if (eventCode !in BREADCRUMB_CODES) return
         val now = System.currentTimeMillis()
         synchronized(this) {
+            if (isPlayerBreadcrumb(eventCode)) processPlayerPhase = CrashBreadcrumb(eventCode, now)
             val runningBuild = currentProcessBuild(context)
             val preferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val existing = if (processBreadcrumbsInitialized) {
@@ -89,7 +95,7 @@ object AnonymousCrashStore {
                 .putString(BREADCRUMBS_KEY, encodeBreadcrumbs(bounded))
                 .apply()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val processSummary = encodeProcessStateSummary(bounded, runningBuild)
+                val processSummary = encodeProcessStateSummary(bounded, runningBuild, processPlayerPhase)
                 runCatching {
                     val activityManager =
                         context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -104,16 +110,24 @@ object AnonymousCrashStore {
      * Aniyomi worker without opening app storage from that sandboxed process.
      *
      * The snapshot contains only the installed package version, build number,
-     * a fixed worker-created marker and its wall-clock time. In particular it
+     * fixed worker lifecycle/failure categories and their timestamps. It
      * never reads SharedPreferences and cannot contain a provider, title, URL,
      * account, request, or extension-supplied value.
      */
-    fun recordAniyomiWorkerProcessState(context: Context) {
+    internal fun recordAniyomiWorkerProcessState(
+        context: Context,
+        createdAtMillis: Long,
+        phase: AniyomiWorkerPhase? = null,
+        fatalError: Throwable? = null,
+    ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
         val summary = synchronized(this) {
             aniyomiWorkerProcessStateSummary(
                 build = currentProcessBuild(context),
-                occurredAtMillis = System.currentTimeMillis(),
+                occurredAtMillis = createdAtMillis,
+                phase = phase,
+                fatalError = fatalError,
+                capturedAtMillis = System.currentTimeMillis(),
             )
         }
         runCatching {
@@ -196,6 +210,7 @@ object AnonymousCrashStore {
                         crashBuildContext(crashBuild, "crash_process"),
                         currentProcessContext(),
                         currentBreadcrumbContext(context, now),
+                        playerPhaseContext(processPlayerPhase, now),
                         javaThreadContext(thread, Looper.getMainLooper().thread === thread),
                     ),
                     trace = sanitizeStack(writer.toString(), MAX_TRACE_CHARS),
@@ -205,6 +220,9 @@ object AnonymousCrashStore {
                 "app_version" to (crashBuild?.version ?: "0.0.0"),
                 "build_number" to (crashBuild?.number ?: 1L),
                 "android_sdk" to Build.VERSION.SDK_INT,
+                "os_name" to "android",
+                "os_version" to Build.VERSION.RELEASE,
+                "os_build" to Build.ID,
                 "abi" to (Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"),
                 "device_class" to if (isTelevision) "tv" else "phone",
         )
@@ -222,19 +240,27 @@ object AnonymousCrashStore {
             preferences.getString(LOCAL_CRASH_SUMMARIES_KEY, null),
         ).toMutableList()
         var newestScannedExit = preferences.getLong(LOCAL_LAST_SCANNED_EXIT_KEY, 0L)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val exitScan = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            captureExitHistoryScan(
+                sdk = Build.VERSION.SDK_INT,
+                readExits = {
+                    val activityManager =
+                        context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                    // Android documents zero as "all available". The result is
+                    // OS-bounded; both exported histories below are capped at 12.
+                    activityManager.getHistoricalProcessExitReasons(context.packageName, 0, 0)
+                },
+                lowMemorySupport = { ActivityManager.isLowMemoryKillReportSupported() },
+            )
+        } else ExitHistoryScan("unsupported")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && exitScan.status == "scanned") {
             val previouslyScannedExit = newestScannedExit
-            val activityManager =
-                context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-            activityManager
-                // Android documents zero as "all available". The result is
-                // still OS-bounded, and the local report ring below remains 12.
-                .getHistoricalProcessExitReasons(context.packageName, 0, 0)
+            exitScan.exits
                 .asSequence()
                 .filter {
                     it.timestamp > previouslyScannedExit && isReportableReason(it.reason)
                 }
-                .mapNotNull { exit -> exitSummary(context, exit) }
+                .mapNotNull { exit -> runCatching { exitSummary(context, exit) }.getOrNull() }
                 .forEach { summary ->
                     summaries.add(summary)
                     newestScannedExit = maxOf(
@@ -260,6 +286,127 @@ object AnonymousCrashStore {
             "summaries" to bounded.summaries,
             "dropped_outside_window" to droppedOutsideWindow,
             "dropped_for_capacity" to droppedForCapacity,
+            // A missing crash summary is not proof of a clean exit: Android
+            // can terminate the process without a Java/native crash or ANR.
+            // Keep that evidence separate from crashes and anonymous uploads.
+            "exit_history" to exitHistoryMetadata(
+                scanStatus = exitScan.status,
+                lowMemoryKillReportSupported = exitScan.lowMemoryKillReportSupported,
+                exits = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    exitScan.exits.mapNotNull { exit ->
+                        runCatching {
+                            OsExitEvidence(
+                                occurredAtMillis = exit.timestamp,
+                                reason = exit.reason,
+                                status = exit.status,
+                                importance = exit.importance,
+                                pssKilobytes = exit.pss,
+                                rssKilobytes = exit.rss,
+                                processRole = exitProcessRole(
+                                    exit.processName, context.packageName, exit.processStateSummary, exit.timestamp,
+                                ),
+                            )
+                        }.getOrNull()
+                    }
+                } else emptyList(),
+                nowMillis = now,
+            ),
+        )
+    }
+
+    internal data class ExitHistoryScan(
+        val status: String,
+        val exits: List<ApplicationExitInfo> = emptyList(),
+        val lowMemoryKillReportSupported: Boolean? = null,
+    )
+
+    /** Failed OEM history queries must not hide already persisted JVM crashes. */
+    internal fun captureExitHistoryScan(
+        sdk: Int,
+        readExits: () -> List<ApplicationExitInfo>,
+        lowMemorySupport: () -> Boolean,
+    ): ExitHistoryScan {
+        if (sdk < Build.VERSION_CODES.R) return ExitHistoryScan("unsupported")
+        val exits = runCatching(readExits).getOrNull() ?: return ExitHistoryScan("unavailable")
+        return ExitHistoryScan(
+            status = "scanned",
+            exits = exits,
+            lowMemoryKillReportSupported = runCatching(lowMemorySupport).getOrNull(),
+        )
+    }
+
+    internal data class OsExitEvidence(
+        val occurredAtMillis: Long,
+        val reason: Int,
+        val status: Int,
+        val importance: Int,
+        val pssKilobytes: Long,
+        val rssKilobytes: Long,
+        val processRole: String,
+    )
+
+    internal fun exitProcessRole(
+        processName: String?,
+        packageName: String,
+        processSummary: ByteArray? = null,
+        occurredAtMillis: Long = 0L,
+    ): String {
+        if (processName == packageName) return "main"
+        val worker = "$packageName:aniyomi_worker"
+        // AOSP appends the isolated service component (including the bind
+        // instance suffix). Never return that process name or suffix.
+        val component = "$worker:dev.animetv.anime_tv.aniyomi.AniyomiIsolatedService"
+        if (processName == worker || processName == component || processName?.startsWith("$component:") == true) {
+            return "aniyomi_worker"
+        }
+        // Some OEM records don't retain the component name. Fall back only
+        // to the validated, per-process worker snapshot, not host breadcrumbs.
+        val build = buildMetadataFromProcessSummary(processSummary, occurredAtMillis)
+        val first = processSummaryEntries(processSummary)?.let(::parseProcessSummaryBreadcrumbs)?.firstOrNull()
+        return if (build != null && first?.code == "aniyomi_worker_created") "aniyomi_worker" else "other"
+    }
+
+    /** Numeric OS fields and fixed categories only; never descriptions or IDs. */
+    internal fun exitHistoryMetadata(
+        scanStatus: String,
+        lowMemoryKillReportSupported: Boolean?,
+        exits: List<OsExitEvidence>,
+        nowMillis: Long,
+    ): Map<String, Any?> {
+        val status = scanStatus.takeIf { it in setOf("scanned", "unsupported", "unavailable") }
+            ?: "unavailable"
+        val bounded = if (status == "scanned") {
+            exits.asSequence()
+                .filter {
+                    it.occurredAtMillis > 0L &&
+                        it.occurredAtMillis in (nowMillis - LOCAL_HISTORY_MILLIS)..nowMillis
+                }
+                .distinct()
+                .sortedBy { it.occurredAtMillis }
+                .toList()
+                .takeLast(MAX_LOCAL_CRASH_SUMMARIES)
+        } else emptyList()
+        return linkedMapOf(
+            "schema" to "tetotv-os-exit-history-v1",
+            "scan_status" to status,
+            "low_memory_kill_report_supported" to lowMemoryKillReportSupported,
+            "hours" to 48,
+            "capacity" to MAX_LOCAL_CRASH_SUMMARIES,
+            "exits" to bounded.map { exit ->
+                linkedMapOf(
+                    "occurred_at_ms" to exit.occurredAtMillis,
+                    "reason" to exitReasonName(exit.reason),
+                    "reason_code" to exit.reason.coerceIn(0, 999),
+                    "status" to exit.status.coerceIn(-999, 999),
+                    "importance" to importanceName(exit.importance),
+                    "pss_mb" to memoryMegabytes(exit.pssKilobytes),
+                    "rss_mb" to memoryMegabytes(exit.rssKilobytes),
+                    "process_role" to (
+                        exit.processRole.takeIf { it in setOf("main", "aniyomi_worker") } ?: "other"
+                    ),
+                    "reportable_crash" to isReportableReason(exit.reason),
+                )
+            },
         )
     }
 
@@ -305,6 +452,11 @@ object AnonymousCrashStore {
             "app_version" to (crashBuild?.version ?: "0.0.0"),
             "build_number" to (crashBuild?.number ?: 1L),
             "android_sdk" to Build.VERSION.SDK_INT,
+            "os_name" to "android",
+            // ApplicationExitInfo can survive an OS upgrade. Android does not
+            // expose the old OS build here; do not relabel it with today's OS.
+            "os_version" to "unknown",
+            "os_build" to "unknown",
             "abi" to (Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"),
             "device_class" to if (isTelevision) "tv" else "phone",
         )
@@ -364,6 +516,9 @@ object AnonymousCrashStore {
             "app_version" to (crashBuild?.version ?: "0.0.0"),
             "build_number" to (crashBuild?.number ?: 1L),
             "android_sdk" to Build.VERSION.SDK_INT,
+            "os_name" to "android",
+            "os_version" to "unknown",
+            "os_build" to "unknown",
             "abi" to (Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"),
             "device_class" to if (isTelevision) "tv" else "phone",
         )
@@ -467,6 +622,22 @@ object AnonymousCrashStore {
 
     internal fun readNativeTrace(stream: InputStream, maximumChars: Int): TraceEvidence {
         val bounded = readAtMost(stream, MAX_NATIVE_TRACE_BYTES)
+        // ApplicationExitInfo can retain the earlier ART dump if the process
+        // recovered from an ANR and later died. Do not label that older stack
+        // as the native crash's faulting thread, even if it has a main thread.
+        if (looksLikeText(bounded.bytes) && artTraceHeader.containsMatchIn(
+                bounded.bytes.decodeToString(endIndex = minOf(bounded.bytes.size, 8_192)),
+            )
+        ) {
+            val textBytes = if (bounded.bytes.size > MAX_TEXT_TRACE_BYTES)
+                bounded.bytes.copyOf(MAX_TEXT_TRACE_BYTES) else bounded.bytes
+            return TraceEvidence(
+                safeTextTrace(textBytes, maximumChars),
+                "art_text_on_native_exit",
+                bounded.bytes.size,
+                bounded.truncated || textBytes.size < bounded.bytes.size,
+            )
+        }
         return TraceEvidence(
             summarizeNativeTombstone(bounded.bytes, maximumChars),
             if (bounded.bytes.isEmpty()) "none" else "native_tombstone_protobuf",
@@ -526,7 +697,7 @@ object AnonymousCrashStore {
             if (libraries.isNotEmpty()) add("libraries=${libraries.joinToString(",")}")
             tombstone.frames.take(12).forEachIndexed { index, frame ->
                 add(
-                    "frame_$index rel_pc=0x${frame.relativePc.toString(16)}" +
+                    "frame_$index rel_pc=0x${safeRelativePc(frame.relativePc.toString(16))}" +
                         listOfNotNull(
                             frame.module?.let { "module=$it" },
                             frame.buildId?.let { "build_id=${it.chunked(4).joinToString("-")}" },
@@ -751,6 +922,14 @@ object AnonymousCrashStore {
     private fun safeThreadCategory(value: String?): String? = when {
         value == "main" -> "main"
         value == "RenderThread" -> "RenderThread"
+        value?.matches(Regex("[0-9]+\\.(?:ui|raster|platform|io)")) == true ->
+            "flutter.${value.substringAfter('.')}"
+        value?.startsWith("ExoPlayer") == true -> "ExoPlayer"
+        value?.startsWith("MediaCodec") == true -> "MediaCodec"
+        value?.startsWith("CodecLooper") == true -> "CodecLooper"
+        value?.startsWith("AudioTrack") == true -> "AudioTrack"
+        value?.startsWith("TetoTV-direct-torrent-worker") == true -> "direct-torrent-worker"
+        value?.startsWith("TetoTV-direct-torrent-http") == true -> "direct-torrent-http"
         value?.startsWith("flutter-worker-") == true -> "flutter-worker"
         value?.startsWith("SurfaceSyncGroup") == true -> "SurfaceSyncGroup"
         value?.startsWith("WebSocketClient") == true -> "WebSocketClient"
@@ -883,9 +1062,12 @@ object AnonymousCrashStore {
                 "reason_code=${exit.reason.coerceIn(0, 999)} " +
                 "status=${exit.status.coerceIn(-999, 999)} " +
                 "importance=${importanceName(exit.importance)} " +
+                "process_role=${exitProcessRole(exit.processName, context.packageName, exit.processStateSummary, exit.timestamp)} " +
                 "pss_mb=${memoryMegabytes(exit.pss)} rss_mb=${memoryMegabytes(exit.rss)} " +
                 traceContext(trace),
             processTimeline.ifEmpty { currentBreadcrumbContext(context, exit.timestamp) },
+            runCatching { playerContextFromProcessSummary(exit.processStateSummary, exit.timestamp) }
+                .getOrDefault(""),
             sanitize(exit.description.orEmpty(), 500)
                 .takeIf { it.isNotEmpty() }
                 ?.let { "exit_description=$it" }
@@ -899,7 +1081,7 @@ object AnonymousCrashStore {
     internal fun safeCrashBuildMetadata(version: String?, number: Long?): CrashBuildMetadata? {
         if (
             version == null || version == "0.0.0" || version.length > 40 ||
-            !version.matches(Regex("^[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$")) ||
+            !version.matches(Regex("^[0-9]+\\.[0-9]+(?:\\.[0-9]+)?(?:[-+][A-Za-z0-9.-]+)?$")) ||
             number == null || number !in 1L..999_999_999L
         ) return null
         return CrashBuildMetadata(version, number)
@@ -983,7 +1165,10 @@ object AnonymousCrashStore {
     }
 
     internal fun traceContext(trace: TraceEvidence): String {
-        val maximumBytes = if (trace.format == "native_tombstone_protobuf") MAX_NATIVE_TRACE_BYTES else MAX_TEXT_TRACE_BYTES
+        val maximumBytes = when (trace.format) {
+            "native_tombstone_protobuf", "art_text_on_native_exit" -> MAX_NATIVE_TRACE_BYTES
+            else -> MAX_TEXT_TRACE_BYTES
+        }
         return "trace_format=${trace.format} trace_bytes=${trace.rawBytes.coerceIn(0, maximumBytes)} " +
             "trace_truncated=${trace.truncated}"
     }
@@ -1014,15 +1199,25 @@ object AnonymousCrashStore {
     }
 
     private fun memoryMegabytes(kilobytes: Long): Long =
-        if (kilobytes <= 0L) 0L else ((kilobytes + 512L) / 1_024L).coerceAtMost(1_048_576L)
+        if (kilobytes <= 0L) 0L else (kilobytes.coerceAtMost(1_073_741_824L) + 512L) / 1_024L
 
     private fun bytesMegabytes(bytes: Long): Long =
         if (bytes <= 0L) 0L else ((bytes + 524_288L) / 1_048_576L).coerceAtMost(1_048_576L)
 
     private fun exitReasonName(reason: Int): String = when (reason) {
+        ApplicationExitInfo.REASON_UNKNOWN -> "unknown"
+        ApplicationExitInfo.REASON_EXIT_SELF -> "self_exit"
+        ApplicationExitInfo.REASON_SIGNALED -> "signal"
+        ApplicationExitInfo.REASON_LOW_MEMORY -> "low_memory"
         ApplicationExitInfo.REASON_CRASH -> "java_crash"
         ApplicationExitInfo.REASON_CRASH_NATIVE -> "native_crash"
         ApplicationExitInfo.REASON_ANR -> "anr"
+        ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "initialization_failure"
+        ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "permission_change"
+        ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "excessive_resource_usage"
+        ApplicationExitInfo.REASON_USER_REQUESTED -> "user_requested"
+        ApplicationExitInfo.REASON_USER_STOPPED -> "user_stopped"
+        ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "dependency_died"
         else -> "other"
     }
 
@@ -1063,9 +1258,10 @@ object AnonymousCrashStore {
      *
      * ART commonly prefixes an ANR with tens of kilobytes of GC statistics.
      * A simple first-N-lines truncation therefore loses the `main` thread. We
-     * retain a tiny process header and prioritize the main-thread block. If a
-     * vendor emits an unfamiliar format, the bounded head/tail fallback is
-     * still more useful than returning only the runtime preamble.
+     * retain a tiny process header, the main thread, lock owners and relevant
+     * Flutter/render/media/torrent workers. An idle Android main thread alone
+     * cannot explain a stalled Flutter UI or codec. Arbitrary thread names and
+     * file paths are never exported. Existing transport limits are unchanged.
      */
     internal fun summarizeTextTrace(value: String, maximum: Int): String {
         if (value.isEmpty() || maximum <= 0) return ""
@@ -1077,17 +1273,83 @@ object AnonymousCrashStore {
         if (lines.isEmpty()) return ""
 
         val selected = mutableListOf<String>()
-        selected += lines.asSequence().filter { it.isNotBlank() }.take(5)
-
-        val threadHeader = Regex("^\"[^\"]{1,160}\"(?:\\s|$)")
-        val mainIndex = lines.indexOfFirst {
-            it == "\"main\"" || it.startsWith("\"main\" ")
+        val header = Regex("^\"([^\"]{1,160})\"(?:\\s|$)")
+        val starts = lines.indices.filter { header.containsMatchIn(lines[it]) }
+        selected += lines.take(starts.firstOrNull() ?: lines.size)
+            .asSequence().filter { it.isNotBlank() }.take(4)
+        val threads = starts.mapIndexed { index, start ->
+            val name = header.find(lines[start])!!.groupValues[1]
+            val id = Regex("\\btid=(\\d{1,10})\\b").find(lines[start])?.groupValues?.get(1)
+            TextTraceThread(
+                name,
+                id,
+                lines.subList(start, starts.getOrNull(index + 1) ?: lines.size),
+            )
         }
-        if (mainIndex >= 0) {
-            val nextThread = (mainIndex + 1 until lines.size)
-                .firstOrNull { threadHeader.containsMatchIn(lines[it]) }
-                ?: lines.size
-            selected += lines.subList(mainIndex, nextThread).take(43)
+        if (threads.isNotEmpty()) {
+            // Follow explicit ART lock-owner IDs, including a non-allowlisted
+            // worker when necessary, but normalize that worker's name.
+            val owners = threads.filter { safeThreadCategory(it.name) != null }.flatMap { thread ->
+                thread.lines.flatMap { line ->
+                    Regex("held by thread (\\d{1,10})").findAll(line).map { it.groupValues[1] }.toList()
+                }
+            }.toSet()
+            val categories = mutableSetOf<String>()
+            val relevant = threads.sortedBy { thread ->
+                when {
+                    thread.name == "main" -> 0
+                    thread.id in owners -> 1
+                    safeThreadCategory(thread.name) == "flutter.ui" -> 2
+                    safeThreadCategory(thread.name) == "flutter.raster" -> 3
+                    safeThreadCategory(thread.name) in setOf("RenderThread", "flutter.platform") -> 4
+                    safeThreadCategory(thread.name) in setOf("ExoPlayer", "MediaCodec", "CodecLooper", "mpv") -> 5
+                    safeThreadCategory(thread.name)?.startsWith("direct-torrent") == true -> 6
+                    else -> 7
+                }
+            }.filter { thread ->
+                val category = safeThreadCategory(thread.name)
+                when {
+                    thread.id in owners -> true
+                    category == null -> false
+                    else -> categories.add(category)
+                }
+            }.take(7)
+            selected += "thread_capture selected=${relevant.size} available=${threads.size} " +
+                "omitted=${threads.size - relevant.size} selection=main_lock_owner_runtime frame_sample=bounded"
+            // Give every worker a sample, but reserve a deeper main/lock-owner
+            // stack. Equal four-frame samples retained only the native preamble
+            // in real ANRs, losing the Java caller that could explain the stall.
+            val frameBudget = (38 - relevant.size).coerceAtLeast(0)
+            val frameCounts = IntArray(relevant.size) { minOf(3, frameBudget / relevant.size) }
+            var remaining = frameBudget - frameCounts.sum()
+            relevant.forEachIndexed { index, thread ->
+                val extra = minOf(remaining, when {
+                    thread.name == "main" -> 7
+                    thread.id in owners -> 4
+                    else -> 0
+                })
+                frameCounts[index] += extra
+                remaining -= extra
+            }
+            if (relevant.isNotEmpty()) {
+                repeat(remaining) { frameCounts[it % relevant.size]++ }
+            }
+            relevant.forEachIndexed { index, thread ->
+                val category = safeThreadCategory(thread.name) ?: "lock-owner"
+                val state = Regex("\\b(Native|Runnable|Waiting|Blocked|TimedWaiting|Sleeping)\\b")
+                    .find(thread.lines.first())?.value ?: "unknown"
+                val frames = thread.lines.drop(1).map(String::trim).filter {
+                    it.startsWith("at ") || it.startsWith("native: #") ||
+                        it.startsWith("- waiting") || it.startsWith("- locked") ||
+                        it.startsWith("- sleeping") || it.startsWith("| state=") ||
+                        (it.startsWith("| held mutexes=") && it != "| held mutexes=")
+                }
+                val sample = sampleTextFrames(frames, frameCounts[index])
+                selected += "\"$category\" tid=${thread.id ?: "unknown"} state=$state" +
+                    (if (thread.id in owners) " lock_owner=true" else "") +
+                    " frames_selected=${sample.size} frames_omitted=${frames.size - sample.size}"
+                selected += sample.map(::safeTextNativeFrame)
+            }
         } else {
             val signalLines = lines.asSequence()
                 .filter {
@@ -1109,6 +1371,45 @@ object AnonymousCrashStore {
             }
         }
         return sanitizeStack(selected.joinToString("\n"), maximum)
+    }
+
+    private data class TextTraceThread(val name: String, val id: String?, val lines: List<String>)
+
+    private fun sampleTextFrames(frames: List<String>, maximum: Int): List<String> {
+        if (maximum <= 0) return emptyList()
+        val selected = linkedSetOf<Int>()
+        fun add(indices: List<Int>, limit: Int = maximum) {
+            indices.take(limit).forEach { if (selected.size < maximum) selected += it }
+        }
+        // Lock relationships are more useful than scheduling statistics. Keep
+        // both a native entry and the first managed callers, in source order.
+        add(frames.indices.filter { frames[it].startsWith("- ") }, 2)
+        add(frames.indices.filter { frames[it].startsWith("native:") }, 2)
+        add(frames.indices.filter { frames[it].startsWith("at ") })
+        add(frames.indices.filter { !frames[it].startsWith("|") })
+        add(frames.indices.toList())
+        return selected.sorted().map(frames::get)
+    }
+
+    // Numeric relative PCs can otherwise match the room-code privacy filter in
+    // Kotlin, Dart or the receiver. Group only compiled offsets, never exempt
+    // arbitrary text from redaction. Underscores are reversible hex separators.
+    private fun safeRelativePc(hex: String): String = hex.chunked(4).joinToString("_")
+
+    private fun safeTextNativeFrame(line: String): String {
+        val match = Regex("^native:\\s+#(\\d{1,3})\\s+pc\\s+([A-Fa-f0-9]{1,16})\\s+(\\S+)(.*)$").find(line)
+            ?: return line
+        val module = safeModule(match.groupValues[3]) ?: "unknown"
+        // Keep only compiled code evidence; never the directory or arbitrary
+        // annotation text following the library. Format it as plain fields so
+        // later Dart/database/receiver privacy filters preserve it too.
+        val function = Regex("^\\s+\\(([^()]{1,160})\\)")
+            .find(match.groupValues[4])?.groupValues?.get(1)?.let(::safeFunction)
+        val buildId = Regex("BuildId: ([A-Fa-f0-9]{8,64})")
+            .find(match.groupValues[4])?.groupValues?.get(1)?.let(::safeBuildId)
+        return "native: #${match.groupValues[1]} rel_pc=0x${safeRelativePc(match.groupValues[2])} module=$module" +
+            (function?.let { " function=$it" } ?: "") +
+            (buildId?.let { " build_id=${it.chunked(4).joinToString("-")}" } ?: "")
     }
 
     private fun binaryTraceSignature(value: ByteArray): String =
@@ -1166,12 +1467,20 @@ object AnonymousCrashStore {
     internal fun encodeProcessStateSummary(
         values: List<CrashBreadcrumb>,
         build: CrashBuildMetadata?,
+        playerPhase: CrashBreadcrumb? = null,
     ): ByteArray {
         val safeBuild = safeCrashBuildMetadata(build?.version, build?.number)
         // This format stays local to Android's exit record; the network schema
         // remains v1. Version provenance travels with the exact exiting process,
         // rather than a mutable preference belonging to whichever app ran last.
-        val header = "v2|${safeBuild?.version ?: "0.0.0"}|${safeBuild?.number ?: 1L}|"
+        val safePhase = playerPhase?.takeIf { isPlayerBreadcrumb(it.code) && it.occurredAtMillis > 0L }
+        val buildHeader = "${safeBuild?.version ?: "0.0.0"}|${safeBuild?.number ?: 1L}|"
+        // The last phase is process-local state, not a growing playback log.
+        // Keep it separately so a long-playing episode retains its engine
+        // even after the ten-minute breadcrumb window expires. No polling.
+        val header = if (safePhase == null) "v2|$buildHeader" else {
+            "v3|$buildHeader${BREADCRUMB_CODES.getValue(safePhase.code)}@${safePhase.occurredAtMillis}|"
+        }
         val entries = values.asSequence()
             .filter { it.code in BREADCRUMB_CODES && it.occurredAtMillis > 0L }
             .toList()
@@ -1186,16 +1495,35 @@ object AnonymousCrashStore {
         return (header + entries.joinToString(",")).toByteArray(Charsets.US_ASCII)
     }
 
+    internal enum class AniyomiWorkerPhase(val code: String) {
+        STARTING("aniyomi_worker_starting"),
+        LOADING("aniyomi_worker_loading"),
+        EXTENSION("aniyomi_worker_extension"),
+        DELIVERY("aniyomi_worker_delivery"),
+    }
+
+    private fun aniyomiFailureBreadcrumb(error: Throwable): String = when (error) {
+        is OutOfMemoryError -> "aniyomi_worker_fatal_memory"
+        is LinkageError -> "aniyomi_worker_fatal_linkage"
+        is SecurityException -> "aniyomi_worker_fatal_security"
+        is RejectedExecutionException -> "aniyomi_worker_fatal_executor"
+        else -> "aniyomi_worker_fatal_other"
+    }
+
     internal fun aniyomiWorkerProcessStateSummary(
         build: CrashBuildMetadata?,
         occurredAtMillis: Long,
+        phase: AniyomiWorkerPhase? = null,
+        fatalError: Throwable? = null,
+        capturedAtMillis: Long = occurredAtMillis,
     ): ByteArray = encodeProcessStateSummary(
-        values = listOf(
-            CrashBreadcrumb(
-                code = "aniyomi_worker_created",
-                occurredAtMillis = occurredAtMillis.coerceAtLeast(1L),
-            ),
-        ),
+        values = buildList {
+            val created = occurredAtMillis.coerceAtLeast(1L)
+            val captured = capturedAtMillis.coerceAtLeast(created)
+            add(CrashBreadcrumb("aniyomi_worker_created", created))
+            phase?.let { add(CrashBreadcrumb(it.code, captured)) }
+            fatalError?.let { add(CrashBreadcrumb(aniyomiFailureBreadcrumb(it), captured)) }
+        },
         build = build,
     )
 
@@ -1233,12 +1561,22 @@ object AnonymousCrashStore {
         occurredAtMillis: Long,
     ): CrashBuildMetadata? {
         if (value == null || value.isEmpty() || value.size > MAX_PROCESS_STATE_BYTES || occurredAtMillis <= 0L) return null
-        val parts = value.toString(Charsets.US_ASCII).split('|', limit = 4)
-        if (parts.size != 4 || parts[0] != "v2") return null
+        val parts = value.toString(Charsets.US_ASCII).split('|')
+        if (parts.size != 4 && parts.size != 5) return null
+        val entriesIndex = when {
+            parts.size == 4 && parts[0] == "v2" -> 3
+            parts.size == 5 && parts[0] == "v3" -> {
+                if (parts[3].contains(',')) return null
+                val phase = parseProcessSummaryBreadcrumbs(parts[3]).singleOrNull() ?: return null
+                if (!isPlayerBreadcrumb(phase.code) || phase.occurredAtMillis > occurredAtMillis) return null
+                4
+            }
+            else -> return null
+        }
         val build = safeCrashBuildMetadata(parts[1], parts[2].toLongOrNull()) ?: return null
-        val entries = parts[3].split(',')
+        val entries = parts[entriesIndex].split(',')
         if (entries.isEmpty() || entries.size > 6) return null
-        val breadcrumbs = parseProcessSummaryBreadcrumbs(parts[3])
+        val breadcrumbs = parseProcessSummaryBreadcrumbs(parts[entriesIndex])
         // The OS associates this snapshot with its own ApplicationExitInfo.
         // Also reject a malformed/partial snapshot or one written after this
         // exit, rather than accidentally using a new launch's build metadata.
@@ -1250,8 +1588,27 @@ object AnonymousCrashStore {
         if (value == null || value.isEmpty() || value.size > MAX_PROCESS_STATE_BYTES) return null
         val encoded = value.toString(Charsets.US_ASCII)
         if (encoded.startsWith("v1|")) return encoded.removePrefix("v1|")
-        val parts = encoded.split('|', limit = 4)
-        return parts.getOrNull(3).takeIf { parts.size == 4 && parts[0] == "v2" }
+        val parts = encoded.split('|')
+        return when {
+            parts.size == 4 && parts[0] == "v2" -> parts[3]
+            parts.size == 5 && parts[0] == "v3" -> parts[4]
+            else -> null
+        }
+    }
+
+    internal fun playerContextFromProcessSummary(value: ByteArray?, occurredAtMillis: Long): String {
+        if (buildMetadataFromProcessSummary(value, occurredAtMillis) == null) return ""
+        val parts = value!!.toString(Charsets.US_ASCII).split('|')
+        if (parts.size != 5 || parts[0] != "v3") return ""
+        return playerPhaseContext(parseProcessSummaryBreadcrumbs(parts[3]).singleOrNull(), occurredAtMillis)
+    }
+
+    private fun playerPhaseContext(phase: CrashBreadcrumb?, occurredAtMillis: Long): String {
+        if (phase == null || !isPlayerBreadcrumb(phase.code) || phase.occurredAtMillis !in 1L..occurredAtMillis) return ""
+        val engine = if (phase.code.startsWith("player_media3_")) "media3" else "mpv"
+        val stage = phase.code.removePrefix("player_${engine}_")
+        return "player_context engine=$engine phase=$stage " +
+            "phase_age_ms=${(occurredAtMillis - phase.occurredAtMillis).coerceAtMost(999_999_999L)}"
     }
 
     private fun parseProcessSummaryBreadcrumbs(entries: String): List<CrashBreadcrumb> {
@@ -1270,6 +1627,15 @@ object AnonymousCrashStore {
     private val BREADCRUMB_CODES = linkedMapOf(
         "app_process_created" to "pc",
         "aniyomi_worker_created" to "awc",
+        "aniyomi_worker_starting" to "aws",
+        "aniyomi_worker_loading" to "awl",
+        "aniyomi_worker_extension" to "awe",
+        "aniyomi_worker_delivery" to "awd",
+        "aniyomi_worker_fatal_memory" to "afm",
+        "aniyomi_worker_fatal_linkage" to "afl",
+        "aniyomi_worker_fatal_security" to "afs",
+        "aniyomi_worker_fatal_executor" to "afe",
+        "aniyomi_worker_fatal_other" to "afo",
         "activity_created" to "ac",
         "activity_resumed" to "ar",
         "activity_paused" to "ap",
@@ -1293,7 +1659,24 @@ object AnonymousCrashStore {
         "offline_download_service_destroyed" to "osd",
         "external_playback_service_created" to "esc",
         "external_playback_service_destroyed" to "esd",
+        "player_mpv_initializing" to "pmi",
+        "player_mpv_playing" to "pmp",
+        "player_mpv_closing" to "pmc",
+        "player_mpv_native_release_started" to "pmr",
+        "player_mpv_native_release_completed" to "pmx",
+        "player_mpv_release_failed" to "pmf",
+        "player_mpv_route_disposed" to "pmd",
+        "player_media3_initializing" to "p3i",
+        "player_media3_playing" to "p3p",
+        "player_media3_closing" to "p3c",
+        "player_media3_native_release_started" to "p3r",
+        "player_media3_native_release_completed" to "p3x",
+        "player_media3_release_failed" to "p3f",
+        "player_media3_route_disposed" to "p3d",
     )
+
+    internal fun isPlayerBreadcrumb(value: String?): Boolean =
+        value != null && value.startsWith("player_") && value in BREADCRUMB_CODES
 
     private fun persistLocalCrashSummaries(
         context: Context,
@@ -1381,7 +1764,14 @@ object AnonymousCrashStore {
             "occurred_at_ms" to ((value["occurred_at_ms"] as? Number)?.toLong() ?: 0L),
             "app_version" to attributed["app_version"],
             "build_number" to attributed["build_number"],
+            "os_name" to value["os_name"]?.toString()?.takeIf { it == "android" },
+            "os_version" to safeOsRelease(value["os_version"]),
+            "os_build" to safeOsRelease(value["os_build"]),
         )
+    }
+
+    private fun safeOsRelease(value: Any?): String? = value?.toString()?.takeIf {
+        it.length <= 96 && it.matches(Regex("[A-Za-z0-9][A-Za-z0-9._+() -]*"))
     }
 
     internal fun isReportableReason(reason: Int): Boolean =

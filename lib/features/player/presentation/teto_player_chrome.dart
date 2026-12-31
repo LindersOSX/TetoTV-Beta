@@ -1,9 +1,16 @@
 import 'dart:async';
 
 import 'package:anime_tv/core/localization/teto_localizations.dart';
+import 'package:anime_tv/core/desktop/desktop_mode.dart';
+import 'package:anime_tv/core/desktop/desktop_shortcuts.dart';
+import 'package:anime_tv/core/platform/platform_capabilities.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_ui_tokens.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
+import 'package:anime_tv/core/widgets/teto_backdrop_blur.dart';
 import 'package:anime_tv/features/player/presentation/player_control_overlay.dart';
+import 'package:anime_tv/features/player/presentation/player_resolution_badge.dart';
+import 'package:anime_tv/features/player/presentation/windows_player_hud.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -22,11 +29,17 @@ const Color _defaultPlayerControlSurface = Color(0x8F242429);
 const Color _defaultPlayerSkipSurface = Color(0xB30B0B0D);
 const Color _defaultPlayerSkipShadow = Color(0x77000000);
 const playerSkipIdleTimeout = Duration(seconds: 3);
+const playerSkipHiddenTimeout = Duration(seconds: 5);
 const playerSkipFadeDuration = Duration(milliseconds: 350);
 const double playerSkipIdleOpacity = .3;
 
 bool _usesDefaultPlayerPalette(AppThemePalette palette) =>
     palette == AppThemePalette.defaults;
+
+/// A wide landscape phone/tablet gets the same player chrome density as TV.
+/// Narrow landscape phones still use the compact, scrollable control row.
+bool _isCompactPlayerViewport(Size viewport) =>
+    viewport.width < 720 || (viewport.height < 480 && viewport.width < 800);
 
 Color _playerChromePanelColor(AppThemePalette palette) =>
     _usesDefaultPlayerPalette(palette)
@@ -84,9 +97,10 @@ double playerSkipOverlayBottomInset({
   double textScaleFactor = 1,
   bool expandedHeader = false,
   bool scrubbing = false,
+  bool desktopControls = false,
 }) {
   if (!controlsVisible) return 26 + safeAreaBottom.clamp(0, 160);
-  final compact = viewport.width < 720 || viewport.height < 480;
+  final compact = _isCompactPlayerViewport(viewport);
   final base = compact
       ? _compactPlayerChromeReservedHeight
       : _regularPlayerChromeReservedHeight;
@@ -100,6 +114,7 @@ double playerSkipOverlayBottomInset({
   // chrome or the separate Skip action. [scrubbing] remains an explicit
   // compatibility input but no longer changes geometry.
   return base +
+      (desktopControls ? 20 : 0) +
       accessibleGrowth +
       expandedHeaderGrowth +
       safeAreaBottom.clamp(0, 160);
@@ -132,6 +147,7 @@ class TetoPlayerChrome extends StatelessWidget {
     this.nextEpisodeEnabled = true,
     required this.onAudio,
     required this.onSubtitles,
+    this.onSaveSeriesCaptions,
     required this.onPicture,
     this.onPlaybackSpeed,
     this.playbackSpeed = 1,
@@ -145,21 +161,27 @@ class TetoPlayerChrome extends StatelessWidget {
     this.onInteraction,
     required this.onOptions,
     required this.onDismiss,
-    this.engineLabel,
     this.partyStatus,
     this.watchingCount,
+    this.videoResolution,
     this.playbackControlsLocked = false,
+    this.backdropBlurEnabled = true,
     this.footerHint = 'D-pad controls  |  J/L seek  |  Menu/Y options',
+    this.desktopControls,
+    this.onBack,
     super.key,
   });
 
   final String engineKey;
+  final Widget? desktopControls;
+  final VoidCallback? onBack;
   final String title;
   final String streamLabel;
-  final String? engineLabel;
+  final PlayerVideoResolution? videoResolution;
   final String? partyStatus;
   final int? watchingCount;
   final bool playbackControlsLocked;
+  final bool backdropBlurEnabled;
   final Duration position;
   final Duration duration;
   final bool isPlaying;
@@ -177,6 +199,7 @@ class TetoPlayerChrome extends StatelessWidget {
   final bool nextEpisodeEnabled;
   final VoidCallback onAudio;
   final VoidCallback onSubtitles;
+  final VoidCallback? onSaveSeriesCaptions;
   final VoidCallback onPicture;
   final VoidCallback? onPlaybackSpeed;
   final double playbackSpeed;
@@ -196,7 +219,66 @@ class TetoPlayerChrome extends StatelessWidget {
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
     final palette = context.appPalette;
-    final compact = media.size.width < 720 || media.size.height < 480;
+    if (PlatformCapabilities.windows) {
+      return playerHudStatusOverlay(
+        context: context,
+        engineKey: engineKey,
+        partyStatus: partyStatus,
+        watchingCount: watchingCount,
+        videoResolution: videoResolution,
+        child: DesktopInteractionScope(
+          enabled: true,
+          child: WindowsPlayerHud(
+            title: title,
+            onBack: onBack,
+            tools: desktopControls,
+            onInteraction: onInteraction,
+            timeline: WindowsPlayerTimeline(
+              position: position,
+              duration: duration,
+              enabled: !playbackControlsLocked && duration > Duration.zero,
+              focusNode: progressFocusNode,
+              onSeek: (target) =>
+                  onSeek(playerScrubTarget(target: target, duration: duration)),
+              onInteraction: onInteraction,
+              onDraggingChanged: onScrubInteractionChanged,
+            ),
+            controls: _TetoPlayerControlStrip(
+              engineKey: engineKey,
+              preferScrollable: false,
+              isPlaying: isPlaying,
+              playFocusNode: playFocusNode,
+              seekBackSeconds: seekBackSeconds,
+              seekForwardSeconds: seekForwardSeconds,
+              playbackControlsLocked: playbackControlsLocked,
+              onRewind: onRewind,
+              onPlayPause: onPlayPause,
+              onForward: onForward,
+              onPreviousEpisode: onPreviousEpisode,
+              previousEpisodeEnabled: previousEpisodeEnabled,
+              onNextEpisode: onNextEpisode,
+              nextEpisodeEnabled: nextEpisodeEnabled,
+              onPlaybackSpeed: onPlaybackSpeed,
+              playbackSpeed: playbackSpeed,
+              playbackSpeedFocusNode: playbackSpeedFocusNode,
+              playbackSpeedEnabled: playbackSpeedEnabled,
+              onAudio: onAudio,
+              onSubtitles: onSubtitles,
+              onSaveSeriesCaptions: onSaveSeriesCaptions,
+              onPicture: onPicture,
+              onSources: onSources,
+              onWatchTogether: onWatchTogether,
+              watchTogetherFocusNode: watchTogetherFocusNode,
+              onOptions: onOptions,
+              onInteraction: onInteraction,
+              onMoveDown: progressFocusNode?.requestFocus ?? onDismiss,
+              onDismiss: onDismiss,
+            ),
+          ),
+        ),
+      );
+    }
+    final compact = _isCompactPlayerViewport(media.size);
     final accessibleLayout = media.textScaler.scale(1) > 1.4;
     final horizontalInset = compact
         ? 12.0
@@ -209,7 +291,7 @@ class TetoPlayerChrome extends StatelessWidget {
         ? progressFocusNode!.requestFocus
         : onDismiss;
 
-    return Align(
+    final hud = Align(
       alignment: Alignment.bottomCenter,
       child: SafeArea(
         minimum: EdgeInsets.fromLTRB(
@@ -218,106 +300,299 @@ class TetoPlayerChrome extends StatelessWidget {
           horizontalInset,
           bottomInset,
         ),
-        child: DecoratedBox(
-          key: ValueKey('$engineKey-bottom-player-chrome'),
-          decoration: BoxDecoration(
-            color: _playerChromePanelColor(palette),
-            borderRadius: BorderRadius.circular(compact ? 12 : 16),
-            border: Border.all(
-              color: palette.accent.withValues(alpha: .78),
-              width: 1.4,
-            ),
-            boxShadow: [
-              BoxShadow(
-                color: _playerChromeShadowColor(palette),
-                blurRadius: 26,
-                offset: Offset(0, 10),
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Positioned.fill(
+              child: IgnorePointer(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(compact ? 12 : 16),
+                  child: TetoBackdropBlur(
+                    filterKey: ValueKey('$engineKey-player-backdrop-blur'),
+                    // Do no filter work for an idle/hidden HUD or under a popup.
+                    enabled:
+                        backdropBlurEnabled &&
+                        (ModalRoute.of(context)?.isCurrent ?? true),
+                    child: const SizedBox.expand(),
+                  ),
+                ),
               ),
-            ],
+            ),
+            // The readable tint also works with native SurfaceView video,
+            // which Flutter's compositor cannot always sample for backdrop blur.
+            _PlayerChromeTapBoundary(
+              enabled: desktopControls != null,
+              onTap: () => onInteraction?.call(),
+              child: DecoratedBox(
+                key: ValueKey('$engineKey-bottom-player-chrome'),
+                decoration: BoxDecoration(
+                  color: _playerChromePanelColor(palette),
+                  borderRadius: BorderRadius.circular(compact ? 12 : 16),
+                  border: Border.all(
+                    color: palette.accent.withValues(alpha: .78),
+                    width: 1.4,
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: _playerChromeShadowColor(palette),
+                      blurRadius: 26,
+                      offset: Offset(0, 10),
+                    ),
+                  ],
+                ),
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    compact ? 10 : 16,
+                    compact ? 5 : 6,
+                    compact ? 10 : 16,
+                    compact ? 4 : 5,
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _TetoPlayerHeader(
+                        desktopControls: desktopControls,
+                        onBack: onBack,
+                        engineKey: engineKey,
+                        title: title,
+                        streamLabel: streamLabel,
+                        compact: compact,
+                        accessibleLayout: accessibleLayout,
+                        alignBadgesRight: wideReferenceLayout,
+                      ),
+                      const SizedBox(height: 4),
+                      _TetoPlayerControlStrip(
+                        engineKey: engineKey,
+                        preferScrollable:
+                            compact ||
+                            accessibleLayout ||
+                            (media.size.height < 480 &&
+                                media.size.width > media.size.height &&
+                                media.size.width < 900),
+                        isPlaying: isPlaying,
+                        playFocusNode: playFocusNode,
+                        seekBackSeconds: seekBackSeconds,
+                        seekForwardSeconds: seekForwardSeconds,
+                        playbackControlsLocked: playbackControlsLocked,
+                        onRewind: onRewind,
+                        onPlayPause: onPlayPause,
+                        onForward: onForward,
+                        onPreviousEpisode: onPreviousEpisode,
+                        previousEpisodeEnabled: previousEpisodeEnabled,
+                        onNextEpisode: onNextEpisode,
+                        nextEpisodeEnabled: nextEpisodeEnabled,
+                        onPlaybackSpeed: onPlaybackSpeed,
+                        playbackSpeed: playbackSpeed,
+                        playbackSpeedFocusNode: playbackSpeedFocusNode,
+                        playbackSpeedEnabled: playbackSpeedEnabled,
+                        onAudio: onAudio,
+                        onSubtitles: onSubtitles,
+                        onSaveSeriesCaptions: onSaveSeriesCaptions,
+                        onPicture: onPicture,
+                        onSources: onSources,
+                        onWatchTogether: onWatchTogether,
+                        watchTogetherFocusNode: watchTogetherFocusNode,
+                        onOptions: onOptions,
+                        onInteraction: onInteraction,
+                        onMoveDown: moveFromControls,
+                        onDismiss: onDismiss,
+                        inlineTime: wideReferenceLayout
+                            ? _PlayerProgressTime(
+                                key: ValueKey('$engineKey-inline-player-time'),
+                                position: position,
+                                duration: duration,
+                                compact: false,
+                                palette: palette,
+                              )
+                            : null,
+                      ),
+                      const SizedBox(height: 5),
+                      _TetoPlayerProgressScrubber(
+                        engineKey: engineKey,
+                        position: position,
+                        duration: duration,
+                        enabled: canSeek,
+                        compact: compact,
+                        palette: palette,
+                        focusNode: progressFocusNode,
+                        returnFocusNode: playFocusNode,
+                        seekBackSeconds: seekBackSeconds,
+                        seekForwardSeconds: seekForwardSeconds,
+                        footerHint: footerHint,
+                        onSeek: onSeek,
+                        onSeekPreview: onSeekPreview,
+                        onInteractionChanged: onScrubInteractionChanged,
+                        onDismiss: onDismiss,
+                        showSupplementalRow: !wideReferenceLayout,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    return playerHudStatusOverlay(
+      context: context,
+      child: hud,
+      engineKey: engineKey,
+      partyStatus: partyStatus,
+      watchingCount: watchingCount,
+      videoResolution: videoResolution,
+    );
+  }
+}
+
+/// One top-right HUD group shared by TV, Windows and the mini-player.
+Widget playerHudStatusOverlay({
+  required BuildContext context,
+  required Widget child,
+  required String engineKey,
+  String? partyStatus,
+  int? watchingCount,
+  PlayerVideoResolution? videoResolution,
+}) {
+  if (partyStatus == null && watchingCount == null && videoResolution == null) {
+    return child;
+  }
+  final media = MediaQuery.of(context);
+  final compact =
+      PlatformCapabilities.windows || _isCompactPlayerViewport(media.size);
+  final horizontalInset = compact
+      ? 16.0
+      : (media.size.width * .025).clamp(24.0, 48.0);
+  // This remains inside the caller's HUD visibility/focus boundary, but
+  // outside the transport panel. It adds no focus target or video blur.
+  return Stack(
+    children: [
+      child,
+      Positioned(
+        top: media.padding.top + (compact ? 12 : 28),
+        right: media.padding.right + horizontalInset,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth:
+                (media.size.width -
+                        media.padding.horizontal -
+                        2 * horizontalInset)
+                    .clamp(0.0, 560.0),
           ),
-          child: Padding(
-            padding: EdgeInsets.fromLTRB(
-              compact ? 10 : 16,
-              compact ? 5 : 6,
-              compact ? 10 : 16,
-              compact ? 4 : 5,
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                _TetoPlayerHeader(
-                  engineKey: engineKey,
-                  title: title,
-                  streamLabel: streamLabel,
-                  engineLabel: engineLabel,
-                  partyStatus: partyStatus,
-                  watchingCount: watchingCount,
-                  compact: compact,
-                  accessibleLayout: accessibleLayout,
-                  alignBadgesRight: wideReferenceLayout,
+          child: _PlayerPartySummary(
+            engineKey: engineKey,
+            status: partyStatus,
+            watchingCount: watchingCount,
+            videoResolution: videoResolution,
+            compact: compact,
+          ),
+        ),
+      ),
+    ],
+  );
+}
+
+class _PlayerChromeTapBoundary extends StatelessWidget {
+  const _PlayerChromeTapBoundary({
+    required this.enabled,
+    required this.onTap,
+    required this.child,
+  });
+  final bool enabled;
+  final VoidCallback onTap;
+  final Widget child;
+  @override
+  Widget build(BuildContext context) => enabled
+      ? GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: child,
+        )
+      : child;
+}
+
+class _PlayerPartySummary extends StatelessWidget {
+  const _PlayerPartySummary({
+    required this.engineKey,
+    required this.status,
+    required this.watchingCount,
+    required this.compact,
+    this.videoResolution,
+  });
+
+  final String engineKey;
+  final String? status;
+  final int? watchingCount;
+  final bool compact;
+  final PlayerVideoResolution? videoResolution;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = context.appPalette;
+    final count = watchingCount?.clamp(1, 21);
+    final style = TextStyle(
+      color: palette.primaryText,
+      fontSize: compact ? 11 : 13,
+      fontWeight: FontWeight.w700,
+      height: 1.15,
+    );
+    return IgnorePointer(
+      child: DecoratedBox(
+        key: ValueKey('$engineKey-watch-party-overlay'),
+        decoration: BoxDecoration(
+          color: _playerChromePanelColor(palette).withValues(alpha: .88),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: palette.accent.withValues(alpha: .25)),
+        ),
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: compact ? 10 : 12,
+            vertical: compact ? 7 : 9,
+          ),
+          child: Wrap(
+            alignment: WrapAlignment.end,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 10,
+            runSpacing: 6,
+            children: [
+              if (status != null || count != null)
+                Icon(
+                  Icons.group_outlined,
+                  color: palette.accentBright,
+                  size: compact ? 16 : 18,
                 ),
-                const SizedBox(height: 4),
-                _TetoPlayerControlStrip(
-                  engineKey: engineKey,
-                  preferScrollable: compact || accessibleLayout,
-                  isPlaying: isPlaying,
-                  playFocusNode: playFocusNode,
-                  seekBackSeconds: seekBackSeconds,
-                  seekForwardSeconds: seekForwardSeconds,
-                  playbackControlsLocked: playbackControlsLocked,
-                  onRewind: onRewind,
-                  onPlayPause: onPlayPause,
-                  onForward: onForward,
-                  onPreviousEpisode: onPreviousEpisode,
-                  previousEpisodeEnabled: previousEpisodeEnabled,
-                  onNextEpisode: onNextEpisode,
-                  nextEpisodeEnabled: nextEpisodeEnabled,
-                  onPlaybackSpeed: onPlaybackSpeed,
-                  playbackSpeed: playbackSpeed,
-                  playbackSpeedFocusNode: playbackSpeedFocusNode,
-                  playbackSpeedEnabled: playbackSpeedEnabled,
-                  onAudio: onAudio,
-                  onSubtitles: onSubtitles,
-                  onPicture: onPicture,
-                  onSources: onSources,
-                  onWatchTogether: onWatchTogether,
-                  watchTogetherFocusNode: watchTogetherFocusNode,
-                  onOptions: onOptions,
-                  onInteraction: onInteraction,
-                  onMoveDown: moveFromControls,
-                  onDismiss: onDismiss,
-                  inlineTime: wideReferenceLayout
-                      ? _PlayerProgressTime(
-                          key: ValueKey('$engineKey-inline-player-time'),
-                          position: position,
-                          duration: duration,
-                          compact: false,
-                          palette: palette,
-                        )
-                      : null,
+              if (status != null)
+                Text(
+                  status!,
+                  key: ValueKey('$engineKey-watch-party-status'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: style,
                 ),
-                const SizedBox(height: 5),
-                _TetoPlayerProgressScrubber(
-                  engineKey: engineKey,
-                  position: position,
-                  duration: duration,
-                  enabled: canSeek,
-                  compact: compact,
-                  palette: palette,
-                  focusNode: progressFocusNode,
-                  returnFocusNode: playFocusNode,
-                  seekBackSeconds: seekBackSeconds,
-                  seekForwardSeconds: seekForwardSeconds,
-                  footerHint: footerHint,
-                  onSeek: onSeek,
-                  onSeekPreview: onSeekPreview,
-                  onInteractionChanged: onScrubInteractionChanged,
-                  onDismiss: onDismiss,
-                  showSupplementalRow: !wideReferenceLayout,
+              if (count != null)
+                Semantics(
+                  key: ValueKey('$engineKey-watch-party-watching'),
+                  excludeSemantics: true,
+                  label: context.tr(
+                    count == 1
+                        ? '{count} person watching'
+                        : '{count} people watching',
+                    {'count': count},
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        context.tr('{count} watching', {'count': count}),
+                        style: style,
+                      ),
+                    ],
+                  ),
                 ),
-              ],
-            ),
+              if (videoResolution case final resolution?)
+                PlayerResolutionBadge(resolution: resolution, embedded: true),
+            ],
           ),
         ),
       ),
@@ -352,6 +627,7 @@ class _TetoPlayerControlStrip extends StatefulWidget {
     required this.playbackSpeedEnabled,
     required this.onAudio,
     required this.onSubtitles,
+    required this.onSaveSeriesCaptions,
     required this.onPicture,
     required this.onSources,
     required this.onWatchTogether,
@@ -383,6 +659,7 @@ class _TetoPlayerControlStrip extends StatefulWidget {
   final bool playbackSpeedEnabled;
   final VoidCallback onAudio;
   final VoidCallback onSubtitles;
+  final VoidCallback? onSaveSeriesCaptions;
   final VoidCallback onPicture;
   final VoidCallback? onSources;
   final VoidCallback? onWatchTogether;
@@ -472,10 +749,7 @@ class _TetoPlayerControlStripState extends State<_TetoPlayerControlStrip> {
           group: _PlayerHudControlGroup.transport,
         ),
       _PlayerHudControlDefinition(
-        // Use the exact fast-forward glyph and mirror it so both seek arrows
-        // always have identical weight, rounding, and proportions.
-        icon: Icons.forward_rounded,
-        mirrorIconHorizontally: true,
+        icon: Icons.fast_rewind_rounded,
         label: 'Back ${widget.seekBackSeconds}s',
         focusNode: _rewindFocus,
         enabled: !locked,
@@ -493,7 +767,7 @@ class _TetoPlayerControlStripState extends State<_TetoPlayerControlStrip> {
         group: _PlayerHudControlGroup.transport,
       ),
       _PlayerHudControlDefinition(
-        icon: Icons.forward_rounded,
+        icon: Icons.fast_forward_rounded,
         label: 'Forward ${widget.seekForwardSeconds}s',
         focusNode: _forwardFocus,
         enabled: !locked,
@@ -533,6 +807,7 @@ class _TetoPlayerControlStripState extends State<_TetoPlayerControlStrip> {
         focusNode: _captionsFocus,
         enabled: !locked,
         onPressed: widget.onSubtitles,
+        onLongPress: widget.onSaveSeriesCaptions,
         group: _PlayerHudControlGroup.utility,
       ),
       _PlayerHudControlDefinition(
@@ -584,7 +859,6 @@ class _TetoPlayerControlStripState extends State<_TetoPlayerControlStrip> {
       ))
         TetoPlayerControl(
           icon: definition.icon,
-          mirrorIconHorizontally: definition.mirrorIconHorizontally,
           displayText: definition.displayText,
           label: definition.label,
           iconOnly: true,
@@ -594,6 +868,7 @@ class _TetoPlayerControlStripState extends State<_TetoPlayerControlStrip> {
           revealScrollStart: definition.revealScrollStart,
           revealScrollEnd: definition.revealScrollEnd,
           onPressed: definition.onPressed,
+          onLongPress: definition.onLongPress,
           onInteraction: widget.onInteraction,
           moveLeftFocusNode: _neighborOf(focusable, definition, offset: -1),
           moveRightFocusNode: _neighborOf(focusable, definition, offset: 1),
@@ -708,8 +983,8 @@ class _PlayerHudControlDefinition {
     required this.onPressed,
     required this.group,
     this.displayText,
+    this.onLongPress,
     this.primary = false,
-    this.mirrorIconHorizontally = false,
     this.revealScrollStart = false,
     this.revealScrollEnd = false,
   });
@@ -720,9 +995,9 @@ class _PlayerHudControlDefinition {
   final FocusNode focusNode;
   final bool enabled;
   final VoidCallback onPressed;
+  final VoidCallback? onLongPress;
   final _PlayerHudControlGroup group;
   final bool primary;
-  final bool mirrorIconHorizontally;
   final bool revealScrollStart;
   final bool revealScrollEnd;
 }
@@ -740,81 +1015,113 @@ class _TetoPlayerHeader extends StatelessWidget {
     required this.engineKey,
     required this.title,
     required this.streamLabel,
-    required this.engineLabel,
-    required this.partyStatus,
-    required this.watchingCount,
     required this.compact,
     required this.accessibleLayout,
     required this.alignBadgesRight,
+    this.desktopControls,
+    this.onBack,
   });
 
   final String engineKey;
   final String title;
   final String streamLabel;
-  final String? engineLabel;
-  final String? partyStatus;
-  final int? watchingCount;
   final bool compact;
   final bool accessibleLayout;
   final bool alignBadgesRight;
+  final Widget? desktopControls;
+  final VoidCallback? onBack;
 
   @override
   Widget build(BuildContext context) {
     final titleWidget = Text(
       title,
-      maxLines: accessibleLayout ? 2 : 1,
+      maxLines: 2,
       overflow: TextOverflow.ellipsis,
       style: Theme.of(
         context,
       ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w900),
     );
     final badges = <Widget>[
-      if (!compact && engineLabel != null)
-        _PlayerBadge(
-          key: ValueKey('$engineKey-engine-badge'),
-          text: engineLabel!,
-        ),
       _PlayerBadge(key: ValueKey('$engineKey-source-badge'), text: streamLabel),
-      if (partyStatus != null)
-        _PlayerBadge(
-          key: ValueKey('$engineKey-watch-party-status'),
-          text: partyStatus!,
-        ),
-      if (watchingCount case final count?)
-        _PlayerBadge(
-          key: ValueKey('$engineKey-watch-party-watching'),
-          icon: Icons.group_rounded,
-          text: '${count.clamp(1, 21)}',
-          semanticsLabel: context.tr(
-            count.clamp(1, 21) == 1
-                ? '{count} person watching'
-                : '{count} people watching',
-            {'count': count.clamp(1, 21)},
-          ),
-        ),
     ];
     return LayoutBuilder(
       builder: (context, constraints) {
-        if (alignBadgesRight) {
+        if (desktopControls != null) {
           return Row(
-            key: ValueKey('$engineKey-player-header-spaced'),
-            crossAxisAlignment: CrossAxisAlignment.center,
+            key: ValueKey('$engineKey-desktop-hud-header'),
             children: [
-              Expanded(child: titleWidget),
-              const SizedBox(width: 16),
-              Flexible(
-                child: Align(
-                  alignment: Alignment.centerRight,
-                  child: Wrap(
-                    alignment: WrapAlignment.end,
-                    spacing: 10,
-                    runSpacing: 5,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: badges,
+              if (onBack != null) ...[
+                IconButton(
+                  tooltip: context.tr('Back'),
+                  onPressed: onBack,
+                  icon: const Icon(Icons.arrow_back_rounded, size: 20),
+                ),
+                const SizedBox(width: 4),
+              ],
+              Expanded(
+                child: constraints.maxWidth >= 900
+                    ? titleWidget
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          titleWidget,
+                          const SizedBox(height: 2),
+                          Text(
+                            streamLabel,
+                            key: ValueKey('$engineKey-source-badge'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: context.appPalette.mutedText,
+                            ),
+                          ),
+                        ],
+                      ),
+              ),
+              if (constraints.maxWidth >= 900) ...[
+                const SizedBox(width: 12),
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: constraints.maxWidth * .18,
+                  ),
+                  child: badges.first,
+                ),
+              ],
+              const SizedBox(width: 8),
+              desktopControls!,
+            ],
+          );
+        }
+        if (alignBadgesRight) {
+          return Padding(
+            // Match the transport strip's trailing focus gutter so the source
+            // badge ends at the final utility button, not the panel's edge.
+            padding: const EdgeInsets.only(right: _playerControlFocusGutter),
+            child: Row(
+              key: ValueKey('$engineKey-player-header-spaced'),
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(child: titleWidget),
+                const SizedBox(width: 16),
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: constraints.maxWidth * .3,
+                  ),
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: Wrap(
+                      alignment: WrapAlignment.end,
+                      spacing: 10,
+                      runSpacing: 5,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: badges,
+                    ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           );
         }
         return Wrap(
@@ -826,7 +1133,7 @@ class _TetoPlayerHeader extends StatelessWidget {
               constraints: BoxConstraints(
                 maxWidth: accessibleLayout
                     ? constraints.maxWidth
-                    : constraints.maxWidth * (compact ? .72 : .56),
+                    : constraints.maxWidth * (compact ? .8 : .76),
               ),
               child: titleWidget,
             ),
@@ -1452,12 +1759,18 @@ class TetoSkipSegmentOverlay extends StatefulWidget {
     required this.label,
     required this.onPressed,
     this.focusNode,
+    this.controlsVisible = true,
+    this.hudInteractionVersion = 0,
+    this.onHidden,
     super.key,
   });
 
   final String label;
   final VoidCallback onPressed;
   final FocusNode? focusNode;
+  final bool controlsVisible;
+  final int hudInteractionVersion;
+  final VoidCallback? onHidden;
 
   @override
   State<TetoSkipSegmentOverlay> createState() => _TetoSkipSegmentOverlayState();
@@ -1465,7 +1778,9 @@ class TetoSkipSegmentOverlay extends StatefulWidget {
 
 class _TetoSkipSegmentOverlayState extends State<TetoSkipSegmentOverlay> {
   Timer? _idleTimer;
+  Timer? _hiddenTimer;
   double _opacity = 1;
+  bool _hidden = false;
 
   @override
   void initState() {
@@ -1476,21 +1791,40 @@ class _TetoSkipSegmentOverlayState extends State<TetoSkipSegmentOverlay> {
   @override
   void didUpdateWidget(covariant TetoSkipSegmentOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.label != widget.label) {
+    if (oldWidget.label != widget.label ||
+        (!oldWidget.controlsVisible && widget.controlsVisible) ||
+        oldWidget.hudInteractionVersion != widget.hudInteractionVersion) {
       _restoreAndRestartIdleTimer();
     }
   }
 
   void _restartIdleTimer() {
     _idleTimer?.cancel();
+    _hiddenTimer?.cancel();
     _idleTimer = Timer(playerSkipIdleTimeout, () {
       if (!mounted || _opacity == playerSkipIdleOpacity) return;
       setState(() => _opacity = playerSkipIdleOpacity);
+      _hiddenTimer = Timer(
+        playerSkipFadeDuration + playerSkipHiddenTimeout,
+        () {
+          if (!mounted || _hidden) return;
+          if (widget.focusNode?.hasFocus == true) widget.onHidden?.call();
+          setState(() {
+            _hidden = true;
+            _opacity = 0;
+          });
+        },
+      );
     });
   }
 
   void _restoreAndRestartIdleTimer() {
-    if (_opacity != 1 && mounted) setState(() => _opacity = 1);
+    if ((_opacity != 1 || _hidden) && mounted) {
+      setState(() {
+        _hidden = false;
+        _opacity = 1;
+      });
+    }
     _restartIdleTimer();
   }
 
@@ -1502,6 +1836,7 @@ class _TetoSkipSegmentOverlayState extends State<TetoSkipSegmentOverlay> {
   @override
   void dispose() {
     _idleTimer?.cancel();
+    _hiddenTimer?.cancel();
     super.dispose();
   }
 
@@ -1526,60 +1861,66 @@ class _TetoSkipSegmentOverlayState extends State<TetoSkipSegmentOverlay> {
           child: AnimatedOpacity(
             key: const ValueKey('player-skip-segment-opacity'),
             opacity: _opacity,
-            duration: playerSkipFadeDuration,
+            duration: TetoUiMotion.duration(context, playerSkipFadeDuration),
             curve: Curves.easeOutCubic,
-            child: TvFocusable(
-              key: const ValueKey('player-skip-segment-overlay'),
-              focusNode: widget.focusNode,
-              onFocusChanged: (focused) {
-                if (focused) _restoreAndRestartIdleTimer();
-              },
-              onPressed: _activate,
-              focusScale: 1.025,
-              borderRadius: BorderRadius.circular(10),
-              child: Container(
-                constraints: BoxConstraints(
-                  minHeight: 44,
-                  maxWidth: maximumWidth,
-                ),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 18,
-                  vertical: 11,
-                ),
-                decoration: BoxDecoration(
-                  color: _playerSkipSurfaceColor(palette),
+            child: ExcludeFocus(
+              excluding: _hidden,
+              child: IgnorePointer(
+                ignoring: _hidden,
+                child: TvFocusable(
+                  key: const ValueKey('player-skip-segment-overlay'),
+                  focusNode: widget.focusNode,
+                  onFocusChanged: (focused) {
+                    if (focused) _restoreAndRestartIdleTimer();
+                  },
+                  onPressed: _activate,
+                  focusScale: 1.025,
                   borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                    color: palette.accentBright.withValues(alpha: .82),
-                  ),
-                  boxShadow: [
-                    BoxShadow(
-                      color: _playerSkipShadowColor(palette),
-                      blurRadius: 16,
+                  child: Container(
+                    constraints: BoxConstraints(
+                      minHeight: 44,
+                      maxWidth: maximumWidth,
                     ),
-                  ],
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      Icons.skip_next_rounded,
-                      color: palette.accentBright,
-                      size: 21,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 18,
+                      vertical: 11,
                     ),
-                    const SizedBox(width: 8),
-                    Flexible(
-                      child: Text(
-                        widget.label,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: _playerPrimaryTextColor(palette),
-                          fontWeight: FontWeight.w900,
-                        ),
+                    decoration: BoxDecoration(
+                      color: _playerSkipSurfaceColor(palette),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: palette.accentBright.withValues(alpha: .82),
                       ),
+                      boxShadow: [
+                        BoxShadow(
+                          color: _playerSkipShadowColor(palette),
+                          blurRadius: 16,
+                        ),
+                      ],
                     ),
-                  ],
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.skip_next_rounded,
+                          color: palette.accentBright,
+                          size: 21,
+                        ),
+                        const SizedBox(width: 8),
+                        Flexible(
+                          child: Text(
+                            widget.label,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: _playerPrimaryTextColor(palette),
+                              fontWeight: FontWeight.w900,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -1595,13 +1936,13 @@ class TetoPlayerControl extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.onPressed,
+    this.onLongPress,
     this.displayText,
     this.focusNode,
     this.moveLeftFocusNode,
     this.moveRightFocusNode,
     this.primary = false,
     this.iconOnly = false,
-    this.mirrorIconHorizontally = false,
     this.revealScrollStart = false,
     this.revealScrollEnd = false,
     this.onMoveDown,
@@ -1614,13 +1955,13 @@ class TetoPlayerControl extends StatelessWidget {
   final IconData icon;
   final String label;
   final VoidCallback onPressed;
+  final VoidCallback? onLongPress;
   final String? displayText;
   final FocusNode? focusNode;
   final FocusNode? moveLeftFocusNode;
   final FocusNode? moveRightFocusNode;
   final bool primary;
   final bool iconOnly;
-  final bool mirrorIconHorizontally;
   final bool revealScrollStart;
   final bool revealScrollEnd;
   final VoidCallback? onMoveDown;
@@ -1642,6 +1983,32 @@ class TetoPlayerControl extends StatelessWidget {
     final foreground = primary
         ? _playerPrimaryControlTextColor(palette)
         : _playerPrimaryTextColor(palette);
+    final shortcut = PlatformCapabilities.windows
+        ? switch (label) {
+            'Play' || 'Pause' => DesktopShortcutAction.playPause,
+            'Previous Episode' => DesktopShortcutAction.previousEpisode,
+            'Next Episode' => DesktopShortcutAction.nextEpisode,
+            'Audio' => DesktopShortcutAction.audio,
+            'CC' => DesktopShortcutAction.subtitles,
+            'Picture' => DesktopShortcutAction.picture,
+            'Options' => DesktopShortcutAction.playbackOptions,
+            _ =>
+              seek == null
+                  ? null
+                  : seek[1] == 'Back'
+                  ? DesktopShortcutAction.seekBack
+                  : DesktopShortcutAction.seekForward,
+          }
+        : null;
+    final chord = shortcut == null
+        ? null
+        : DesktopShortcutScope.bindingsOf(context)[shortcut];
+    final caption = chord == null
+        ? visibleLabel
+        : '$visibleLabel (${chord.label})';
+    final tooltip = onLongPress == null
+        ? caption
+        : '$caption — ${context.tr('Hold to save captions for this series')}';
     final surface = Container(
       key: ValueKey('player-control-$label'),
       width: iconOnly ? 40 : null,
@@ -1675,12 +2042,6 @@ class TetoPlayerControl extends StatelessWidget {
                   ),
                 ),
               ),
-            )
-          else if (mirrorIconHorizontally)
-            Transform.flip(
-              key: ValueKey('player-control-$label-mirrored-icon'),
-              flipX: true,
-              child: Icon(icon, size: 18, color: foreground),
             )
           else
             Icon(icon, size: 18, color: foreground),
@@ -1725,6 +2086,12 @@ class TetoPlayerControl extends StatelessWidget {
         onInteraction?.call();
         onPressed();
       },
+      onLongPress: onLongPress == null
+          ? null
+          : () {
+              onInteraction?.call();
+              onLongPress!();
+            },
       onFocusChanged: (focused) {
         if (!focused) return;
         onInteraction?.call();
@@ -1787,7 +2154,7 @@ class TetoPlayerControl extends StatelessWidget {
     );
     if (!iconOnly) return control;
     return Tooltip(
-      message: visibleLabel,
+      message: tooltip,
       excludeFromSemantics: true,
       child: Semantics(label: visibleLabel, button: true, child: control),
     );
@@ -1795,21 +2162,14 @@ class TetoPlayerControl extends StatelessWidget {
 }
 
 class _PlayerBadge extends StatelessWidget {
-  const _PlayerBadge({
-    required this.text,
-    this.icon,
-    this.semanticsLabel,
-    super.key,
-  });
+  const _PlayerBadge({required this.text, super.key});
 
   final String text;
-  final IconData? icon;
-  final String? semanticsLabel;
 
   @override
   Widget build(BuildContext context) {
     final palette = context.appPalette;
-    final badge = Container(
+    return Container(
       constraints: const BoxConstraints(maxWidth: 190),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
       decoration: BoxDecoration(
@@ -1820,10 +2180,6 @@ class _PlayerBadge extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (icon case final icon?) ...[
-            Icon(icon, size: 14, color: palette.accentBright),
-            const SizedBox(width: 5),
-          ],
           Flexible(
             child: Text(
               text,
@@ -1839,8 +2195,6 @@ class _PlayerBadge extends StatelessWidget {
         ],
       ),
     );
-    final label = semanticsLabel;
-    return label == null ? badge : Semantics(label: label, child: badge);
   }
 }
 

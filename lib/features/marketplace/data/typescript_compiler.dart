@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:anime_tv/core/config/feature_availability.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_js/quickjs/quickjs_runtime2.dart';
 
@@ -15,6 +16,9 @@ class AddonTypescriptCompiler {
   Future<String>? _compilerSource;
 
   Future<String> compile(String source) async {
+    if (!FeatureAvailability.seanimeSources) {
+      throw UnsupportedError('Seanime runtime is archived.');
+    }
     if (source.isEmpty ||
         utf8.encode(source).length > _maximumSourceCharacters) {
       throw const FormatException('The TypeScript addon payload is invalid.');

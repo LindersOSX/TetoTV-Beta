@@ -2,6 +2,19 @@ import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
 
 enum EpisodeAiringAvailabilityKind { available, episodeUnaired, seriesUnaired }
 
+/// Days until the displayed local calendar date, not rounded 24-hour periods.
+/// UTC date-only arithmetic avoids a daylight-saving change adding/removing a
+/// day. Unknown or already-past dates must not become a fabricated countdown.
+int? episodeAiringCalendarDaysUntil(DateTime? airingAt, {DateTime? now}) {
+  if (airingAt == null) return null;
+  final target = airingAt.toLocal();
+  final reference = (now ?? DateTime.now()).toLocal();
+  final days = DateTime.utc(target.year, target.month, target.day)
+      .difference(DateTime.utc(reference.year, reference.month, reference.day))
+      .inDays;
+  return days < 0 ? null : days;
+}
+
 /// Builds the short, human-readable countdown used beside a releasing
 /// series' status.
 ///

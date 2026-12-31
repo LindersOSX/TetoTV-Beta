@@ -44,10 +44,9 @@ void main() {
     update.replace(const AppUpdateState(loaded: true, developerMode: false));
     await tester.pump();
     expect(find.byKey(const ValueKey('manga-reader-content')), findsOneWidget);
-    expect(router.routerDelegate.currentConfiguration.uri.path, '/manga/read');
   });
 
-  testWidgets('core reader is public when the Manga preference is enabled', (
+  testWidgets('core reader opens with Experimental options disabled', (
     tester,
   ) async {
     final settings = _MutableSettingsController(
@@ -82,6 +81,8 @@ void main() {
     update.replace(const AppUpdateState(loaded: true, developerMode: false));
     await tester.pump();
     expect(find.byKey(const ValueKey('manga-reader-content')), findsOneWidget);
+    update.replace(const AppUpdateState(loaded: true, developerMode: true));
+    await tester.pump();
     settings.replace(
       const SettingsPreferences(loaded: true, mangaReaderEnabled: false),
     );
@@ -92,19 +93,20 @@ void main() {
     expect(router.routerDelegate.currentConfiguration.uri.path, '/');
   });
 
-  test('core feature work follows preference, not Developer Mode', () {
+  test('core feature work depends only on the loaded Manga preference', () {
     final settings = _MutableSettingsController(const SettingsPreferences());
+    final update = _MutableAppUpdateController(const AppUpdateState());
     final container = ProviderContainer(
       overrides: [
         settingsPreferencesProvider.overrideWith((_) => settings),
-        appUpdateControllerProvider.overrideWith(
-          (_) => throw StateError('Core Manga must not load Developer Mode'),
-        ),
+        appUpdateControllerProvider.overrideWith((_) => update),
       ],
     );
     addTearDown(container.dispose);
     expect(container.read(mangaFeatureAvailableProvider), isFalse);
     settings.replace(const SettingsPreferences(loaded: true));
+    expect(container.read(mangaFeatureAvailableProvider), isTrue);
+    update.replace(const AppUpdateState(loaded: true, developerMode: true));
     expect(container.read(mangaFeatureAvailableProvider), isTrue);
     settings.replace(
       const SettingsPreferences(loaded: true, mangaReaderEnabled: false),
@@ -112,7 +114,7 @@ void main() {
     expect(container.read(mangaFeatureAvailableProvider), isFalse);
   });
 
-  test('Aniyomi Manga runtime still requires both independent gates', () {
+  test('Aniyomi Manga requires the preference and supported runtime only', () {
     final settings = _MutableSettingsController(const SettingsPreferences());
     final update = _MutableAppUpdateController(const AppUpdateState());
     final container = ProviderContainer(
@@ -125,9 +127,9 @@ void main() {
     expect(container.read(aniyomiMangaEnabledProvider), isFalse);
     settings.replace(const SettingsPreferences(loaded: true));
     expect(container.read(mangaFeatureAvailableProvider), isTrue);
-    expect(container.read(aniyomiMangaEnabledProvider), isFalse);
+    expect(container.read(aniyomiMangaEnabledProvider), isTrue);
     update.replace(const AppUpdateState(loaded: true, developerMode: false));
-    expect(container.read(aniyomiMangaEnabledProvider), isFalse);
+    expect(container.read(aniyomiMangaEnabledProvider), isTrue);
     update.replace(const AppUpdateState(loaded: true, developerMode: true));
     expect(container.read(aniyomiMangaEnabledProvider), isTrue);
     settings.replace(
@@ -138,28 +140,34 @@ void main() {
     settings.replace(const SettingsPreferences(loaded: true));
     expect(container.read(aniyomiMangaEnabledProvider), isTrue);
     update.replace(const AppUpdateState(loaded: true, developerMode: false));
-    expect(container.read(aniyomiMangaEnabledProvider), isFalse);
+    expect(container.read(aniyomiMangaEnabledProvider), isTrue);
     expect(container.read(mangaFeatureAvailableProvider), isTrue);
+
+    final unsupported = ProviderContainer(
+      overrides: [
+        aniyomiEnabledProvider.overrideWithValue(false),
+        mangaFeatureAvailableProvider.overrideWithValue(true),
+      ],
+    );
+    addTearDown(unsupported.dispose);
+    expect(unsupported.read(aniyomiMangaEnabledProvider), isFalse);
   });
 
-  test(
-    'reserved Aniyomi source identity cannot lose experimental provenance',
-    () {
-      final inferred = _request(sourceId: 'ANIYOMI.source-digest');
-      final explicit = _request(
-        sourceId: 'future-native-source',
-        origin: MangaReaderOrigin.aniyomiExperimental,
-      );
+  test('reserved Aniyomi source identity cannot lose runtime provenance', () {
+    final inferred = _request(sourceId: 'ANIYOMI.source-digest');
+    final explicit = _request(
+      sourceId: 'future-native-source',
+      origin: MangaReaderOrigin.aniyomi,
+    );
 
-      expect(inferred.origin, MangaReaderOrigin.aniyomiExperimental);
-      expect(inferred.requiresDeveloperMode, isTrue);
-      expect(explicit.requiresDeveloperMode, isTrue);
-      expect(_request().requiresDeveloperMode, isFalse);
-    },
-  );
+    expect(inferred.origin, MangaReaderOrigin.aniyomi);
+    expect(inferred.usesAniyomiRuntime, isTrue);
+    expect(explicit.usesAniyomiRuntime, isTrue);
+    expect(_request().usesAniyomiRuntime, isFalse);
+  });
 
   testWidgets(
-    'Aniyomi reader still requires loaded Developer Mode and the Manga preference',
+    'Aniyomi reader ignores Experimental loading and toggles but respects Manga opt-out',
     (tester) async {
       final settings = _MutableSettingsController(
         const SettingsPreferences(loaded: true, mangaReaderEnabled: true),
@@ -171,19 +179,17 @@ void main() {
       addTearDown(router.dispose);
 
       await _pump(tester, router, settings: settings, update: update);
-      expect(find.byKey(const ValueKey('manga-reader-content')), findsNothing);
       expect(
-        find.byKey(const ValueKey('manga-feature-gate-loading')),
+        find.byKey(const ValueKey('manga-reader-content')),
         findsOneWidget,
       );
 
       update.replace(const AppUpdateState(loaded: true, developerMode: false));
       await tester.pump();
       expect(
-        find.text('Aniyomi experiments require Developer Mode.'),
+        find.byKey(const ValueKey('manga-reader-content')),
         findsOneWidget,
       );
-      expect(find.byKey(const ValueKey('manga-reader-content')), findsNothing);
       await tester.pumpAndSettle();
 
       update.replace(const AppUpdateState(loaded: true, developerMode: true));
@@ -196,10 +202,13 @@ void main() {
 
       update.replace(const AppUpdateState(loaded: true, developerMode: false));
       await tester.pump();
-      expect(find.byKey(const ValueKey('manga-reader-content')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('manga-reader-content')),
+        findsOneWidget,
+      );
       expect(
         find.byKey(const ValueKey('manga-feature-gate-closed')),
-        findsOneWidget,
+        findsNothing,
       );
       await tester.pumpAndSettle();
 
@@ -213,6 +222,10 @@ void main() {
       expect(find.byKey(const ValueKey('manga-reader-content')), findsNothing);
       expect(find.text('Manga is disabled in Settings.'), findsOneWidget);
     },
+    variant: TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.windows,
+    }),
   );
 }
 

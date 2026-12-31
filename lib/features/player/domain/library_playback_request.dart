@@ -1,6 +1,9 @@
 import 'dart:async';
 
 import 'package:anime_tv/core/preferences/playback_audio_preference.dart';
+import 'package:anime_tv/core/platform/android_tv_bridge.dart'
+    show isDesktopLocalFileUri;
+import 'package:anime_tv/features/downloads/domain/downloaded_episode_asset.dart';
 import 'package:anime_tv/features/streaming/domain/stream_resolver.dart';
 import 'package:flutter/foundation.dart';
 
@@ -160,6 +163,7 @@ class LibraryPlaybackRequest {
     this.isCompatibilityStream = false,
     this.watchPartyDisplayTitle = 'Private media',
     this.watchPartyIdentity,
+    this.downloadedAsset,
   }) : title = _requiredLabel(title, 'title'),
        releaseName = _requiredLabel(releaseName, 'releaseName'),
        streamLabel = _requiredLabel(streamLabel, 'streamLabel'),
@@ -172,11 +176,17 @@ class LibraryPlaybackRequest {
          externalSubtitleTracks.take(32),
        ),
        serverAudioTracks = List.unmodifiable(serverAudioTracks.take(32)) {
-    if (!isSupportedLibraryPlaybackUri(source)) {
+    final verifiedDownload =
+        downloadedAsset != null &&
+        downloadedAsset!.playbackUri == source &&
+        DownloadedPlaybackRegistry.instance.jobIdForUri(source) ==
+            downloadedAsset!.job.id &&
+        headers.isEmpty;
+    if (!isSupportedLibraryPlaybackUri(source) && !verifiedDownload) {
       throw ArgumentError.value(
         source,
         'source',
-        'Library playback accepts only HTTP(S) or Android content URIs.',
+        'Library playback accepts only HTTP(S), Android content URIs, or a verified TetoTV download.',
       );
     }
     for (final header in headers.entries) {
@@ -274,6 +284,10 @@ class LibraryPlaybackRequest {
   /// timing; tracking, checkpoints, and private source discovery stay isolated.
   final LibraryWatchPartyIdentity? watchPartyIdentity;
 
+  /// App-private downloads may opt out of catalog matching without opening
+  /// arbitrary filesystem paths. Only a verified, registered asset is valid.
+  final DownloadedEpisodeAsset? downloadedAsset;
+
   LibraryPlaybackIsolationPolicy get isolation => watchPartyIdentity == null
       ? LibraryPlaybackIsolationPolicy.isolated
       : LibraryPlaybackIsolationPolicy.catalogLinked;
@@ -327,6 +341,7 @@ class LibraryPlaybackResult {
 }
 
 bool isSupportedLibraryPlaybackUri(Uri source) {
+  if (isDesktopLocalFileUri(source)) return true;
   final scheme = source.scheme.toLowerCase();
   if (!const {'http', 'https', 'content'}.contains(scheme) ||
       source.userInfo.isNotEmpty ||

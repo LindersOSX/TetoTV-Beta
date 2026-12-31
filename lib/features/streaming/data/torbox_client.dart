@@ -1,6 +1,7 @@
 import 'package:anime_tv/features/streaming/data/torbox_models.dart';
 import 'package:anime_tv/features/streaming/domain/stream_resolver.dart';
 import 'package:dio/dio.dart';
+import 'package:anime_tv/core/network/service_health_interceptor.dart';
 
 class TorBoxException implements DebridProviderFailure {
   const TorBoxException(this.message, {this.code, this.category});
@@ -35,7 +36,9 @@ class TorBoxClient {
                 'User-Agent': 'TetoTV-Android',
               },
             ),
-          );
+          ) {
+    withServiceHealthMonitoring(_dio, MonitoredService.torbox);
+  }
 
   final String _token;
   final Dio _dio;
@@ -117,6 +120,27 @@ class TorBoxClient {
     return TorBoxTorrent.fromJson(item);
   }
 
+  Future<List<TorBoxTorrent>> accountTorrents({
+    int limit = 100,
+    int offset = 0,
+    CancelToken? cancelToken,
+  }) async {
+    final body = await _get(
+      '/torrents/mylist',
+      query: {'limit': limit.clamp(1, 1000), if (offset > 0) 'offset': offset},
+      cancelToken: cancelToken,
+    );
+    final data = body['data'];
+    if (data == null) return const [];
+    if (data is! List) {
+      throw const TorBoxException('TorBox returned an invalid torrent list.');
+    }
+    return List.unmodifiable([
+      for (final value in data)
+        if (value is Map<String, dynamic>) TorBoxTorrent.fromJson(value),
+    ]);
+  }
+
   Future<Uri> requestDownloadLink({
     required int torrentId,
     required int fileId,
@@ -155,9 +179,14 @@ class TorBoxClient {
   Future<Map<String, dynamic>> _get(
     String path, {
     Map<String, dynamic>? query,
+    CancelToken? cancelToken,
   }) {
     return _request(
-      () => _dio.get<Map<String, dynamic>>(path, queryParameters: query),
+      () => _dio.get<Map<String, dynamic>>(
+        path,
+        queryParameters: query,
+        cancelToken: cancelToken,
+      ),
     );
   }
 
@@ -177,6 +206,34 @@ class TorBoxClient {
     } on TorBoxException {
       rethrow;
     } on DioException catch (error) {
+      // Network failures apply to the service, not the selected torrent.
+      // Keep them terminal for automatic torrent fan-out and never surface
+      // a raw Dio message (which may include a URL, token or local address).
+      if (error.type == DioExceptionType.connectionError) {
+        throw const TorBoxException(
+          'Could not connect to TorBox. Check your internet connection and DNS, then retry. Your account is still linked.',
+          code: 'CONNECTION_FAILED',
+          category: DebridFailureCategory.serviceUnavailable,
+        );
+      }
+      if (const {
+        DioExceptionType.connectionTimeout,
+        DioExceptionType.sendTimeout,
+        DioExceptionType.receiveTimeout,
+      }.contains(error.type)) {
+        throw const TorBoxException(
+          'TorBox took too long to respond. Please wait a moment and retry.',
+          code: 'REQUEST_TIMEOUT',
+          category: DebridFailureCategory.serviceUnavailable,
+        );
+      }
+      if (error.type == DioExceptionType.badCertificate) {
+        throw const TorBoxException(
+          'A secure connection to TorBox could not be verified. Check your device date and connection.',
+          code: 'SECURE_CONNECTION_FAILED',
+          category: DebridFailureCategory.serviceUnavailable,
+        );
+      }
       final data = error.response?.data;
       if (data is Map<String, dynamic>) {
         throw TorBoxException(
@@ -193,7 +250,7 @@ class TorBoxClient {
         );
       }
       throw TorBoxException(
-        error.message ?? 'Could not reach TorBox.',
+        'Could not reach TorBox. Please try again shortly.',
         code: '${error.response?.statusCode ?? ''}',
       );
     }

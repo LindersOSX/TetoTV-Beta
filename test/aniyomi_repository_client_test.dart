@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:anime_tv/features/aniyomi/data/aniyomi_gateway.dart';
 import 'package:anime_tv/features/aniyomi/data/aniyomi_repository_client.dart';
 import 'package:anime_tv/features/aniyomi/domain/aniyomi_repository_models.dart';
+import 'aniyomi_repository_binary_test.dart' show secozziCatalogFixture;
 import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -102,6 +103,53 @@ void main() {
     return result;
   }
 
+  test(
+    'only a recognized legacy migration stub follows the bounded sibling index',
+    () async {
+      final adapter = _Adapter(
+        (options) => options.uri.path.endsWith('index.min.json')
+            ? _json([
+                {
+                  'name': 'Outdated App',
+                  'pkg': 'eu.kanade.tachiyomi.extension.all.keiyoushi',
+                },
+                {
+                  'name': 'Update to Mihon 0.20.1+',
+                  'pkg': 'eu.kanade.tachiyomi.extension.all.mihon',
+                },
+              ])
+            : ResponseBody.fromBytes(base64Decode(secozziCatalogFixture), 200),
+      );
+      final document = await client(
+        adapter,
+      ).catalog(_uri, AniyomiMediaKind.manga, check: () {});
+      expect(adapter.requests.map((r) => r.uri.path), [
+        '/repo/index.min.json',
+        '/repo/index.pb',
+      ]);
+      expect(document.extensions, hasLength(3));
+      expect(nativeCalls, isEmpty);
+    },
+  );
+
+  test(
+    'malformed and unsafe legacy catalogs never trigger sibling recovery',
+    () async {
+      for (final payload in [
+        {'unexpected': 'document'},
+        [_legacy()..['apk'] = '../unsafe.apk'],
+      ]) {
+        final adapter = _Adapter((_) => _json(payload));
+        await expectLater(
+          client(adapter).catalog(_uri, AniyomiMediaKind.anime, check: () {}),
+          throwsA(isA<AniyomiRepositoryParseException>()),
+        );
+        expect(adapter.requests, hasLength(1));
+        expect(nativeCalls, isEmpty);
+      }
+    },
+  );
+
   Future<AniyomiGateway> enabledGateway() async {
     final result = AniyomiGateway(
       channel: _nativeChannel,
@@ -151,6 +199,48 @@ void main() {
         adapter.requests.single.headers.keys.map((key) => key.toLowerCase()),
         isNot(contains('authorization')),
       );
+      expect(nativeCalls, isEmpty);
+    },
+  );
+
+  test('GitHub redirect to compressed protobuf stays data only', () async {
+    final adapter = _Adapter(
+      (options) => options.uri.host == 'github.com'
+          ? _redirect(
+              'https://raw.githubusercontent.com/Secozzi/aniyomi-extensions/repo/index.pb',
+            )
+          : ResponseBody.fromBytes(base64Decode(secozziCatalogFixture), 200),
+    );
+    final result = await client(adapter).catalog(
+      Uri.parse(
+        'https://github.com/Secozzi/aniyomi-extensions/raw/repo/index.pb',
+      ),
+      AniyomiMediaKind.anime,
+      check: () {},
+    );
+    expect(result.format, AniyomiRepositoryFormat.protobufStore);
+    expect(result.extensions.map((e) => e.name), [
+      'Jellyfin',
+      'Stremio',
+      'Torbox',
+    ]);
+    expect(adapter.requests, hasLength(2));
+    expect(nativeCalls, isEmpty);
+  });
+
+  test(
+    'catalog corrects an anime index added through the manga option',
+    () async {
+      final entry = _legacy()
+        ..['name'] = 'Aniyomi: AnimeGG'
+        ..['pkg'] = 'eu.kanade.tachiyomi.animeextension.en.animegg';
+      final adapter = _Adapter((_) => _json([entry]));
+      final result = await client(
+        adapter,
+      ).catalog(_uri, AniyomiMediaKind.manga, check: () {});
+      expect(result.kind, AniyomiMediaKind.anime);
+      expect(result.extensions.single.kind, AniyomiMediaKind.anime);
+      expect(result.extensions.single.extensionLib, '14');
       expect(nativeCalls, isEmpty);
     },
   );

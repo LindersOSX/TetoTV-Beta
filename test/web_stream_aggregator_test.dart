@@ -660,16 +660,19 @@ void main() {
       expect(await iterator.moveNext(), isTrue);
       expect(iterator.current.aggregation.streams.single.providerId, 'fast');
       expect(iterator.current.isForegroundComplete, isFalse);
+      final firstResult = iterator.current.aggregation;
       expect(await iterator.moveNext(), isTrue);
       expect(iterator.current.isComplete, isFalse);
       expect(iterator.current.isForegroundComplete, isTrue);
       expect(iterator.current.pendingProviderNames, ['Slow']);
-      expect(iterator.current.aggregation.streams.single.providerId, 'fast');
+      expect(iterator.current.aggregation, same(firstResult));
 
       slow.complete(const []);
       expect(await iterator.moveNext(), isTrue);
       expect(iterator.current.isComplete, isTrue);
       expect(iterator.current.isForegroundComplete, isTrue);
+      expect(iterator.current.aggregation.streams, same(firstResult.streams));
+      expect(firstResult.failures, isEmpty);
       await iterator.cancel();
     },
   );

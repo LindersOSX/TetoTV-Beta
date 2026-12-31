@@ -4,6 +4,27 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('long episode titles wrap and fallback numbers are not repeated', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1000, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    const title =
+        'A Very Long Episode Title That Needs More Room Than The Old Single Line Heading';
+    await tester.pumpWidget(
+      _testApp(visible: true, description: '', title: title),
+    );
+    final heading = find.byKey(const ValueKey('player-paused-episode-title'));
+    expect(tester.widget<Text>(heading).data, 'Episode 23 · $title');
+    expect(tester.getSize(heading).height, greaterThan(40));
+    await tester.pumpWidget(
+      _testApp(visible: true, description: '', title: 'Episode 23'),
+    );
+    expect(tester.widget<Text>(heading).data, 'Episode 23');
+    expect(tester.takeException(), isNull);
+  });
   testWidgets('keeps the title fixed and scrolls an overflowing synopsis', (
     tester,
   ) async {
@@ -22,8 +43,8 @@ void main() {
     final title = tester.widget<Text>(
       find.byKey(const ValueKey('player-paused-episode-title')),
     );
-    expect(title.data, 'The Choice of Steins Gate');
-    expect(title.maxLines, 1);
+    expect(title.data, 'Episode 23 · The Choice of Steins Gate');
+    expect(title.maxLines, 2);
     expect(title.overflow, TextOverflow.ellipsis);
 
     final scroll = tester.widget<SingleChildScrollView>(
@@ -47,7 +68,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 1));
     await tester.pump(const Duration(milliseconds: 500));
     expect(scroll.controller!.offset, greaterThan(0));
-    expect(title.data, 'The Choice of Steins Gate');
+    expect(title.data, 'Episode 23 · The Choice of Steins Gate');
 
     await tester.pumpWidget(_testApp(visible: false, description: description));
     await tester.pump();
@@ -102,6 +123,7 @@ Widget _testApp({
   required bool visible,
   required String description,
   bool disableAnimations = false,
+  String title = 'The Choice of Steins Gate',
 }) {
   return MaterialApp(
     theme: AppTheme.dark,
@@ -118,7 +140,8 @@ Widget _testApp({
             width: 466,
             child: PlayerPausedMetadataOverlay(
               visible: visible,
-              episodeTitle: 'The Choice of Steins Gate',
+              episodeTitle: title,
+              episodeNumber: 23,
               description: description,
             ),
           ),

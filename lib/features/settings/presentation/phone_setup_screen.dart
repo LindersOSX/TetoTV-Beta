@@ -1,13 +1,21 @@
+import 'package:anime_tv/core/config/feature_availability.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
 import 'dart:async';
 
 import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
+import 'package:anime_tv/core/widgets/teto_back_button.dart';
+import 'package:anime_tv/core/widgets/teto_apply_button.dart';
 import 'package:anime_tv/core/widgets/copyable_code_interaction.dart';
+import 'package:anime_tv/core/widgets/copyable_qr_interaction.dart';
 import 'package:anime_tv/features/discord/application/discord_presence_controller.dart';
 import 'package:anime_tv/features/settings/application/phone_setup_pairing_controller.dart';
+import 'package:anime_tv/features/settings/application/setup_progress_controller.dart';
+import 'package:anime_tv/features/settings/presentation/setup_extensions_screen.dart';
 import 'package:anime_tv/features/settings/domain/phone_setup_pairing.dart';
+import 'package:anime_tv/features/settings/presentation/setup_chrome.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -87,19 +95,7 @@ class _PhoneSetupScreenState extends ConsumerState<PhoneSetupScreen> {
       key: const ValueKey('phone-setup-screen'),
       backgroundColor: palette.background,
       body: SafeArea(
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: RadialGradient(
-              center: const Alignment(.72, -.92),
-              radius: 1.3,
-              colors: [
-                palette.accent.withValues(alpha: .16),
-                palette.background,
-                palette.background,
-              ],
-              stops: const [0, .46, 1],
-            ),
-          ),
+        child: SetupBackdrop(
           child: LayoutBuilder(
             builder: (context, constraints) {
               final wide = constraints.maxWidth >= 820;
@@ -107,11 +103,13 @@ class _PhoneSetupScreenState extends ConsumerState<PhoneSetupScreen> {
                 padding: context.responsiveScreenPadding,
                 child: Center(
                   child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 1160),
+                    constraints: const BoxConstraints(maxWidth: 960),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         _Header(onBack: _goBack),
+                        const SizedBox(height: 16),
+                        const _DebridNotice(),
                         const SizedBox(height: 22),
                         if (wide)
                           Row(
@@ -169,38 +167,23 @@ class _Header extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final palette = context.appPalette;
     return Row(
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
-        IconButton.filledTonal(
+        TetoBackButton(
           key: const ValueKey('phone-setup-back'),
           autofocus: true,
           tooltip: 'Back',
           onPressed: onBack,
-          icon: const Icon(Icons.arrow_back_rounded),
         ),
         const SizedBox(width: 16),
         Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              LocalizedText(
-                'Set up with phone',
-                style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-                  fontWeight: FontWeight.w900,
-                ),
-              ),
-              const SizedBox(height: 3),
-              LocalizedText(
+          child: SetupSectionHeading(
+            compact: context.isCompactWidth,
+            icon: Icons.phonelink_rounded,
+            title: 'Set up with phone',
+            subtitle:
                 'One secure setup for accounts, Discord, sources, debrid, and preferences',
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(
-                  context,
-                ).textTheme.bodyMedium?.copyWith(color: palette.mutedText),
-              ),
-            ],
           ),
         ),
       ],
@@ -249,24 +232,30 @@ class _ConnectionCard extends StatelessWidget {
             )
           else ...[
             Center(
-              child: Container(
-                width: 236,
-                height: 236,
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: QrImageView(
-                  data: session.verificationUriComplete.toString(),
-                  backgroundColor: Colors.white,
-                  eyeStyle: const QrEyeStyle(
-                    eyeShape: QrEyeShape.square,
-                    color: Colors.black,
+              child: CopyableQrInteraction(
+                data: session.verificationUriComplete.toString(),
+                semanticsLabel: context.tr('Phone setup QR code'),
+                confirmationMessage: context.tr('QR link copied.'),
+                hintText: context.tr('Double-click or press OK twice to copy'),
+                child: Container(
+                  width: 236,
+                  height: 236,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(20),
                   ),
-                  dataModuleStyle: const QrDataModuleStyle(
-                    dataModuleShape: QrDataModuleShape.square,
-                    color: Colors.black,
+                  child: QrImageView(
+                    data: session.verificationUriComplete.toString(),
+                    backgroundColor: Colors.white,
+                    eyeStyle: const QrEyeStyle(
+                      eyeShape: QrEyeShape.square,
+                      color: Colors.black,
+                    ),
+                    dataModuleStyle: const QrDataModuleStyle(
+                      dataModuleShape: QrDataModuleShape.square,
+                      color: Colors.black,
+                    ),
                   ),
                 ),
               ),
@@ -406,6 +395,17 @@ class _StatusCardState extends ConsumerState<_StatusCard> {
     final controller = ref.read(phoneSetupPairingControllerProvider.notifier);
     final discord = ref.watch(discordPresenceControllerProvider);
     final shouldConnectDiscord = state.linkDiscordRequested && !discord.linked;
+    final installExtensions =
+        state.stage == PhoneSetupViewStage.completed &&
+        ref.watch(setupProgressProvider).extensionInstallPending;
+    void continueSetup() {
+      if (installExtensions) {
+        context.push(SetupExtensionsScreen.routePath);
+      } else {
+        context.go('/');
+      }
+    }
+
     return Container(
       padding: const EdgeInsets.all(22),
       decoration: _cardDecoration(palette),
@@ -441,7 +441,9 @@ class _StatusCardState extends ConsumerState<_StatusCard> {
           ),
           const SizedBox(height: 10),
           LocalizedText(
-            state.message ?? 'Preparing secure phone setup…',
+            installExtensions
+                ? 'Setup applied. Next, choose the extensions you want to install.'
+                : state.message ?? 'Preparing secure phone setup…',
             style: TextStyle(color: palette.mutedText, height: 1.4),
           ),
           if (retryBlocked) ...[
@@ -471,11 +473,11 @@ class _StatusCardState extends ConsumerState<_StatusCard> {
               label: const LocalizedText('Edit on phone'),
             ),
             const SizedBox(height: 12),
-            FilledButton.icon(
-              key: const ValueKey('phone-setup-apply'),
+            TetoApplyButton(
+              buttonKey: const ValueKey('phone-setup-apply'),
               onPressed: state.isBusy ? null : controller.applyReviewedSetup,
               icon: const Icon(Icons.verified_user_rounded),
-              label: const LocalizedText('Apply setup'),
+              label: 'Apply setup',
             ),
           ] else if (state.stage == PhoneSetupViewStage.completed) ...[
             if (shouldConnectDiscord) ...[
@@ -489,17 +491,29 @@ class _StatusCardState extends ConsumerState<_StatusCard> {
               const SizedBox(height: 12),
               OutlinedButton.icon(
                 key: const ValueKey('phone-setup-finish'),
-                onPressed: () => context.go('/'),
-                icon: const Icon(Icons.home_rounded),
-                label: const LocalizedText('Start TetoTV'),
+                onPressed: continueSetup,
+                icon: Icon(
+                  installExtensions
+                      ? Icons.arrow_forward_rounded
+                      : Icons.home_rounded,
+                ),
+                label: LocalizedText(
+                  installExtensions ? 'Continue' : 'Start TetoTV',
+                ),
               ),
             ] else
               FilledButton.icon(
                 key: const ValueKey('phone-setup-finish'),
                 autofocus: true,
-                onPressed: () => context.go('/'),
-                icon: const Icon(Icons.home_rounded),
-                label: const LocalizedText('Start TetoTV'),
+                onPressed: continueSetup,
+                icon: Icon(
+                  installExtensions
+                      ? Icons.arrow_forward_rounded
+                      : Icons.home_rounded,
+                ),
+                label: LocalizedText(
+                  installExtensions ? 'Continue' : 'Start TetoTV',
+                ),
               ),
           ] else if (state.canRetry) ...[
             FilledButton.icon(
@@ -567,16 +581,31 @@ class _BundlePreview extends StatelessWidget {
           'count': bundle.preferences.choiceCount,
         }),
       ),
-      (
-        Icons.extension_rounded,
-        'Marketplace repositories',
-        '${bundle.repositoryUrls.length}',
-      ),
+      if (FeatureAvailability.seanimeSources)
+        (
+          Icons.extension_rounded,
+          'Seanime repositories',
+          '${bundle.repositoryUrls.length}',
+        ),
       (
         Icons.cloud_download_rounded,
         'Torrent manifests',
         '${bundle.manifestUrls.length}',
       ),
+      if (FeatureAvailability.aniyomi && FeatureAvailability.webStreams &&
+          bundle.aniyomiAnimeRepositoryUrls.isNotEmpty)
+        (
+          Icons.extension_rounded,
+          'Aniyomi Web Streams repositories',
+          '${bundle.aniyomiAnimeRepositoryUrls.length}',
+        ),
+      if (FeatureAvailability.manga &&
+          bundle.aniyomiMangaRepositoryUrls.isNotEmpty)
+        (
+          Icons.menu_book_rounded,
+          'Aniyomi Manga repositories',
+          '${bundle.aniyomiMangaRepositoryUrls.length}',
+        ),
       if (trackingProvider case final provider?)
         (Icons.checklist_rounded, 'Anime tracking', _trackingName(provider)),
       if (debridProvider case final provider?)
@@ -668,13 +697,16 @@ class _CompletionSummary extends StatelessWidget {
           const _DoneLine(label: 'Discord connected'),
         if (state.linkDiscordRequested && discordLinked)
           const _DoneLine(label: 'Discord connected'),
-        if ((result?.repositoriesAdded ?? 0) + (result?.manifestsAdded ?? 0) >
+        if ((result?.repositoriesAdded ?? 0) +
+                (result?.manifestsAdded ?? 0) +
+                (result?.aniyomiRepositoriesAdded ?? 0) >
             0)
           _DoneLine(
             label: context.tr('{count} sources added', {
               'count':
                   (result?.repositoriesAdded ?? 0) +
-                  (result?.manifestsAdded ?? 0),
+                  (result?.manifestsAdded ?? 0) +
+                  (result?.aniyomiRepositoriesAdded ?? 0),
             }),
           ),
       ],
@@ -785,18 +817,39 @@ class _SecurityNotice extends StatelessWidget {
   }
 }
 
-BoxDecoration _cardDecoration(AppThemePalette palette) => BoxDecoration(
-  color: palette.surface.withValues(alpha: .96),
-  borderRadius: BorderRadius.circular(22),
-  border: Border.all(color: palette.primaryText.withValues(alpha: .1)),
-  boxShadow: [
-    BoxShadow(
-      color: palette.accent.withValues(alpha: .06),
-      blurRadius: 24,
-      spreadRadius: 1,
-    ),
-  ],
-);
+class _DebridNotice extends StatelessWidget {
+  const _DebridNotice();
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = context.appPalette;
+    return Container(
+      key: const ValueKey('phone-setup-debrid-paid-notice'),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: palette.selectableSurface.withValues(alpha: .82),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: palette.accentBright.withValues(alpha: .3)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(Icons.info_outline_rounded, color: palette.accentBright),
+          const SizedBox(width: 11),
+          Expanded(
+            child: LocalizedText(
+              'Debrid services are paid third-party services and are not affiliated with TetoTV. You need an active paid subscription from your chosen provider to use debrid features.',
+              style: TextStyle(color: palette.mutedText, height: 1.35),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+BoxDecoration _cardDecoration(AppThemePalette palette) =>
+    TetoBoxStyle.decoration(palette);
 
 IconData _stageIcon(PhoneSetupViewStage stage) => switch (stage) {
   PhoneSetupViewStage.idle ||

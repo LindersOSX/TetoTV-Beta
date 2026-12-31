@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:anime_tv/core/preferences/playback_audio_preference.dart';
+import 'package:anime_tv/core/preferences/caption_language.dart';
 import 'package:anime_tv/features/downloads/data/download_repository.dart';
 import 'package:anime_tv/features/downloads/domain/offline_anime_snapshot_codec.dart';
 import 'package:anime_tv/features/downloads/domain/offline_media_metadata.dart';
@@ -34,6 +35,7 @@ class SeasonDownloadPlanStore {
       'quality': plan.quality.name,
       'sourcePolicy': plan.sourcePolicy.name,
       'preferredAudio': plan.preferredAudio.name,
+      'preferredAudioLanguage': plan.preferredAudioLanguage,
     });
     await repository.savePendingSeasonDownload(
       anilistMediaId: plan.anime.id,
@@ -86,6 +88,10 @@ class SeasonDownloadPlanStore {
         quality: quality,
         sourcePolicy: sourcePolicy,
         preferredAudio: preferredAudio,
+        preferredAudioLanguage: canonicalCaptionLanguageCode(
+          decoded['preferredAudioLanguage'] as String?,
+          fallback: 'auto',
+        ),
       );
     } on Object {
       // A damaged or newer incompatible request must not crash every launch or

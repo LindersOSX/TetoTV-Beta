@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:anime_tv/core/layout/adaptive_layout.dart';
+import 'package:anime_tv/core/preferences/source_audio_support.dart';
 import 'package:anime_tv/core/legal/bundled_licenses.dart';
 import 'package:anime_tv/core/localization/app_language.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
@@ -17,6 +18,7 @@ import 'package:anime_tv/features/settings/application/app_update_controller.dar
 import 'package:anime_tv/features/settings/application/settings_preferences_controller.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:anime_tv/core/widgets/source_catalog_card.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -26,6 +28,57 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
+
+  testWidgets(
+    'learned approved-source audio appears in browse badges and filtering',
+    (tester) async {
+      final extension = _extension(0);
+      final harness = _Harness(
+        state: AniyomiState(
+          available: true,
+          catalog: [extension],
+          audioSupport: {extension.identityKey: SourceAudioSupport.both},
+        ),
+      );
+      await harness.pump(tester);
+      expect(find.text('SUB + DUB'), findsOneWidget);
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('aniyomi-audio-filter')),
+      );
+      await tester.tap(find.byKey(const ValueKey('aniyomi-audio-filter')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('source-audio-option-dub')));
+      await tester.pumpAndSettle();
+      expect(find.text('Fixture extension 0'), findsOneWidget);
+      expect(harness.controller.approved, isEmpty);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'standalone audio filter excludes unreported sources and resets cleanly',
+    (tester) async {
+      final harness = _Harness(
+        state: AniyomiState(available: true, catalog: [_extension(0)]),
+      );
+      await harness.pump(tester);
+      final filter = find.byKey(const ValueKey('aniyomi-audio-filter'));
+      await tester.ensureVisible(filter);
+      await tester.tap(filter);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('source-audio-option-sub')));
+      await tester.pumpAndSettle();
+      expect(find.text('Fixture extension 0'), findsNothing);
+      expect(find.text('No extensions match this filter'), findsOneWidget);
+      final reset = find.byKey(const ValueKey('aniyomi-clear-filters'));
+      await tester.ensureVisible(reset);
+      await tester.tap(reset);
+      await tester.pumpAndSettle();
+      expect(find.text('Fixture extension 0'), findsOneWidget);
+      expect(harness.controller.approved, isEmpty);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   test('APK license registry exposes the pinned Ani runtime notices', () async {
     registerBundledThirdPartyLicenses();
@@ -69,34 +122,36 @@ void main() {
   });
 
   testWidgets(
-    'gate is closed while loading or disabled and opens only when loaded and enabled',
+    'Android extensions stay available while Experimental options load or change',
     (tester) async {
       final harness = _Harness(
         update: const AppUpdateState(loaded: false, developerMode: true),
       );
       await harness.pump(tester);
-      expect(find.byType(AniyomiScreen), findsNothing);
-      expect(harness.controllerBuilds, 0);
+      expect(find.byType(AniyomiScreen), findsOneWidget);
+      expect(harness.controllerBuilds, 1);
       harness.update.replace(
         const AppUpdateState(loaded: true, developerMode: false),
       );
       await tester.pump();
-      expect(find.byType(AniyomiScreen), findsNothing);
-      expect(harness.controllerBuilds, 0);
+      expect(find.byType(AniyomiScreen), findsOneWidget);
+      expect(harness.controllerBuilds, 1);
       harness.update.replace(
         const AppUpdateState(loaded: true, developerMode: true),
       );
       await tester.pumpAndSettle();
-      expect(find.text('Aniyomi • Experimental'), findsOneWidget);
+      expect(find.text('Manage extensions'), findsOneWidget);
       expect(harness.controllerBuilds, 1);
       harness.update.replace(
         const AppUpdateState(loaded: true, developerMode: false),
       );
       await tester.pumpAndSettle();
-      expect(find.byType(AniyomiScreen), findsNothing);
+      expect(find.byType(AniyomiScreen), findsOneWidget);
       expect(
-        find.text('Aniyomi experiments require Developer Mode.'),
-        findsOneWidget,
+        find.text(
+          'Aniyomi extensions are available on supported Android devices.',
+        ),
+        findsNothing,
       );
     },
   );
@@ -167,9 +222,9 @@ void main() {
 
       expect(find.text('Add anime repository'), findsOneWidget);
       expect(find.text('Add manga repository'), findsNothing);
-      await _show(tester, find.text('Fixture extension 0 • en • 1.0'));
-      expect(find.text('Fixture extension 0 • en • 1.0'), findsOneWidget);
-      expect(find.text('Fixture extension 1 • en • 1.0'), findsNothing);
+      await _show(tester, find.text('Fixture extension 0'));
+      expect(find.text('Fixture extension 0'), findsOneWidget);
+      expect(find.text('Fixture extension 1'), findsNothing);
       expect(find.text('Fixture manga source • en'), findsNothing);
       expect(find.text('Browse'), findsNothing);
       await _show(tester, find.text('org.example.manga'));
@@ -177,10 +232,10 @@ void main() {
       expect(find.text('Manga is disabled in Settings.'), findsOneWidget);
       await _show(
         tester,
-        find.text('manga • manga.catalog.example.test • Remove'),
+        find.text('https://manga.catalog.example.test/index.json'),
       );
       expect(
-        find.text('manga • manga.catalog.example.test • Remove'),
+        find.text('https://manga.catalog.example.test/index.json'),
         findsOneWidget,
       );
       await _show(tester, find.text('Retry source discovery'));
@@ -243,12 +298,48 @@ void main() {
       await harness.pump(tester, size: const Size(360, 640));
       await _show(tester, find.text('Installed • source discovery failed'));
       expect(find.text('Installed • source discovery failed'), findsOneWidget);
-      expect(find.textContaining('source_construct'), findsOneWidget);
+      expect(find.textContaining('source_construct'), findsNothing);
       await _tapVisible(tester, find.text('Retry source discovery'));
       await tester.pumpAndSettle();
       expect(harness.controller.retried, ['fixture']);
       expect(find.text('Ready • 1 source'), findsOneWidget);
       expect(find.text('Retry source discovery'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'loaded anime extension requiring a local server never claims playback readiness',
+    (tester) async {
+      final harness = _Harness(
+        state: const AniyomiState(
+          available: true,
+          approved: [
+            {
+              'extensionId': 'fixture',
+              'kind': 'anime',
+              'packageName': 'first.party.fixture',
+              'requiresLocalProxy': true,
+            },
+          ],
+          readiness: {
+            'fixture': AniyomiReadiness(
+              AniyomiReadinessStage.ready,
+              sourceCount: 1,
+            ),
+          },
+        ),
+      );
+      await harness.pump(tester, size: const Size(360, 640));
+      await _show(
+        tester,
+        find.text('Loaded • local server required for playback'),
+      );
+      expect(
+        find.text('Loaded • local server required for playback'),
+        findsOneWidget,
+      );
+      expect(find.text('Ready • 1 source'), findsNothing);
       expect(tester.takeException(), isNull);
     },
   );
@@ -260,11 +351,11 @@ void main() {
         state: AniyomiState(available: true, catalog: [_extension(0)]),
       );
       await harness.pump(tester);
-      await _tapVisible(tester, find.text('Fixture extension 0 • en • 1.0'));
+      await _tapVisible(tester, find.text('Fixture extension 0'));
       await _transition(tester);
       expect(harness.controller.inspected, ['test.fixture.extension0']);
       expect(harness.controller.approved, isEmpty);
-      expect(find.text('Trust this experimental extension?'), findsOneWidget);
+      expect(find.text('Trust this extension?'), findsOneWidget);
       expect(find.text('Verified signer (SHA-256)'), findsOneWidget);
       expect(find.byType(SelectableText), findsOneWidget);
       expect(
@@ -284,7 +375,7 @@ void main() {
       state: AniyomiState(available: true, catalog: [_extension(0)]),
     );
     await harness.pump(tester);
-    await _tapVisible(tester, find.text('Fixture extension 0 • en • 1.0'));
+    await _tapVisible(tester, find.text('Fixture extension 0'));
     await _transition(tester);
     await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
     await tester.pumpAndSettle();
@@ -292,21 +383,121 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('local-server playback limitation is visible before approval', (
+    tester,
+  ) async {
+    final harness = _Harness(
+      state: AniyomiState(available: true, catalog: [_extension(0)]),
+      inspection: Future.value({..._descriptor, 'requiresLocalProxy': true}),
+    );
+    await harness.pump(tester);
+    await _tapVisible(tester, find.text('Fixture extension 0'));
+    await _transition(tester);
+    expect(find.textContaining('Playback unavailable •'), findsOneWidget);
+    expect(harness.controller.approved, isEmpty);
+    await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+    await tester.pumpAndSettle();
+    expect(harness.controller.approved, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
-    'disabling Developer Mode invalidates a pending trust confirmation',
+    'missing cached APK offers explicit reinstall with trust confirmation',
+    (tester) async {
+      final extension = _extension(0);
+      final harness = _Harness(
+        state: AniyomiState(
+          available: true,
+          catalog: [extension],
+          approved: [
+            {
+              'extensionId': extension.identityKey,
+              'packageName': extension.packageName,
+              'kind': 'anime',
+              'versionName': extension.versionName,
+            },
+          ],
+          readiness: {
+            extension.identityKey: const AniyomiReadiness(
+              AniyomiReadinessStage.failed,
+              failure: AniyomiFailure('snapshot_unavailable'),
+            ),
+          },
+        ),
+      );
+      await harness.pump(tester, size: const Size(480, 850));
+      await _show(
+        tester,
+        find.text('Extension files missing • reinstall needed'),
+      );
+      expect(find.text('Retry source discovery'), findsNothing);
+      expect(harness.controller.catalogRefreshes, 0);
+      await _tapVisible(tester, find.text('Reinstall extension').first);
+      await tester.pumpAndSettle();
+      expect(harness.controller.catalogRefreshes, 1);
+      expect(harness.controller.inspected, [extension.packageName]);
+      expect(find.text('Trust this extension?'), findsOneWidget);
+      expect(harness.controller.approved, isEmpty);
+      await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+      await tester.pumpAndSettle();
+      expect(harness.controller.approved, isEmpty);
+      expect(harness.controller.retried, isEmpty);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'missing APK without matching repository does not revoke or approve',
+    (tester) async {
+      final harness = _Harness(
+        state: const AniyomiState(
+          available: true,
+          approved: [
+            {
+              'extensionId': 'fixture',
+              'packageName': 'test.fixture',
+              'kind': 'anime',
+            },
+          ],
+          readiness: {
+            'fixture': AniyomiReadiness(
+              AniyomiReadinessStage.failed,
+              failure: AniyomiFailure('snapshot_unavailable'),
+            ),
+          },
+        ),
+      );
+      await harness.pump(tester);
+      await _tapVisible(tester, find.text('Reinstall extension'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text(
+          'This extension is no longer in your repositories. Add its repository again to reinstall it.',
+        ),
+        findsOneWidget,
+      );
+      expect(harness.controller.inspected, isEmpty);
+      expect(harness.controller.approved, isEmpty);
+      expect(harness.controller.state.approved, hasLength(1));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'changing Experimental options does not invalidate anime extension trust',
     (tester) async {
       final harness = _Harness(
         state: AniyomiState(available: true, catalog: [_extension(0)]),
       );
       await harness.pump(tester);
-      await _tapVisible(tester, find.text('Fixture extension 0 • en • 1.0'));
+      await _tapVisible(tester, find.text('Fixture extension 0'));
       await _transition(tester);
-      expect(find.text('Trust this experimental extension?'), findsOneWidget);
+      expect(find.text('Trust this extension?'), findsOneWidget);
       harness.update.replace(
         const AppUpdateState(loaded: true, developerMode: false),
       );
       await tester.pump();
-      expect(find.byType(AniyomiScreen), findsNothing);
+      expect(find.byType(AniyomiScreen), findsOneWidget);
       // A dialog route can outlive its caller, but it must never authorize work.
       if (find
           .widgetWithText(FilledButton, 'Trust and install')
@@ -317,7 +508,7 @@ void main() {
         );
       }
       await tester.pumpAndSettle();
-      expect(harness.controller.approved, isEmpty);
+      expect(harness.controller.approved, ['fixture-inspection']);
       expect(tester.takeException(), isNull);
     },
   );
@@ -331,11 +522,9 @@ void main() {
         inspection: inspection.future,
       );
       await harness.pump(tester);
-      await _tapVisible(tester, find.text('Fixture extension 0 • en • 1.0'));
+      await _tapVisible(tester, find.text('Fixture extension 0'));
       await tester.pump();
-      harness.update.replace(
-        const AppUpdateState(loaded: true, developerMode: false),
-      );
+      await harness.gateway.configure(false);
       await tester.pump();
       inspection.complete(_descriptor);
       await tester.pumpAndSettle();
@@ -357,7 +546,7 @@ void main() {
         inspection: inspection.future,
       );
       await harness.pump(tester);
-      await _tapVisible(tester, find.text('Fixture extension 0 • en • 1.0'));
+      await _tapVisible(tester, find.text('Fixture extension 0'));
       await tester.pump();
       harness.settings.replace(
         const SettingsPreferences(loaded: true, mangaReaderEnabled: false),
@@ -367,7 +556,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(AlertDialog), findsNothing);
       expect(harness.controller.approved, isEmpty);
-      expect(find.text('Fixture extension 0 • en • 1.0'), findsNothing);
+      expect(find.text('Fixture extension 0'), findsNothing);
       expect(tester.takeException(), isNull);
     },
   );
@@ -385,12 +574,9 @@ void main() {
           language: AppLanguage.german,
         );
         expect(tester.takeException(), isNull);
-        await _tapVisible(tester, find.text('Fixture extension 0 • en • 1.0'));
+        await _tapVisible(tester, find.text('Fixture extension 0'));
         await _transition(tester);
-        expect(
-          find.text('Dieser experimentellen Erweiterung vertrauen?'),
-          findsOneWidget,
-        );
+        expect(find.text('Dieser Erweiterung vertrauen?'), findsOneWidget);
         expect(tester.takeException(), isNull);
         await tester.tap(find.widgetWithText(TextButton, 'Abbrechen'));
         await tester.pumpAndSettle();
@@ -400,7 +586,7 @@ void main() {
   }
 
   testWidgets(
-    'catalog pages at 100 entries and search resets to first matching page',
+    'catalog pages at 30 entries and search resets to first matching page',
     (tester) async {
       final harness = _Harness(
         state: AniyomiState(
@@ -411,15 +597,19 @@ void main() {
       await harness.pump(tester);
       await _tapVisible(tester, find.text('Next'));
       await tester.pumpAndSettle();
-      await _show(tester, find.text('Fixture extension 100 • en • 1.0'));
-      expect(find.text('Fixture extension 100 • en • 1.0'), findsOneWidget);
-      expect(find.text('Fixture extension 99 • en • 1.0'), findsNothing);
+      await _show(tester, find.text('Fixture extension 30'));
+      expect(find.text('Fixture extension 30'), findsOneWidget);
+      expect(find.text('Fixture extension 99'), findsNothing);
       await _show(tester, find.byType(TvTextInput));
       tester.widget<TvTextInput>(find.byType(TvTextInput)).controller.text =
           'Fixture extension 0';
       await tester.pumpAndSettle();
-      await _show(tester, find.text('Fixture extension 0 • en • 1.0'));
-      expect(find.text('Fixture extension 0 • en • 1.0'), findsOneWidget);
+      final cardTitle = find.descendant(
+        of: find.byType(SourceCatalogCard),
+        matching: find.text('Fixture extension 0'),
+      );
+      await _show(tester, cardTitle);
+      expect(cardTitle, findsOneWidget);
       expect(find.text('Previous'), findsNothing);
       expect(harness.controller.inspected, isEmpty);
       expect(tester.takeException(), isNull);
@@ -462,23 +652,29 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(SimpleDialog), findsNothing);
       expect(find.text('Language: English'), findsOneWidget);
-      await _show(tester, find.text('Fixture extension 0 • en • 1.0'));
-      expect(find.text('Fixture extension 1 • es • 1.0'), findsNothing);
-      expect(find.text('Fixture extension 2 • all • 1.0'), findsOneWidget);
+      await _show(tester, find.text('Fixture extension 0'));
+      expect(find.text('Fixture extension 1'), findsNothing);
+      expect(find.text('Fixture extension 2'), findsOneWidget);
 
       tester.widget<TvTextInput>(find.byType(TvTextInput)).controller.text =
           'Fixture extension 2';
       await tester.pumpAndSettle();
-      expect(find.text('Fixture extension 0 • en • 1.0'), findsNothing);
-      expect(find.text('Fixture extension 2 • all • 1.0'), findsOneWidget);
+      expect(find.text('Fixture extension 0'), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byType(SourceCatalogCard),
+          matching: find.text('Fixture extension 2'),
+        ),
+        findsOneWidget,
+      );
       await _tapVisible(
         tester,
         find.byKey(const ValueKey('aniyomi-clear-filters')),
       );
       await tester.pumpAndSettle();
       expect(find.text('Language: All languages'), findsOneWidget);
-      await _show(tester, find.text('Fixture extension 1 • es • 1.0'));
-      expect(find.text('Fixture extension 1 • es • 1.0'), findsOneWidget);
+      await _show(tester, find.text('Fixture extension 1'));
+      expect(find.text('Fixture extension 1'), findsOneWidget);
       expect(harness.controller.inspected, isEmpty);
       expect(harness.controller.approved, isEmpty);
       expect(harness.gateway.requests, isEmpty);
@@ -515,7 +711,7 @@ void main() {
         find.byKey(const ValueKey('aniyomi-language-option-pt')),
       );
       await tester.pumpAndSettle();
-      await _show(tester, find.text('Fixture extension 102 • pt-BR • 1.0'));
+      await _show(tester, find.text('Fixture extension 102'));
       expect(find.text('Previous'), findsNothing);
       expect(find.text('Next'), findsNothing);
       tester.widget<TvTextInput>(find.byType(TvTextInput)).controller.text =
@@ -527,8 +723,8 @@ void main() {
         find.byKey(const ValueKey('aniyomi-clear-filters')),
       );
       await tester.pumpAndSettle();
-      await _show(tester, find.text('Fixture extension 0 • en • 1.0'));
-      expect(find.text('Fixture extension 0 • en • 1.0'), findsOneWidget);
+      await _show(tester, find.text('Fixture extension 0'));
+      expect(find.text('Fixture extension 0'), findsOneWidget);
       expect(find.text('Previous'), findsNothing);
       expect(tester.takeException(), isNull);
     },
@@ -570,9 +766,9 @@ void main() {
     );
     await tester.tap(find.byKey(const ValueKey('aniyomi-language-option-es')));
     await tester.pumpAndSettle();
-    await _show(tester, find.text('Fixture extension 1 • es • 1.0'));
+    await _show(tester, find.text('Fixture extension 1'));
     expect(find.text('Idioma: Español'), findsOneWidget);
-    expect(find.text('Fixture extension 0 • en • 1.0'), findsNothing);
+    expect(find.text('Fixture extension 0'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -616,8 +812,8 @@ void main() {
         find.byKey(const ValueKey('aniyomi-clear-filters')),
       );
       await tester.pumpAndSettle();
-      await _show(tester, find.text('Fixture extension 0 • en • 1.0'));
-      expect(find.text('Fixture extension 0 • en • 1.0'), findsOneWidget);
+      await _show(tester, find.text('Fixture extension 0'));
+      expect(find.text('Fixture extension 0'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
@@ -664,6 +860,62 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+  testWidgets('failed manga search is visible and a retry clears the error', (
+    tester,
+  ) async {
+    final harness = _Harness(
+      state: const AniyomiState(available: true, sources: [_mangaSource]),
+    );
+    harness.gateway.searchFailure = const AniyomiFailure(
+      'extension_execution_failed',
+    );
+    await harness.pump(tester);
+    await _tapVisible(tester, find.text('Fixture manga source • en'));
+    await tester.pumpAndSettle();
+    await _tapVisible(tester, find.text('Search'));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('aniyomi-manga-request-error')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('aniyomi-manga-empty-results')),
+      findsNothing,
+    );
+    harness.gateway.searchFailure = null;
+    await _tapVisible(tester, find.text('Search'));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('aniyomi-manga-request-error')),
+      findsNothing,
+    );
+    expect(find.text('Manga result page 1'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('successful empty manga search is not labeled a source failure', (
+    tester,
+  ) async {
+    final harness = _Harness(
+      state: const AniyomiState(available: true, sources: [_mangaSource]),
+    );
+    harness.gateway.emptySearch = true;
+    await harness.pump(tester);
+    await _tapVisible(tester, find.text('Fixture manga source • en'));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('aniyomi-manga-empty-results')),
+      findsNothing,
+    );
+    await _tapVisible(tester, find.text('Search'));
+    await tester.pumpAndSettle();
+    expect(find.text('No manga on this page'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('aniyomi-manga-request-error')),
+      findsNothing,
+    );
+    expect(tester.takeException(), isNull);
+  });
 }
 
 Future<void> _transition(WidgetTester tester) async {
@@ -673,6 +925,11 @@ Future<void> _transition(WidgetTester tester) async {
 
 Future<void> _show(WidgetTester tester, Finder finder) async {
   if (finder.evaluate().isEmpty) {
+    tester
+        .state<ScrollableState>(find.byType(Scrollable).first)
+        .position
+        .jumpTo(0);
+    await tester.pump();
     await tester.scrollUntilVisible(
       finder,
       450,
@@ -686,7 +943,21 @@ Future<void> _show(WidgetTester tester, Finder finder) async {
 
 Future<void> _tapVisible(WidgetTester tester, Finder finder) async {
   await _show(tester, finder);
-  await tester.tap(finder);
+  final card = find.ancestor(
+    of: finder,
+    matching: find.byType(SourceCatalogCard),
+  );
+  final target = card.evaluate().isEmpty
+      ? finder
+      : find
+            .descendant(
+              of: card,
+              matching: find.byType(FocusableActionDetector),
+            )
+            .first;
+  await tester.ensureVisible(target);
+  await tester.pumpAndSettle();
+  await tester.tap(target);
 }
 
 const _fingerprint =
@@ -805,7 +1076,7 @@ class _Harness {
             GlobalWidgetsLocalizations.delegate,
           ],
           home: const TvShortcuts(
-            child: AniyomiExperimentalGate(child: AniyomiScreen()),
+            child: AniyomiRuntimeGate(child: AniyomiScreen()),
           ),
         ),
       ),
@@ -819,6 +1090,8 @@ class _FixtureGateway extends AniyomiGateway {
   bool _active = false;
   int _lease = 0;
   final requests = <Map<String, dynamic>>[];
+  AniyomiFailure? searchFailure;
+  bool emptySearch = false;
   @override
   bool get enabled => _active;
   @override
@@ -840,6 +1113,12 @@ class _FixtureGateway extends AniyomiGateway {
   Future<Map<String, dynamic>> request(Map<String, dynamic> arguments) async {
     check(_lease);
     requests.add(Map.of(arguments));
+    if (arguments['operation'] == 'search') {
+      if (searchFailure != null) throw searchFailure!;
+      if (emptySearch) {
+        return {'items': <Map<String, dynamic>>[], 'hasNextPage': false};
+      }
+    }
     return switch (arguments['operation']) {
       'search' => {
         'items': [
@@ -904,6 +1183,13 @@ class _FixtureController extends AniyomiController {
   final approved = <String>[];
   final added = <(AniyomiMediaKind, String)>[];
   final retried = <String>[];
+  int catalogRefreshes = 0;
+  @override
+  Future<void> refreshCatalog() async {
+    gateway.check(gateway.generation);
+    catalogRefreshes++;
+  }
+
   void replaceCatalog(List<AniyomiRepositoryExtension> catalog) {
     state = state.copyWith(catalog: catalog);
   }

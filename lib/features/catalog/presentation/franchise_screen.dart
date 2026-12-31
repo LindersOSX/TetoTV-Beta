@@ -1,6 +1,7 @@
 import 'package:anime_tv/core/localization/teto_localizations.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
-import 'package:anime_tv/core/tv/tv_focusable.dart';
+import 'package:anime_tv/core/widgets/teto_back_button.dart';
+import 'package:anime_tv/core/widgets/teto_browse_status.dart';
 import 'package:anime_tv/features/catalog/application/catalog_providers.dart';
 import 'package:anime_tv/features/catalog/presentation/catalog_grid.dart';
 import 'package:anime_tv/features/settings/application/display_preferences_controller.dart';
@@ -27,28 +28,25 @@ class FranchiseScreen extends ConsumerWidget {
           children: [
             Row(
               children: [
-                TvFocusable(
-                  autofocus: true,
-                  onPressed: context.pop,
-                  child: const Padding(
-                    padding: EdgeInsets.all(10),
-                    child: Icon(Icons.arrow_back_rounded),
-                  ),
-                ),
-                const SizedBox(width: 14),
-                Text(
-                  context.tr("Recommended watch order"),
-                  style: Theme.of(context).textTheme.headlineSmall,
-                ),
+                TetoBackButton(autofocus: true, onPressed: context.pop),
                 const SizedBox(width: 14),
                 Expanded(
-                  child: Text(
-                    context.tr(
-                      "Prequels, sequels, movies, OVAs, specials, and spin-offs",
-                    ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: context.appPalette.mutedText),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        context.tr('Recommended watch order'),
+                        style: Theme.of(context).textTheme.headlineSmall,
+                      ),
+                      Text(
+                        context.tr(
+                          'Prequels, sequels, movies, OVAs, specials, and spin-offs',
+                        ),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: context.appPalette.mutedText),
+                      ),
+                    ],
                   ),
                 ),
               ],
@@ -56,19 +54,25 @@ class FranchiseScreen extends ConsumerWidget {
             const SizedBox(height: 16),
             Expanded(
               child: franchise.when(
-                loading: () => Center(
-                  child: CircularProgressIndicator(
-                    color: context.appPalette.accentBright,
-                  ),
-                ),
-                error: (error, _) => Center(
-                  child: Text(
-                    context.tr("Could not build franchise: {value1}", {
-                      'value1': error,
-                    }),
-                  ),
+                loading: () =>
+                    const TetoBrowseLoading(title: 'Loading watch order'),
+                error: (_, _) => TetoBrowseError(
+                  title: 'Could not load watch order',
+                  message:
+                      'The catalog could not be reached. Please try again.',
+                  onRetry: () => ref.invalidate(franchiseProvider(mediaId)),
+                  onBack: context.pop,
+                  autofocus: false,
                 ),
                 data: (entries) {
+                  if (entries.isEmpty) {
+                    return const TetoBrowseStatus(
+                      icon: Icons.video_library_outlined,
+                      title: 'No related titles',
+                      message:
+                          'The catalog has no watch order for this title yet.',
+                    );
+                  }
                   final badgeByMediaId = <int, String>{
                     for (var index = 0; index < entries.length; index++)
                       entries[index].anime.id:

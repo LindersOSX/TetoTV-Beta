@@ -25,6 +25,28 @@ void main() {
     }
   }
 
+  test(
+    'Studio captures before covering playback and guards the async route',
+    () {
+      final studio = method(
+        'Future<void> _openCaptionStudio()',
+        'void _showTrackMessage',
+      );
+      expectInOrder(studio, [
+        '_captionStudioOpening = true',
+        'captureCaptionPreviewFrame(',
+        "_player.screenshot(format: 'image/jpeg')",
+        'if (!mounted',
+        'Navigator.of(context).push<void>',
+        'playbackFrame: frame',
+        '_captionStudioOpening = false',
+      ]);
+      expect(studio, contains('revision == _mediaOpenRevision'));
+      expect(studio, isNot(contains('_player.play(')));
+      expect(studio, isNot(contains('_player.pause(')));
+    },
+  );
+
   test('MPV handoff drains playback before releasing the player', () {
     final handoff = method(
       'Future<bool> _prepareForEngineHandoff',
@@ -102,10 +124,12 @@ void main() {
       ]);
 
       final dispose = source.substring(source.lastIndexOf('void dispose()'));
-      expect(
-        dispose,
-        contains('_persistPlayback(_effectiveHandoffPosition(), force: true)'),
-      );
+      expectInOrder(dispose, [
+        '_persistPlayback(',
+        '_effectiveHandoffPosition()',
+        'force: true',
+        'refreshProviders: false',
+      ]);
     },
   );
 
@@ -201,6 +225,60 @@ void main() {
       'await _watchPartyPlayback.dispose()',
     ]);
   });
+
+  test(
+    'host exit bounds auxiliary work but never times out native disposal',
+    () {
+      final handoff = method(
+        'Future<bool> _prepareForEngineHandoff',
+        'void _recordPlayerTeardownStage',
+      );
+      expectInOrder(handoff, [
+        '_engineHandoffInProgress = true',
+        '_queuedSeekTarget = null',
+        'final commandsDrained = await runBestEffortPlayerCleanup',
+        'await _waitForSeekDrain()',
+        'if (skipSeek != null) await skipSeek',
+        '}, timeout: _playerMutationReleaseTimeout)',
+        'await _persistPlayback(position, force: true)',
+        '}, timeout: _playerPersistenceCleanupTimeout)',
+        'await _saveSeriesPreferences()',
+        '}, timeout: _playerPersistenceCleanupTimeout)',
+        'final stopped = await runBestEffortPlayerCleanup',
+        'await _player.stop()',
+        '}, timeout: _playerStopReleaseTimeout)',
+        "_recordPlayerTeardownStage('native_release_started')",
+        'await _player.dispose()',
+        '_playerReleasedForHandoff = true',
+        'if (!released)',
+        'return false',
+        'await AndroidTvBridge.instance.clearMediaSession()',
+        '}, timeout: _playerPlatformCleanupTimeout)',
+        'await AndroidTvBridge.instance.clearPreferredFrameRate()',
+        '}, timeout: _playerPlatformCleanupTimeout)',
+      ]);
+      expect(handoff, isNot(contains('_player.dispose().timeout')));
+
+      final exit = method(
+        'Future<void> _confirmExit()',
+        'Future<void> _releaseAfterUnexpectedRouteDispose()',
+      );
+      expectInOrder(exit, [
+        'await runBestEffortPlayerCleanup(',
+        '() => _trackPlayerMutation',
+        'await _player.pause()',
+        'timeout: _playerExitPauseTimeout',
+        'showPlayerExitConfirmation(context)',
+        'if (_engineHandoffInProgress || _playerReleasedForHandoff) return',
+        'if (shouldTemporarilyPause && !_guestControlsLocked)',
+        '() => _trackPlayerMutation',
+        'await _player.play()',
+        'if (mounted && !_engineHandoffInProgress)',
+      ]);
+      expect(source, contains("_tr('Closing player…')"));
+      expect(source, contains('child: _handoffReleaseFailed'));
+    },
+  );
 
   test(
     'unexpected route dispose reports release failure without Riverpod reads',
@@ -300,7 +378,7 @@ void main() {
       '} catch (error)',
       'automaticDecoderFailureNeedsLibraryRecovery(',
       '_handleLibraryStartupFailure(error)',
-      'setState(() => _playbackError = error.toString())',
+      '_showPlaybackError(error.toString())',
     ]);
   });
 
@@ -315,6 +393,26 @@ void main() {
       'unawaited(_returnToStreamPicker())',
     ]);
     expect(completion, isNot(contains('context.pop()')));
+  });
+
+  test('automatic tracking retries failed saves and reports missing IDs', () {
+    final position = method(
+      'void _onPosition(Duration position)',
+      'void _reportLibraryPlayback',
+    );
+    expectInOrder(position, [
+      'trackerUpdateThresholdReached(',
+      '_recordMissingTrackingTarget();',
+      '_progressHandled = true',
+    ]);
+
+    final sync = method(
+      'Future<void> _syncProgress()',
+      'Future<int?> _openCurrentMedia',
+    );
+    expect(sync, contains('attempt <= 2'));
+    expect(sync, contains('_progressHandled = false'));
+    expect(sync, contains('Automatic episode progress could not be queued'));
   });
 
   test(
@@ -554,7 +652,10 @@ void main() {
     expect(savePreferences, isNot(contains('subtitleLanguage:')));
     expect(savePreferences, isNot(contains('subtitleEnabled:')));
     expect(savePreferences, isNot(contains('subtitlePreferenceSet:')));
-    expect(savePreferences, contains('subtitleSize: _subtitleSize'));
+    expect(
+      savePreferences,
+      contains('subtitleSize: _seriesPreferences.subtitleSize'),
+    );
     expect(savePreferences, contains('subtitlePosition: _subtitlePosition'));
     expect(savePreferences, contains('subtitleDelayMs: _subtitleDelayMs'));
     expect(
@@ -814,7 +915,9 @@ void main() {
       '_seriesPreferences = _seriesPreferences.copyWith(',
       'subtitleEnabled: selected.id != \'no\'',
       'subtitlePreferenceSet: true',
-      'if (_catalogAnilistMediaId == null || !_seriesPreferencesReady)',
+      'if (_catalogAnilistMediaId == null ||',
+      '!_seriesPreferencesReady ||',
+      'CaptionPreferenceScope.global',
       '.setPreferredCaptionSelection(',
       'await _saveSeriesPreferences()',
       '_invalidateNextEpisodePreparation()',
@@ -863,7 +966,9 @@ void main() {
     );
     expectInOrder(defaults, [
       'if (_seriesPreferences.subtitlePreferenceSet) return',
-      'final preferences = ref.read(settingsPreferencesProvider)',
+      'final preferences = effectiveCaptionSettings(',
+      'ref.read(settingsPreferencesProvider)',
+      '_seriesPreferences',
       'switch (preferences.preferredCaptionMode)',
       'case PreferredCaptionMode.automatic:',
       'preferredLanguage: preferences.preferredCaptionLanguage',

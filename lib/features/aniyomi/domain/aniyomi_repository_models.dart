@@ -1,7 +1,14 @@
+import 'package:anime_tv/core/preferences/source_audio_support.dart';
+
 /// Native-extension catalogs are separate from Seanime's script namespace.
 enum AniyomiMediaKind { anime, manga }
 
-enum AniyomiRepositoryFormat { legacyIndex, legacyMetadata, animeStore }
+enum AniyomiRepositoryFormat {
+  legacyIndex,
+  legacyMetadata,
+  animeStore,
+  protobufStore,
+}
 
 enum AniyomiRepositoryParseError {
   invalidDocument,
@@ -9,6 +16,7 @@ enum AniyomiRepositoryParseError {
   limitExceeded,
   unsupportedFormat,
   delegatedIndex,
+  obsoleteCatalog,
 }
 
 final class AniyomiRepositoryParseException implements Exception {
@@ -46,6 +54,7 @@ final class AniyomiRepositorySource {
     required this.name,
     required this.language,
     this.homeUri,
+    this.reportedAudioSupport = SourceAudioSupport.notReported,
   });
 
   final AniyomiMediaKind kind;
@@ -55,6 +64,11 @@ final class AniyomiRepositorySource {
   final String name;
   final String language;
   final Uri? homeUri;
+  final SourceAudioSupport reportedAudioSupport;
+  SourceAudioSupport get audioSupport =>
+      reportedAudioSupport != SourceAudioSupport.notReported
+      ? reportedAudioSupport
+      : sourceAudioSupportFromName(name);
 
   String get identityKey => 'aniyomi:${kind.name}:source:$id';
 }
@@ -74,6 +88,7 @@ final class AniyomiRepositoryExtension {
     required this.isNsfw,
     required this.isTorrent,
     required List<AniyomiRepositorySource> sources,
+    this.reportedAudioSupport = SourceAudioSupport.notReported,
   }) : sources = List.unmodifiable(sources);
 
   final AniyomiMediaKind kind;
@@ -90,6 +105,15 @@ final class AniyomiRepositoryExtension {
   final bool isNsfw;
   final bool isTorrent;
   final List<AniyomiRepositorySource> sources;
+  final SourceAudioSupport reportedAudioSupport;
+  SourceAudioSupport get audioSupport =>
+      reportedAudioSupport != SourceAudioSupport.notReported
+      ? reportedAudioSupport
+      : mergeSourceAudioSupport([
+          reportedAudioSupport,
+          sourceAudioSupportFromName(name),
+          for (final source in sources) source.audioSupport,
+        ]);
 
   String get identityKey => 'aniyomi:${kind.name}:$packageName';
 }

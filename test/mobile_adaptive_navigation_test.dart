@@ -252,6 +252,10 @@ void main() {
       void expectMetrics(HomeNavigationRailMetrics expected) {
         final rail = find.byKey(const ValueKey('main-navigation'));
         final wordmark = find.byKey(const ValueKey('main-nav-wordmark'));
+        final logo = find.descendant(
+          of: wordmark,
+          matching: find.byType(Image),
+        );
         final activeAction = find.byKey(const ValueKey('main-nav-discover'));
         final contentRegion = tester.widget<Positioned>(
           find.byKey(const ValueKey('top-level-tv-content-region')),
@@ -261,7 +265,7 @@ void main() {
         );
 
         expect(tester.getSize(rail).width, expected.width);
-        expect(tester.getSize(wordmark), Size.square(expected.logoSize));
+        expect(tester.getSize(logo), Size.square(expected.logoSize));
         expect(tester.getSize(activeAction).height, expected.actionHeight);
         expect(icon.size, expected.iconSize);
         expect(contentRegion.left, expected.width);
@@ -275,7 +279,7 @@ void main() {
       expectMetrics(small);
 
       await settings.setNavigationChromeSize(NavigationChromeSize.large);
-      await tester.pump();
+      await tester.pumpAndSettle();
 
       final large = phoneLandscapeNavigationRailMetrics(
         NavigationChromeSize.large,
@@ -440,7 +444,7 @@ void main() {
     expect(exitedUp, isTrue);
   });
 
-  testWidgets('portrait Home header keeps its search action touchable', (
+  testWidgets('portrait Home header keeps its bell and profile right-aligned', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(320, 700);
@@ -448,11 +452,6 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    final searchFocus = FocusNode(debugLabel: 'phone.header.search');
-    addTearDown(searchFocus.dispose);
-    final searchController = TextEditingController();
-    addTearDown(searchController.dispose);
-    String? submittedQuery;
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
@@ -478,9 +477,6 @@ void main() {
                 alignment: Alignment.topCenter,
                 child: HomeTopRightHeader(
                   preferences: const SettingsPreferences(loaded: true),
-                  searchFocusNode: searchFocus,
-                  searchController: searchController,
-                  onSearchSubmitted: (value) => submittedQuery = value,
                   compactMobile: true,
                 ),
               ),
@@ -492,14 +488,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const ValueKey('home-top-right-header')), findsOne);
-    expect(find.byKey(const ValueKey('home-header-search')), findsOne);
-    expect(
-      find.descendant(
-        of: find.byKey(const ValueKey('home-header-search')),
-        matching: find.text('Search'),
-      ),
-      findsOneWidget,
-    );
+    expect(find.byKey(const ValueKey('home-header-search')), findsNothing);
     final switcher = find.byKey(const ValueKey('home-profile-switcher'));
     final notification = find.byKey(const ValueKey('home-notification-bell'));
     final avatar = find.byKey(
@@ -518,70 +507,53 @@ void main() {
     expect(find.byKey(const ValueKey('teto-profile-chevron')), findsNothing);
     expect(tester.getSize(switcher).width, 52);
     expect(tester.getSize(notification), const Size.square(52));
+    expect(tester.getSize(avatar), const Size.square(44));
+    final avatarDecoration =
+        tester.widget<Container>(avatar).foregroundDecoration! as BoxDecoration;
+    final bellDecoration =
+        tester
+                .widget<Container>(
+                  find.byKey(const ValueKey('notification-bell-surface')),
+                )
+                .decoration!
+            as BoxDecoration;
+    expect(avatarDecoration.border, bellDecoration.border);
+    expect(avatarDecoration.borderRadius, bellDecoration.borderRadius);
+    expect(
+      tester.getSize(
+        find.descendant(
+          of: find.byKey(const ValueKey('notification-bell-surface')),
+          matching: find.byType(DecoratedBox),
+        ),
+      ),
+      const Size.square(44),
+    );
     final headerRect = tester.getRect(
       find.byKey(const ValueKey('home-top-right-header')),
     );
-    final searchRect = tester.getRect(
-      find.byKey(const ValueKey('home-header-search')),
-    );
     final switcherRect = tester.getRect(switcher);
     final notificationRect = tester.getRect(notification);
-    final searchIconFrameRect = tester.getRect(
-      find.byKey(const ValueKey('home-header-search-icon-frame')),
-    );
-    final searchIconRect = tester.getRect(
-      find.byKey(const ValueKey('home-header-search-icon')),
-    );
     expect(headerRect.height, 56);
-    expect(searchRect.height, 56);
-    expect(searchIconFrameRect.size, const Size.square(28));
-    expect(searchIconRect.size, const Size.square(22));
-    expect(
-      (searchIconRect.center.dy - searchRect.center.dy).abs(),
-      lessThan(.5),
-    );
-    expect(searchIconRect.top - searchRect.top, greaterThanOrEqualTo(16));
-    expect(searchRect.bottom - searchIconRect.bottom, greaterThanOrEqualTo(16));
-    expect((searchRect.center.dy - switcherRect.center.dy).abs(), lessThan(.5));
+    expect(switcherRect.right, headerRect.right);
     expect(
       (notificationRect.center.dy - switcherRect.center.dy).abs(),
       lessThan(.5),
     );
-    expect(searchRect.right, lessThan(notificationRect.left));
     expect(notificationRect.right, lessThan(switcherRect.left));
-    final searchSurface = tester.widget<Container>(
-      find.byKey(const ValueKey('tv-text-input-header-search')),
-    );
-    final searchDecoration = searchSurface.decoration! as BoxDecoration;
-    expect(searchDecoration.borderRadius, BorderRadius.circular(10));
     expect(tester.takeException(), isNull);
     expect(
       tester.getSize(find.byKey(const ValueKey('home-top-right-header'))).width,
       lessThanOrEqualTo(288),
     );
 
-    await tester.tap(find.byKey(const ValueKey('home-header-search')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('tv-keyboard-panel')), findsOneWidget);
-    for (final letter in const ['f', 'r', 'i']) {
-      await tester.tap(find.text(letter));
-    }
-    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-    await tester.pumpAndSettle();
-    expect(submittedQuery, 'fri');
-    expect(searchController.text, 'fri');
-
     tester.view.physicalSize = const Size(844, 390);
     await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('home-header-search')), findsNothing);
+    expect(tester.getSize(notification), const Size.square(52));
+    expect(tester.getSize(switcher), const Size.square(52));
     expect(
-      tester.getSize(
-        find.byKey(const ValueKey('home-header-search-icon-frame')),
-      ),
-      const Size.square(28),
-    );
-    expect(
-      tester.getSize(find.byKey(const ValueKey('home-header-search-icon'))),
-      const Size.square(22),
+      tester.getRect(switcher).right,
+      tester.getRect(find.byKey(const ValueKey('home-top-right-header'))).right,
     );
     expect(tester.takeException(), isNull);
   });

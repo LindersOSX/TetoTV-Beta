@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
 import 'package:anime_tv/core/preferences/playback_audio_preference.dart';
+import 'package:anime_tv/core/preferences/caption_track_preference.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
 import 'package:anime_tv/features/catalog/domain/filler_episode_lookup.dart';
@@ -19,6 +20,52 @@ import 'package:anime_tv/features/streaming/domain/stream_resolver.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'next episode avoids a learned bad format even with automatic 4K preference',
+    () async {
+      final bad = _release(
+        hash: 'bad',
+        name: '[Fast] Show - 02 2160p HEVC DTS',
+        quality: '2160p',
+        codec: 'HEVC',
+        dubbed: true,
+        provider: 'Fast',
+        sourceId: 'fast',
+      );
+      final good = _release(
+        hash: 'good',
+        name: '[Safe] Show - 02 1080p H264 AAC',
+        codec: 'H264',
+        dubbed: true,
+      );
+      final attempted = <String>[];
+      final controller = _controller(
+        releases: [bad, good],
+        readFailureCounts: (_) async => {releasePlaybackFormatKey(bad)!: 1},
+        resolver: (candidate) {
+          attempted.add(candidate.infoHash);
+          return Stream.value(
+            StreamReady(
+              uri: Uri.parse('https://cdn.example/${candidate.infoHash}.mkv'),
+              displayName: candidate.releaseName,
+              debridService: DebridService.realDebrid,
+            ),
+          );
+        },
+      );
+      final prepared = await controller.warm(
+        _request(
+          preferredQuality: 'p2160',
+          currentProvider: 'Fast',
+          currentSourceId: 'fast',
+        ),
+      );
+      expect(prepared?.launch.selectedRelease.infoHash, 'good');
+      expect(attempted, ['good']);
+      await controller.dispose();
+    },
+  );
+
   test('preparation begins only inside the final ten minutes', () {
     expect(
       shouldPrepareNextEpisode(
@@ -641,6 +688,58 @@ void main() {
     },
   );
 
+  for (final autoPick in [false, true]) {
+    test(
+      'Spanish audio leads quality/source affinity in prewarm; autoPick=$autoPick',
+      () async {
+        final attempted = <String>[];
+        final controller = _controller(
+          settings: SettingsPreferences(
+            preferredAudioLanguage: 'spa',
+            autoPickSourceEnabled: autoPick,
+            autoPickAudio: AutoPickAudio.dubOnly,
+            autoPickQualityPriority: const [
+              AutoPickQuality.p2160,
+              AutoPickQuality.p1080,
+            ],
+          ),
+          releases: [
+            _release(
+              hash: 'english',
+              name: '[Group] Show - 02 English Dub',
+              quality: '2160p',
+              provider: 'Same source',
+              sourceId: 'stable-source',
+            ),
+            _release(
+              hash: 'spanish',
+              name: '[Other] Show - 02 Español Dub',
+              quality: '1080p',
+              provider: 'Other',
+              sourceId: 'other',
+            ),
+          ],
+          resolver: (release) {
+            attempted.add(release.infoHash);
+            return Stream.value(
+              StreamReady(
+                uri: Uri.parse('https://cdn.example/${release.infoHash}.mkv'),
+                displayName: release.releaseName,
+                debridService: DebridService.realDebrid,
+              ),
+            );
+          },
+        );
+        final prepared = await controller.warm(
+          _request(audioPreferenceSet: false),
+        );
+        expect(attempted, ['spanish']);
+        expect(prepared?.launch.selectedRelease.infoHash, 'spanish');
+        await controller.dispose();
+      },
+    );
+  }
+
   test('Auto Pick prewarm follows reordered quality priority', () async {
     final attempted = <String>[];
     final controller = _controller(
@@ -931,7 +1030,7 @@ void main() {
             hash: 'wrong-episode',
             sourceId: 'stable-source',
             provider: 'Same source',
-            name: '[Group] Show - 03 Dual Audio',
+            name: '[Group] Show - 02 Dual Audio',
           ),
           _release(
             hash: 'correct-episode',
@@ -968,7 +1067,7 @@ void main() {
   );
 
   test(
-    'prepared-next verification also advances past a wrong web episode',
+    'prepared-next skips an identified wrong web episode before preflight',
     () async {
       final attempted = <Uri>[];
       final wrongUri = Uri.parse('https://web.example/episode-3.mp4');
@@ -1015,7 +1114,7 @@ void main() {
         ),
       );
 
-      expect(attempted, [wrongUri, correctUri]);
+      expect(attempted, [correctUri]);
       expect(prepared?.launch.stream.providerId, 'fallback-web');
       await controller.dispose();
     },
@@ -1577,6 +1676,17 @@ void main() {
           preparedRequest: _request(subtitlePreferenceSet: false),
           currentRequest: _request(subtitlePreferenceSet: true),
         ),
+        (
+          label: 'subtitle track role',
+          preparedRequest: _request(
+            subtitlePreferenceSet: true,
+            subtitleTrackPreference: CaptionTrackPreference.full,
+          ),
+          currentRequest: _request(
+            subtitlePreferenceSet: true,
+            subtitleTrackPreference: CaptionTrackPreference.signsAndSongs,
+          ),
+        ),
       ]) {
     test(
       'changed ${subtitleChange.label} rejects and closes a prepared lease',
@@ -1782,7 +1892,7 @@ void main() {
         score: null,
         nextAiringEpisode: 6,
       ),
-      releases: [_release(hash: 'aired-five')],
+      releases: [_release(hash: 'aired-five', name: 'Airing Show - 05')],
       resolver: (_) => Stream.value(
         StreamReady(
           uri: Uri.parse('https://cdn.example/episode-5.mkv'),
@@ -1915,9 +2025,12 @@ NextEpisodePreparationRequest _request({
   String? currentWebProviderId,
   Map<String, String> currentHeaders = const {},
   String audioLanguage = 'eng',
+  bool audioPreferenceSet = true,
   String subtitleLanguage = 'eng',
   bool subtitleEnabled = true,
   bool subtitlePreferenceSet = false,
+  CaptionTrackPreference subtitleTrackPreference =
+      CaptionTrackPreference.automatic,
   String? currentProvider = 'Same source',
   String currentSourceId = 'stable-source',
   String currentReleaseName = '[Group] Show - 01 Dual Audio',
@@ -1959,10 +2072,11 @@ NextEpisodePreparationRequest _request({
     ),
     seriesPreferences: SeriesPlaybackPreferences(
       audioLanguage: audioLanguage,
-      audioPreferenceSet: true,
+      audioPreferenceSet: audioPreferenceSet,
       subtitleLanguage: subtitleLanguage,
       subtitleEnabled: subtitleEnabled,
       subtitlePreferenceSet: subtitlePreferenceSet,
+      subtitleTrackPreference: subtitleTrackPreference,
       skipFillerEpisodes: skipFillerEpisodes,
       preferredQuality: preferredQuality,
       preferredCodec: preferredCodec,

@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.14)
+project(teto_public_version_tests LANGUAGES CXX)
+enable_testing()
+add_executable(captured_version_test captured_version_test.cpp)
+target_compile_features(captured_version_test PRIVATE cxx_std_17)
+target_include_directories(captured_version_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
+add_test(NAME captured_version COMMAND captured_version_test)
+add_test(NAME public_build_version COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/public_build_version_test.cmake")

@@ -1,9 +1,32 @@
 import 'dart:async';
+import 'package:anime_tv/core/platform/windows_external_players.dart';
+import 'package:anime_tv/core/diagnostics/windows_crash_store.dart';
+import 'package:anime_tv/features/catalog/domain/anime_trailer.dart';
 import 'dart:convert';
 
 import 'package:anime_tv/core/discord/manga_presence_artwork.dart';
+import 'package:anime_tv/core/discord/windows_discord_presence.dart';
+import 'package:anime_tv/core/platform/platform_capabilities.dart';
+import 'package:anime_tv/core/platform/windows_desktop_bridge.dart';
+import 'package:anime_tv/features/settings/data/windows_app_storage.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'windows_torrent_runtime.dart';
+
+/// Fixed technical phases only. No media, account, room or exception strings
+/// can be attached to the native crash-time breadcrumb ring.
+enum PlayerCrashPhase {
+  initializing('initializing'),
+  playing('playing'),
+  closing('closing'),
+  nativeReleaseStarted('native_release_started'),
+  nativeReleaseCompleted('native_release_completed'),
+  releaseFailed('release_failed'),
+  routeDisposed('route_disposed');
+
+  const PlayerCrashPhase(this.code);
+  final String code;
+}
 
 class AndroidP256KeyPair {
   const AndroidP256KeyPair({
@@ -141,6 +164,13 @@ class TvDeviceProfile {
     required this.hdrTypes,
     required this.codecs,
     required this.audioOutputs,
+    this.osVersion,
+    this.osBuild,
+    this.platform = 'android',
+    this.platformKey,
+    this.videoProbeStatus = 'not_probed',
+    this.displayProbeStatus = 'not_probed',
+    this.audioProbeStatus = 'not_probed',
   });
 
   const TvDeviceProfile.unknown()
@@ -151,7 +181,14 @@ class TvDeviceProfile {
       displayModes = const [],
       hdrTypes = const [],
       codecs = const [],
-      audioOutputs = const [];
+      audioOutputs = const [],
+      osVersion = null,
+      osBuild = null,
+      platform = 'android',
+      platformKey = null,
+      videoProbeStatus = 'not_probed',
+      displayProbeStatus = 'not_probed',
+      audioProbeStatus = 'not_probed';
 
   final String manufacturer;
   final String model;
@@ -161,8 +198,34 @@ class TvDeviceProfile {
   final List<int> hdrTypes;
   final List<TvCodecCapability> codecs;
   final List<Map<String, Object?>> audioOutputs;
+  final String? osVersion;
+  final String? osBuild;
+  final String platform;
+  final String? platformKey;
+  final String videoProbeStatus;
+  final String displayProbeStatus;
+  final String audioProbeStatus;
 
-  String get key => '$manufacturer/$model/sdk$sdk'.toLowerCase();
+  bool get isWindows => platform == 'windows';
+  bool get calibrationAvailable => isWindows
+      ? platformKey != null &&
+            RegExp(
+              r'^windows/(?:x86_64|arm64|x86)/gpu-[0-9a-f]{4,8}-[0-9a-f]{4,8}$',
+            ).hasMatch(platformKey!) &&
+            [
+              videoProbeStatus,
+              displayProbeStatus,
+              audioProbeStatus,
+            ].any((value) => value == 'available' || value == 'partial')
+      : sdk > 0 && manufacturer != 'Unknown' && model != 'Unknown';
+  String get displayName => isWindows ? 'Windows PC' : '$manufacturer $model';
+  String get systemDescription => isWindows
+      ? 'Windows ${osVersion ?? ""}${osBuild == null ? "" : " ($osBuild)"} • ${abis.join(", ")}'
+      : 'Android $sdk • ${abis.join(", ")}';
+
+  String get key => isWindows
+      ? (platformKey ?? 'windows/unprobed')
+      : '$manufacturer/$model/sdk$sdk'.toLowerCase();
   bool get hasHdr => hdrTypes.isNotEmpty;
   bool get hasHdmiAudio => audioOutputs.any((output) => output['hdmi'] == true);
 
@@ -190,6 +253,15 @@ class TvDeviceProfile {
     'hdrTypes': hdrTypes,
     'codecs': codecs.map((codec) => codec.toJson()).toList(),
     'audioOutputs': audioOutputs,
+    'osVersion': ?osVersion,
+    'osBuild': ?osBuild,
+    if (isWindows) ...{
+      'platform': platform,
+      'platformKey': ?platformKey,
+      'videoProbeStatus': videoProbeStatus,
+      'displayProbeStatus': displayProbeStatus,
+      'audioProbeStatus': audioProbeStatus,
+    },
   };
 
   /// Diagnostic-safe capability projection. Android audio product names can
@@ -201,6 +273,8 @@ class TvDeviceProfile {
     'model': model,
     'sdk': sdk,
     'abis': abis,
+    'osVersion': ?osVersion,
+    'osBuild': ?osBuild,
     'displayModes': displayModes.map((mode) => mode.toJson()).toList(),
     'hdrTypes': hdrTypes,
     'codecs': codecs.map((codec) => codec.toJson()).toList(),
@@ -229,6 +303,14 @@ class TvDeviceProfile {
       manufacturer: value['manufacturer'] as String? ?? 'Unknown',
       model: value['model'] as String? ?? 'Unknown',
       sdk: value['sdk'] as int? ?? 0,
+      osVersion: value['osVersion'] as String?,
+      osBuild: value['osBuild'] as String?,
+      platform: value['platform'] == 'windows' ? 'windows' : 'android',
+      platformKey: value['platformKey'] as String?,
+      videoProbeStatus: value['videoProbeStatus'] as String? ?? 'not_probed',
+      displayProbeStatus:
+          value['displayProbeStatus'] as String? ?? 'not_probed',
+      audioProbeStatus: value['audioProbeStatus'] as String? ?? 'not_probed',
       abis: (value['abis'] as List? ?? const []).whereType<String>().toList(),
       displayModes: maps(
         value['displayModes'],
@@ -295,16 +377,33 @@ class DiscordTokenBundle {
 }
 
 class AppVersionInfo {
-  const AppVersionInfo({required this.name, required this.code});
+  const AppVersionInfo({
+    required this.name,
+    required this.code,
+    this.installationRevision,
+  });
 
-  const AppVersionInfo.unknown() : name = 'unknown', code = 0;
+  const AppVersionInfo.unknown()
+    : name = 'unknown',
+      code = 0,
+      installationRevision = null;
 
   final String name;
   final int code;
 
+  /// Local change detector only. Never included in installation-event payloads.
+  final String? installationRevision;
+
   factory AppVersionInfo.fromMap(Map<Object?, Object?> value) => AppVersionInfo(
     name: value['versionName'] as String? ?? 'unknown',
     code: (value['versionCode'] as num?)?.toInt() ?? 0,
+    installationRevision:
+        value['installationRevision'] is String &&
+            RegExp(
+              r'^[0-9]{1,24}$',
+            ).hasMatch(value['installationRevision'] as String)
+        ? value['installationRevision'] as String
+        : null,
   );
 }
 
@@ -313,20 +412,27 @@ class LocalCrashSummaryHistory {
     required this.summaries,
     required this.droppedOutsideWindow,
     required this.droppedForCapacity,
+    this.exitHistory = const {'scan_status': 'unavailable'},
   });
 
   const LocalCrashSummaryHistory.empty()
     : summaries = const [],
       droppedOutsideWindow = 0,
-      droppedForCapacity = 0;
+      droppedForCapacity = 0,
+      exitHistory = const {'scan_status': 'unavailable'};
 
   final List<Map<String, Object?>> summaries;
   final int droppedOutsideWindow;
   final int droppedForCapacity;
 
+  /// Separate OS termination evidence, never automatically uploaded as a crash.
+  /// The explicit report builder allowlists and bounds these fields again.
+  final Map<String, Object?> exitHistory;
+
   factory LocalCrashSummaryHistory.fromMap(Map<Object?, Object?> value) {
     int count(String key) =>
         ((value[key] as num?)?.toInt() ?? 0).clamp(0, 0x7fffffff);
+    final history = value['exit_history'];
     return LocalCrashSummaryHistory(
       summaries: [
         for (final item in value['summaries'] as List? ?? const <Object?>[])
@@ -335,9 +441,25 @@ class LocalCrashSummaryHistory {
       ],
       droppedOutsideWindow: count('dropped_outside_window'),
       droppedForCapacity: count('dropped_for_capacity'),
+      exitHistory: history is Map
+          ? history.map((key, entry) => MapEntry(key.toString(), entry))
+          : const {'scan_status': 'unavailable'},
     );
   }
 }
+
+/// Only drive-qualified, local Windows paths; never UNC shares, device paths,
+/// alternate data streams, fragments or URL credentials. Android remains SAF-only.
+bool isDesktopLocalFileUri(Uri uri) =>
+    PlatformCapabilities.windows &&
+    uri.scheme == 'file' &&
+    uri.host.isEmpty &&
+    !uri.hasQuery &&
+    !uri.hasFragment &&
+    uri.userInfo.isEmpty &&
+    uri.toString().length <= 2048 &&
+    RegExp(r'^/[A-Za-z]:/[^\x00-\x1f:]+$').hasMatch(uri.path) &&
+    !uri.pathSegments.any((segment) => segment == '..' || segment == '.');
 
 class LocalMediaDocument {
   const LocalMediaDocument({
@@ -358,12 +480,15 @@ class LocalMediaDocument {
     final rawUri = value['uri'] as String? ?? '';
     final uri = Uri.tryParse(rawUri);
     if (uri == null ||
-        uri.scheme != 'content' ||
-        !uri.hasAuthority ||
-        uri.authority.trim().isEmpty ||
+        !(isDesktopLocalFileUri(uri) ||
+            (uri.scheme == 'content' &&
+                uri.hasAuthority &&
+                uri.authority.trim().isNotEmpty)) ||
         uri.userInfo.isNotEmpty ||
         uri.hasFragment) {
-      throw const FormatException('Android returned an invalid local video.');
+      throw const FormatException(
+        'The device returned an invalid local video.',
+      );
     }
     return LocalMediaDocument(
       uri: uri,
@@ -385,6 +510,9 @@ class DirectTorrentCapability {
     required this.maximumFileBytes,
     required this.supportsSeeking,
     required this.temporaryStorage,
+    this.availableBytes,
+    this.reservedBytes,
+    this.minimumBufferBytes,
   });
 
   const DirectTorrentCapability.unsupported()
@@ -392,13 +520,19 @@ class DirectTorrentCapability {
       engine = 'unavailable',
       maximumFileBytes = 0,
       supportsSeeking = false,
-      temporaryStorage = false;
+      temporaryStorage = false,
+      availableBytes = null,
+      reservedBytes = null,
+      minimumBufferBytes = null;
 
   final bool supported;
   final String engine;
   final int maximumFileBytes;
   final bool supportsSeeking;
   final bool temporaryStorage;
+  final int? availableBytes;
+  final int? reservedBytes;
+  final int? minimumBufferBytes;
 
   factory DirectTorrentCapability.fromMap(Map<Object?, Object?> value) =>
       DirectTorrentCapability(
@@ -407,7 +541,13 @@ class DirectTorrentCapability {
         maximumFileBytes: (value['maximumFileBytes'] as num?)?.toInt() ?? 0,
         supportsSeeking: value['supportsSeeking'] as bool? ?? false,
         temporaryStorage: value['temporaryStorage'] as bool? ?? false,
+        availableBytes: _storageBytes(value['availableBytes']),
+        reservedBytes: _storageBytes(value['reservedBytes']),
+        minimumBufferBytes: _storageBytes(value['minimumBufferBytes']),
       );
+
+  static int? _storageBytes(Object? value) =>
+      value is int && value >= 0 ? value : null;
 }
 
 class DirectTorrentNativeSession {
@@ -522,10 +662,23 @@ class ApkCompatibilityInfo {
 class AndroidTvBridge {
   AndroidTvBridge._() {
     _channel.setMethodCallHandler(_handleMethod);
+    if (PlatformCapabilities.windows) {
+      WindowsDesktopBridge.events.listen((call) {
+        if (call.method == 'mediaAction') unawaited(_handleMethod(call));
+      });
+    }
   }
 
   static final instance = AndroidTvBridge._();
   static const _channel = MethodChannel('dev.tetotv/android_tv');
+
+  /// Recreate the foreground activity and its owned Flutter engine. Unlike
+  /// SystemNavigator.pop(), this starts main() again to apply a staged import.
+  static Future<bool> restartApplication() async =>
+      await _channel
+          .invokeMethod<bool>('restartApplication')
+          .timeout(const Duration(seconds: 15)) ==
+      true;
   final _mediaActions = StreamController<MediaAction>.broadcast();
   final _discordEvents = StreamController<DiscordBridgeEvent>.broadcast();
   final _externalPlayerReturns = StreamController<void>.broadcast();
@@ -657,6 +810,10 @@ class AndroidTvBridge {
     return DiscordTokenBundle.fromMap(result);
   }
 
+  Future<void> discordCancelRefreshToken() async {
+    await _channel.invokeMethod<void>('discordCancelRefreshToken');
+  }
+
   Future<void> discordConnect(DiscordTokenBundle token) async {
     await _channel.invokeMethod<void>('discordConnect', {
       'accessToken': token.accessToken,
@@ -700,6 +857,15 @@ class AndroidTvBridge {
     if (page < 0 || pageCount < 0 || (pageCount > 0 && page > pageCount)) {
       throw ArgumentError('Discord reading page values are invalid.');
     }
+    if (PlatformCapabilities.windows) {
+      return WindowsDiscordPresence.instance.reading(
+        title: safeTitle,
+        chapterLabel: safeChapter,
+        page: page,
+        pageCount: pageCount,
+        artworkUrl: artworkUrl,
+      );
+    }
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
     try {
       await _channel.invokeMethod<void>('discordUpdateReadingPresence', {
@@ -717,6 +883,9 @@ class AndroidTvBridge {
   }
 
   Future<void> clearDiscordPresence() async {
+    if (PlatformCapabilities.windows) {
+      return WindowsDiscordPresence.instance.clear();
+    }
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
     try {
       await _channel.invokeMethod<void>('discordClearPresence');
@@ -728,6 +897,11 @@ class AndroidTvBridge {
   }
 
   Future<TvDeviceProfile> getDeviceProfile({bool refresh = false}) async {
+    if (PlatformCapabilities.windows) {
+      return TvDeviceProfile.fromMap(
+        await WindowsDesktopBridge.deviceProfile(refresh: refresh),
+      );
+    }
     if (!refresh && _cachedProfile != null) return _cachedProfile!;
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
       return const TvDeviceProfile.unknown();
@@ -745,6 +919,9 @@ class AndroidTvBridge {
   }
 
   Future<AppVersionInfo> getAppVersion() async {
+    if (PlatformCapabilities.windows) {
+      return AppVersionInfo.fromMap(await WindowsDesktopBridge.appVersion());
+    }
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
       return const AppVersionInfo.unknown();
     }
@@ -775,6 +952,24 @@ class AndroidTvBridge {
     return await _channel.invokeMethod<String>('installApk', {'path': path}) ??
         'launched';
   }
+
+  /// User-submitted Experimental code: request an Android self-update without
+  /// another app confirmation. Android retains authority over permissions.
+  Future<String> installTestApk(String path) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+      throw PlatformException(
+        code: 'APK_INSTALL_UNSUPPORTED',
+        message: 'APK installation is only supported on Android.',
+      );
+    }
+    return await _channel.invokeMethod<String>('installTestApk', {
+          'path': path,
+        }) ??
+        'launched';
+  }
+
+  Future<String> getTestApkInstallStatus() async =>
+      await _channel.invokeMethod<String>('getTestApkInstallStatus') ?? 'idle';
 
   Future<ApkCompatibilityInfo> inspectApk(String path) async {
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
@@ -808,6 +1003,10 @@ class AndroidTvBridge {
   /// provider. Android owns the picker and grants only read access to the
   /// selected document, so no broad storage permission is required.
   Future<LocalMediaDocument?> pickLocalVideo() async {
+    if (PlatformCapabilities.windows) {
+      final value = await WindowsDesktopBridge.pickVideo();
+      return value == null ? null : LocalMediaDocument.fromMap(value);
+    }
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
       throw PlatformException(
         code: 'LOCAL_MEDIA_UNSUPPORTED',
@@ -823,6 +1022,9 @@ class AndroidTvBridge {
   /// Opens one user-selected encrypted JSON document with a transient SAF grant.
   /// The backup service must authenticate/decrypt and validate the full schema.
   Future<String?> importMangaBackup() async {
+    if (PlatformCapabilities.windows) {
+      return WindowsDesktopBridge.importJson(12 * 1024 * 1024);
+    }
     _requireMangaBackupPlatform();
     final value = await _channel.invokeMethod<String>('importMangaBackup');
     if (value != null &&
@@ -830,6 +1032,50 @@ class AndroidTvBridge {
       throw const FormatException('The manga backup file size is invalid.');
     }
     return value;
+  }
+
+  Future<String?> importSettingsBackup() async {
+    if (PlatformCapabilities.windows) {
+      return WindowsDesktopBridge.importJson(24 * 1024 * 1024);
+    }
+    _requireMangaBackupPlatform();
+    final value = await _channel.invokeMethod<String>('importSettingsBackup');
+    if (value != null &&
+        (value.isEmpty || utf8.encode(value).length > 24 * 1024 * 1024)) {
+      throw const FormatException('Invalid settings backup size.');
+    }
+    return value;
+  }
+
+  Future<bool> exportSettingsBackup({
+    required String encryptedJson,
+    required String suggestedName,
+  }) async {
+    _requireMangaBackupPlatform();
+    if (utf8.encode(encryptedJson).length > 24 * 1024 * 1024 ||
+        !RegExp(r'^[A-Za-z0-9_-]{1,75}\.json$').hasMatch(suggestedName)) {
+      throw const FormatException('Invalid settings backup document.');
+    }
+    final envelope = jsonDecode(encryptedJson);
+    if (envelope is! Map ||
+        envelope['format'] != 'tetotv-settings-backup' ||
+        !((envelope['cipher'] == 'AES-256-GCM' &&
+                envelope['ciphertext'] is String) ||
+            (envelope['version'] == 2 &&
+                envelope['protection'] == 'none' &&
+                envelope['data'] is Map))) {
+      throw const FormatException(
+        'Only supported settings backups can be saved.',
+      );
+    }
+    if (PlatformCapabilities.windows) {
+      return WindowsDesktopBridge.exportJson(encryptedJson, suggestedName);
+    }
+    return await _channel.invokeMethod<bool>('exportSettingsBackup', {
+          'encryptedJson': encryptedJson,
+          'suggestedName': suggestedName,
+        }) ??
+        false;
   }
 
   /// Saves encrypted bytes only. Android asks the viewer where to create the
@@ -852,6 +1098,9 @@ class AndroidTvBridge {
         'Only encrypted manga backups can be exported.',
       );
     }
+    if (PlatformCapabilities.windows) {
+      return WindowsDesktopBridge.exportJson(encryptedJson, suggestedName);
+    }
     return await _channel.invokeMethod<bool>('exportMangaBackup', {
           'encryptedJson': encryptedJson,
           'suggestedName': suggestedName,
@@ -860,7 +1109,7 @@ class AndroidTvBridge {
   }
 
   void _requireMangaBackupPlatform() {
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+    if (!PlatformCapabilities.localFiles) {
       throw PlatformException(
         code: 'MANGA_BACKUP_UNSUPPORTED',
         message: 'Manga backup files are supported on Android only.',
@@ -874,6 +1123,18 @@ class AndroidTvBridge {
     required String videoId,
     required String title,
   }) async {
+    if (PlatformCapabilities.windows) {
+      final trailer = AnimeTrailer.tryCreate(
+        provider: provider,
+        videoId: videoId,
+      );
+      if (trailer == null) {
+        throw ArgumentError('A validated trailer is required.');
+      }
+      // Provider-controlled playback (including age/region restrictions) is
+      // retained. Do not scrape signed video URLs or download an executable.
+      return WindowsDesktopBridge.openWebPage(trailer.publicPage);
+    }
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
       throw PlatformException(
         code: 'TRAILER_UNSUPPORTED',
@@ -902,7 +1163,23 @@ class AndroidTvBridge {
     String? localPath,
     String? mediaContentType,
     String? packageName,
+    Duration? position,
   }) async {
+    if (PlatformCapabilities.windows) {
+      final opened = await WindowsExternalPlayers.instance.open(
+        playerId: packageName,
+        uri: uri,
+        localPath: localPath,
+        position: position,
+      );
+      if (!opened) {
+        throw PlatformException(
+          code: 'EXTERNAL_PLAYER_MISSING',
+          message: 'Choose an installed Windows player in Playback settings.',
+        );
+      }
+      return true;
+    }
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
       throw PlatformException(
         code: 'EXTERNAL_PLAYER_UNSUPPORTED',
@@ -927,7 +1204,7 @@ class AndroidTvBridge {
   /// setup places its short-lived code and public-key fingerprint in the URI
   /// fragment, which Android's browser intent does not send to the web server.
   Future<bool> openExternalWebPage(Uri uri) async {
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+    if (!PlatformCapabilities.localFiles) {
       return false;
     }
     if (uri.scheme != 'https' ||
@@ -935,6 +1212,9 @@ class AndroidTvBridge {
         uri.userInfo.isNotEmpty ||
         uri.hasQuery) {
       throw ArgumentError.value(uri, 'uri', 'A public HTTPS page is required.');
+    }
+    if (PlatformCapabilities.windows) {
+      return WindowsDesktopBridge.openWebPage(uri);
     }
     return await _channel.invokeMethod<bool>('openExternalWebPage', {
           'uri': uri.toString(),
@@ -949,9 +1229,11 @@ class AndroidTvBridge {
   /// storage so setup can resume after the app is backgrounded or restarted.
   Future<AndroidP256KeyPair> generatePhoneSetupP256KeyPair() async {
     _requireAndroidPhoneSetupCrypto();
-    final value = await _channel.invokeMapMethod<Object?, Object?>(
-      'generatePhoneSetupP256KeyPair',
-    );
+    final value =
+        await (PlatformCapabilities.windows
+                ? WindowsDesktopBridge.channel
+                : _channel)
+            .invokeMapMethod<Object?, Object?>('generatePhoneSetupP256KeyPair');
     if (value == null) {
       throw PlatformException(
         code: 'PHONE_SETUP_CRYPTO_OUTPUT',
@@ -982,15 +1264,19 @@ class AndroidTvBridge {
       'remoteX': _inputP256Bytes(remoteX, 'remote X coordinate'),
       'remoteY': _inputP256Bytes(remoteY, 'remote Y coordinate'),
     };
-    final value = await _channel.invokeMethod<Uint8List>(
-      'derivePhoneSetupP256SharedSecret',
-      arguments,
-    );
+    final value =
+        await (PlatformCapabilities.windows
+                ? WindowsDesktopBridge.channel
+                : _channel)
+            .invokeMethod<Uint8List>(
+              'derivePhoneSetupP256SharedSecret',
+              arguments,
+            );
     return _fixedP256Bytes(value, 'shared secret');
   }
 
   void _requireAndroidPhoneSetupCrypto() {
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+    if (!PlatformCapabilities.localFiles) {
       throw PlatformException(
         code: 'PHONE_SETUP_CRYPTO_UNSUPPORTED',
         message: 'Secure phone setup is only available on Android.',
@@ -1018,6 +1304,13 @@ class AndroidTvBridge {
   /// Returns installed apps that advertise support for Android video intents.
   /// Only a display label and Android package name cross the platform channel.
   Future<List<ExternalVideoPlayerApp>> installedExternalVideoPlayers() async {
+    if (PlatformCapabilities.windows) {
+      final installed = await WindowsExternalPlayers.instance.installed();
+      return [
+        for (final entry in installed.entries)
+          ExternalVideoPlayerApp(packageName: entry.key, label: entry.value),
+      ];
+    }
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
       return const [];
     }
@@ -1076,6 +1369,11 @@ class AndroidTvBridge {
   /// Applies Android's window-scoped keep-awake flag while the manga reader
   /// is visible. The reader always clears the flag during disposal.
   Future<void> setMangaKeepScreenAwake(bool enabled) async {
+    if (PlatformCapabilities.windows) {
+      return WindowsDesktopBridge.channel.invokeMethod<void>('keepAwake', {
+        'enabled': enabled,
+      });
+    }
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
     try {
       await _channel.invokeMethod<void>('setMangaKeepScreenAwake', {
@@ -1089,6 +1387,11 @@ class AndroidTvBridge {
   }
 
   Future<DirectTorrentCapability> getDirectTorrentCapability() async {
+    if (PlatformCapabilities.windows) {
+      return DirectTorrentCapability.fromMap(
+        await WindowsTorrentRuntime.instance.capability(),
+      );
+    }
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
       return const DirectTorrentCapability.unsupported();
     }
@@ -1117,10 +1420,25 @@ class AndroidTvBridge {
     bool requireNumberingSchemeEvidence = false,
     int? preferredFileIndex,
   }) async {
+    if (PlatformCapabilities.windows) {
+      return DirectTorrentNativeSession.fromMap(
+        await WindowsTorrentRuntime.instance.start(
+          requestId: requestId,
+          magnet: magnet,
+          episode: episode,
+          season: season,
+          absoluteEpisode: absoluteEpisode,
+          requestedSpecial: requestedSpecial,
+          allowSeasonRelativeBare: allowSeasonRelativeBare,
+          requireNumberingSchemeEvidence: requireNumberingSchemeEvidence,
+          preferredFileIndex: preferredFileIndex,
+        ),
+      );
+    }
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
       throw PlatformException(
         code: 'DIRECT_TORRENT_UNSUPPORTED',
-        message: 'Direct torrent playback is only available on Android.',
+        message: 'Direct torrent playback is unavailable on this platform.',
       );
     }
     final value = await _channel
@@ -1146,6 +1464,9 @@ class AndroidTvBridge {
   }
 
   Future<bool> cancelDirectTorrentStart(String requestId) async {
+    if (PlatformCapabilities.windows) {
+      return WindowsTorrentRuntime.instance.cancelStart(requestId);
+    }
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return false;
     try {
       return await _channel.invokeMethod<bool>('cancelDirectTorrentStart', {
@@ -1160,6 +1481,9 @@ class AndroidTvBridge {
   }
 
   Future<bool> stopDirectTorrent(String sessionId) async {
+    if (PlatformCapabilities.windows) {
+      return WindowsTorrentRuntime.instance.stop(sessionId);
+    }
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return false;
     try {
       return await _channel.invokeMethod<bool>('stopDirectTorrent', {
@@ -1177,6 +1501,7 @@ class AndroidTvBridge {
   /// Accounts, preferences, sources, history, databases, and secure storage
   /// live outside Android's cache directories and are intentionally retained.
   Future<int> clearAppCache() async {
+    if (PlatformCapabilities.windows) return WindowsAppStorage().clearCache();
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
       throw PlatformException(
         code: 'APP_STORAGE_UNSUPPORTED',
@@ -1190,6 +1515,19 @@ class AndroidTvBridge {
   /// A successful request terminates the process, so callers should not expect
   /// the returned Future to complete on a physical device.
   Future<void> resetApplicationData() async {
+    if (PlatformCapabilities.windows) {
+      final storage = WindowsAppStorage();
+      await storage.scheduleReset();
+      try {
+        await WindowsDesktopBridge.channel.invokeMethod<void>(
+          'closeApplication',
+        );
+      } catch (_) {
+        await storage.cancelReset();
+        rethrow;
+      }
+      return;
+    }
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
       throw PlatformException(
         code: 'APP_STORAGE_UNSUPPORTED',
@@ -1207,15 +1545,43 @@ class AndroidTvBridge {
   }
 
   Future<void> setAnonymousCrashReportingEnabled(bool enabled) async {
+    if (PlatformCapabilities.windows) {
+      return WindowsCrashStore.instance.setEnabled(enabled);
+    }
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
     await _channel.invokeMethod<void>('setAnonymousCrashReportingEnabled', {
       'enabled': enabled,
     });
   }
 
+  /// Best-effort, sparse lifecycle markers; never awaited by playback. Android
+  /// persists these off the platform thread, including its OS exit snapshot.
+  Future<void> recordPlayerCrashPhase({
+    required bool media3,
+    required PlayerCrashPhase phase,
+  }) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    try {
+      await _channel
+          .invokeMethod<void>('recordPlayerCrashPhase', {
+            'eventCode': 'player_${media3 ? 'media3' : 'mpv'}_${phase.code}',
+          })
+          .timeout(const Duration(seconds: 1));
+    } on MissingPluginException {
+      // Older or unavailable native bridge: playback still proceeds.
+    } on PlatformException {
+      // A diagnostic must never block or fail playback.
+    } on TimeoutException {
+      // A stalled system service must not retain this Dart future indefinitely.
+    }
+  }
+
   Future<bool> storePendingAnonymousCrashReport(
     Map<String, Object?> report,
   ) async {
+    if (PlatformCapabilities.windows) {
+      return WindowsCrashStore.instance.store(report);
+    }
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return false;
     return await _channel.invokeMethod<bool>(
           'storePendingAnonymousCrashReport',
@@ -1225,6 +1591,9 @@ class AndroidTvBridge {
   }
 
   Future<Map<String, Object?>?> getPendingAnonymousCrashReport() async {
+    if (PlatformCapabilities.windows) {
+      return WindowsCrashStore.instance.pending();
+    }
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return null;
     final value = await _channel.invokeMapMethod<Object?, Object?>(
       'getPendingAnonymousCrashReport',
@@ -1236,6 +1605,11 @@ class AndroidTvBridge {
   /// an explicit diagnostic export. This does not enable or send anonymous
   /// crash reports.
   Future<LocalCrashSummaryHistory> getRecentLocalCrashSummaries() async {
+    if (PlatformCapabilities.windows) {
+      return LocalCrashSummaryHistory.fromMap(
+        await WindowsCrashStore.instance.history(),
+      );
+    }
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
       return const LocalCrashSummaryHistory.empty();
     }
@@ -1248,6 +1622,9 @@ class AndroidTvBridge {
   }
 
   Future<void> acknowledgeAnonymousCrashReport(String reportId) async {
+    if (PlatformCapabilities.windows) {
+      return WindowsCrashStore.instance.acknowledge(reportId);
+    }
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
     await _channel.invokeMethod<void>('acknowledgeAnonymousCrashReport', {
       'reportId': reportId,
@@ -1255,6 +1632,7 @@ class AndroidTvBridge {
   }
 
   Future<void> clearPendingAnonymousCrashReports() async {
+    if (PlatformCapabilities.windows) return WindowsCrashStore.instance.clear();
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
     await _channel.invokeMethod<void>('clearPendingAnonymousCrashReports');
   }
@@ -1283,20 +1661,48 @@ class AndroidTvBridge {
     required Duration position,
     required Duration duration,
     required bool playing,
+    bool shareDiscordPresence = true,
     String? artworkUrl,
     int seekBackSeconds = 10,
     int seekForwardSeconds = 10,
     double playbackRate = 1,
   }) async {
+    if (PlatformCapabilities.windows) {
+      try {
+        await WindowsDesktopBridge.channel
+            .invokeMethod<bool>('updateMediaSession', {
+              'title': title,
+              'episode': episode,
+              'playing': playing,
+              'positionMs': position.inMilliseconds,
+              'durationMs': duration.inMilliseconds,
+            });
+      } on PlatformException {
+        /* Optional OS controls must not stop playback. */
+      } on MissingPluginException {
+        /* Older desktop adapter. */
+      }
+      return WindowsDiscordPresence.instance.playback(
+        title: title,
+        episode: episode,
+        position: position,
+        duration: duration,
+        playing: playing,
+        share: shareDiscordPresence,
+        artworkUrl: artworkUrl,
+        rate: playbackRate,
+      );
+    }
     if (defaultTargetPlatform != TargetPlatform.android) return;
     try {
       await _channel.invokeMethod<void>('updateMediaSession', {
         'title': title,
-        'subtitle': 'Episode $episode',
+        'subtitle': episode > 0 ? 'Episode $episode' : 'Watching',
         'episode': episode,
         'positionMs': position.inMilliseconds,
         'durationMs': duration.inMilliseconds,
         'playing': playing,
+        'shareDiscordPresence': shareDiscordPresence,
         if (artworkUrl != null && artworkUrl.isNotEmpty)
           'artworkUrl': artworkUrl,
         'seekBackMs': seekBackSeconds * 1000,
@@ -1309,6 +1715,18 @@ class AndroidTvBridge {
   }
 
   Future<void> clearMediaSession() async {
+    if (PlatformCapabilities.windows) {
+      try {
+        await WindowsDesktopBridge.channel.invokeMethod<void>(
+          'clearMediaSession',
+        );
+      } on PlatformException {
+        /* Best effort on shutdown. */
+      } on MissingPluginException {
+        /* Older desktop adapter. */
+      }
+      return WindowsDiscordPresence.instance.clear();
+    }
     if (defaultTargetPlatform != TargetPlatform.android) return;
     try {
       await _channel.invokeMethod<void>('clearMediaSession');
@@ -1358,16 +1776,19 @@ class AndroidTvBridge {
     required String title,
     required DateTime airingAt,
   }) async {
-    if (defaultTargetPlatform != TargetPlatform.android) return false;
+    if (!PlatformCapabilities.localFiles) return false;
     final reminderAt = airingAt.subtract(const Duration(minutes: 10));
     if (reminderAt.isBefore(DateTime.now())) return false;
     try {
-      return await _channel.invokeMethod<bool>('scheduleReminder', {
-            'mediaId': mediaId,
-            'episode': episode,
-            'title': title,
-            'atMillis': reminderAt.millisecondsSinceEpoch,
-          }) ??
+      return await (PlatformCapabilities.windows
+                  ? WindowsDesktopBridge.channel
+                  : _channel)
+              .invokeMethod<bool>('scheduleReminder', {
+                'mediaId': mediaId,
+                'episode': episode,
+                'title': title,
+                'atMillis': reminderAt.millisecondsSinceEpoch,
+              }) ??
           false;
     } on PlatformException {
       return false;
@@ -1382,7 +1803,7 @@ class AndroidTvBridge {
   Future<int> syncEpisodeReleaseNotifications(
     Iterable<EpisodeReleaseNotification> notifications,
   ) async {
-    if (defaultTargetPlatform != TargetPlatform.android) return 0;
+    if (!PlatformCapabilities.localFiles) return 0;
     final safe = notifications
         .where(
           (item) =>
@@ -1394,10 +1815,12 @@ class AndroidTvBridge {
         .map((item) => item.toPlatformMap())
         .toList(growable: false);
     try {
-      return await _channel.invokeMethod<int>(
-            'syncEpisodeReleaseNotifications',
-            {'notifications': safe},
-          ) ??
+      return await (PlatformCapabilities.windows
+                  ? WindowsDesktopBridge.channel
+                  : _channel)
+              .invokeMethod<int>('syncEpisodeReleaseNotifications', {
+                'notifications': safe,
+              }) ??
           0;
     } on PlatformException {
       return 0;

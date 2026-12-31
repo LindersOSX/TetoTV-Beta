@@ -57,7 +57,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test('uses only the fixed first-party Wispbyte presence origin', () {
-    expect(AppConfig.anonymousPresenceBaseUrl, 'https://tetotv-bot.wisp.uno');
+    expect(AppConfig.anonymousPresenceBaseUrl, 'https://tetotv.wisp.uno');
     expect(
       validatedAnonymousPresenceOrigin(),
       AppConfig.anonymousPresenceBaseUrl,
@@ -65,6 +65,27 @@ void main() {
   });
 
   test('installed Beta gating excludes Public and debug builds', () {
+    expect(
+      anonymousUsageEnabledForInstalledVersion(
+        '1.0.78+410057',
+        isDebugBuild: false,
+      ),
+      isTrue,
+    );
+    expect(
+      anonymousUsageEnabledForInstalledVersion(
+        '1.0+410057',
+        isDebugBuild: false,
+      ),
+      isFalse,
+    );
+    expect(
+      anonymousUsageEnabledForInstalledVersion(
+        '1.0.78+410057',
+        isDebugBuild: true,
+      ),
+      isFalse,
+    );
     expect(
       anonymousUsageEnabledForInstalledVersion(
         '2.0.24+410001',

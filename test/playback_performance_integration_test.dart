@@ -92,16 +92,27 @@ void main() {
         RegExp(
           r'diagnosticAttempt: diagnosticOpenAttempt',
         ).allMatches(player).length,
-        3,
-        reason: 'initial/source open, decoder reopen, and explicit retry',
+        2,
+        reason:
+            'initial/source/retry share one verified open; decoder reopen is separate',
       );
       expect(
         RegExp(
           r'\+\+_diagnosticStreamOpenAttempt;\s*'
           r'_playbackPerformance.endAttempt\(\);',
         ).allMatches(player).length,
-        3,
+        2,
         reason: 'stop measuring the previous engine before reconfiguration',
+      );
+      final retry = section(
+        'Future<void> _retryCurrentStream(',
+        'Future<void> _returnToStreamPicker(',
+      );
+      expect(retry, contains('await _openMedia('));
+      expect(retry, contains('propagateFailure: true'));
+      expect(
+        player,
+        contains('Future<void> _retryPlayback() => _retryCurrentStream('),
       );
     },
   );

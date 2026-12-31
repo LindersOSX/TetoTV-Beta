@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:anime_tv/core/preferences/caption_language.dart';
+import 'package:anime_tv/core/preferences/source_audio_support.dart';
+import 'package:anime_tv/features/streaming/domain/stream_resolver.dart';
 import 'package:crypto/crypto.dart';
 
 /// Stable identity used for add-on ownership, persistence, and updates.
@@ -55,9 +57,16 @@ List<MarketplaceAddon> filterAndSortMarketplaceCatalog(
   Iterable<MarketplaceAddon> addons, {
   String? languageCode,
   MarketplaceCatalogSort sort = MarketplaceCatalogSort.name,
+  SourceAudioFilter audioFilter = SourceAudioFilter.all,
 }) {
   final selected = languageCode?.trim().toLowerCase();
   final result = addons
+      .where(
+        (addon) =>
+            audioFilter == SourceAudioFilter.all ||
+            (addon.isOnlineStreamProvider &&
+                audioFilter.matches(addon.audioSupport)),
+      )
       .where(
         (addon) =>
             selected == null ||
@@ -188,6 +197,7 @@ class MarketplaceAddon {
     this.reportedBroken = false,
     this.isDeprecated = false,
     this.lastWorkingVersion,
+    this.reportedAudioSupport = SourceAudioSupport.notReported,
   });
 
   final String id;
@@ -212,6 +222,14 @@ class MarketplaceAddon {
   final bool reportedBroken;
   final bool isDeprecated;
   final String? lastWorkingVersion;
+  final SourceAudioSupport reportedAudioSupport;
+  SourceAudioSupport get audioSupport =>
+      reportedAudioSupport != SourceAudioSupport.notReported
+      ? reportedAudioSupport
+      : mergeSourceAudioSupport([
+          sourceAudioSupportFromName(name),
+          sourceAudioSupportFromDescription(description),
+        ]);
 
   bool get isOnlineStreamProvider => type == 'onlinestream-provider';
   bool get isMangaProvider => type == 'manga-provider';
@@ -244,6 +262,12 @@ class MarketplaceAddon {
     reportedBroken: reportedBroken || manifest.reportedBroken,
     isDeprecated: isDeprecated || manifest.isDeprecated,
     lastWorkingVersion: manifest.lastWorkingVersion ?? lastWorkingVersion,
+    reportedAudioSupport:
+        manifest.reportedAudioSupport != SourceAudioSupport.notReported
+        ? manifest.reportedAudioSupport
+        : reportedAudioSupport != SourceAudioSupport.notReported
+        ? reportedAudioSupport
+        : mergeSourceAudioSupport([manifest.audioSupport, audioSupport]),
   );
 
   MarketplaceAddon withCatalogStatus({
@@ -270,9 +294,10 @@ class MarketplaceAddon {
     reportedBroken: reportedBroken ?? this.reportedBroken,
     isDeprecated: isDeprecated ?? this.isDeprecated,
     lastWorkingVersion: lastWorkingVersion ?? this.lastWorkingVersion,
+    reportedAudioSupport: reportedAudioSupport,
   );
 
-  /// Replaces only the non-executable health advisory attached to this
+  /// Replaces only non-executable health/audio advisories attached to this
   /// manifest with the latest values reported by its catalog entry.
   ///
   /// Callers must establish repository provenance before using this method.
@@ -298,6 +323,10 @@ class MarketplaceAddon {
         reportedBroken: advisory.reportedBroken,
         isDeprecated: advisory.isDeprecated,
         lastWorkingVersion: advisory.lastWorkingVersion,
+        reportedAudioSupport:
+            advisory.audioSupport != SourceAudioSupport.notReported
+            ? advisory.audioSupport
+            : reportedAudioSupport,
       );
 
   Map<String, Object?> toJson() => {
@@ -311,6 +340,9 @@ class MarketplaceAddon {
     'type': type,
     'lang': locale,
     'version': version,
+    if (isOnlineStreamProvider &&
+        reportedAudioSupport != SourceAudioSupport.notReported)
+      'audioSupport': reportedAudioSupport.name,
     'icon': iconUri?.toString(),
     'payloadURI': payloadUri?.toString(),
     if (reportedWorking != null) 'workingTag': reportedWorking,
@@ -413,6 +445,7 @@ class MarketplaceAddon {
           ) ??
           false,
       lastWorkingVersion: _clean(json['lastWorkingVersion'], 32),
+      reportedAudioSupport: sourceAudioSupportFromMetadata(json),
     );
   }
 }
@@ -842,6 +875,9 @@ class WebStreamResult {
     required this.providerName,
     required this.title,
     required this.uri,
+    this.displayTitle,
+    this.displayProvider,
+    this.displayDetails,
     this.quality,
     this.headers = const {},
     this.subtitleUri,
@@ -853,12 +889,17 @@ class WebStreamResult {
     this.matchedEpisodeNumber,
     this.matchedSeasonNumber,
     this.matchedSeriesTitle,
+    this.matchedSeriesIds = const {},
+    this.episodeFileNameHint,
   });
 
   final String providerId;
   final String providerName;
   final String title;
   final Uri uri;
+  final String? displayTitle;
+  final String? displayProvider;
+  final String? displayDetails;
   final String? quality;
   final Map<String, String> headers;
   final Uri? subtitleUri;
@@ -879,6 +920,16 @@ class WebStreamResult {
   final int? matchedEpisodeNumber;
   final int? matchedSeasonNumber;
   final String? matchedSeriesTitle;
+  final Map<String, String> matchedSeriesIds;
+  final String? episodeFileNameHint;
+
+  ProviderEpisodeIdentity? get episodeIdentity =>
+      ProviderEpisodeIdentity.fromFields(
+        episodeNumber: matchedEpisodeNumber,
+        seasonNumber: matchedSeasonNumber,
+        seriesTitle: matchedSeriesTitle,
+        seriesIds: matchedSeriesIds,
+      );
 
   WebStreamAudioCapability get effectiveAudioCapability =>
       audioCapability ??
@@ -902,6 +953,9 @@ class WebStreamResult {
     providerName: providerName,
     title: title,
     uri: uri,
+    displayTitle: displayTitle,
+    displayProvider: displayProvider,
+    displayDetails: displayDetails,
     quality: quality,
     headers: headers,
     subtitleUri: subtitleUri,
@@ -913,6 +967,8 @@ class WebStreamResult {
     matchedEpisodeNumber: matchedEpisodeNumber,
     matchedSeasonNumber: matchedSeasonNumber,
     matchedSeriesTitle: matchedSeriesTitle,
+    matchedSeriesIds: matchedSeriesIds,
+    episodeFileNameHint: episodeFileNameHint,
   );
 }
 

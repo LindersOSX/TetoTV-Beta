@@ -4,16 +4,7 @@ import 'package:intl/intl.dart' show DateFormat, Intl;
 import 'package:intl/date_symbol_data_local.dart' show initializeDateFormatting;
 
 import 'app_language.dart';
-import 'catalogs/aniyomi_strings.dart';
-import 'catalogs/common_strings.dart';
-import 'catalogs/home_strings.dart';
-import 'catalogs/library_strings.dart';
-import 'catalogs/manga_reader_strings.dart';
-import 'catalogs/manga_backup_strings.dart';
-import 'catalogs/manga_library_strings.dart';
-import 'catalogs/manga_tracking_strings.dart';
-import 'catalogs/playback_strings.dart';
-import 'catalogs/settings_strings.dart';
+import 'catalogs/catalog_registry.dart';
 
 /// Only app-authored UI messages enter this catalog. Never translate media
 /// titles, usernames, provider responses, URLs, stored IDs, logs, or user text.
@@ -25,18 +16,7 @@ class TetoLocalizations {
   static final supportedLocales = [
     for (final value in AppLanguage.values) value.locale,
   ];
-  static final catalogs = <Map<String, Map<String, String>>>[
-    aniyomiTranslations,
-    commonTranslations,
-    homeTranslations,
-    libraryTranslations,
-    mangaReaderTranslations,
-    mangaBackupTranslations,
-    mangaLibraryTranslations,
-    mangaTrackingTranslations,
-    playbackTranslations,
-    settingsTranslations,
-  ];
+  static final catalogs = translationCatalogs;
   static final _messages = <String, Map<String, String>>{
     for (final language in AppLanguage.values)
       language.code: {
@@ -104,6 +84,12 @@ class TetoLocalizations {
   String weekdayDate(DateTime value) {
     _ensureDateData();
     return DateFormat.MMMEd(language.code).format(value.toLocal());
+  }
+
+  /// A fictional birthday need not include a real year or time zone.
+  String monthDay(DateTime value) {
+    _ensureDateData();
+    return DateFormat.MMMMd(language.code).format(value);
   }
 }
 

@@ -1,6 +1,7 @@
 import 'package:anime_tv/features/streaming/data/premiumize_models.dart';
 import 'package:anime_tv/features/streaming/domain/stream_resolver.dart';
 import 'package:dio/dio.dart';
+import 'package:anime_tv/core/network/service_health_interceptor.dart';
 
 class PremiumizeException implements DebridProviderFailure {
   const PremiumizeException(this.message, {this.code, this.category});
@@ -27,6 +28,7 @@ class PremiumizeException implements DebridProviderFailure {
 class PremiumizeClient {
   PremiumizeClient({required String token, Dio? dio})
     : _dio = dio ?? Dio(BaseOptions(baseUrl: 'https://www.premiumize.me')) {
+    withServiceHealthMonitoring(_dio, MonitoredService.premiumize);
     _dio.options
       ..connectTimeout ??= const Duration(seconds: 15)
       ..receiveTimeout ??= const Duration(seconds: 30)
@@ -93,8 +95,8 @@ class PremiumizeClient {
     );
   }
 
-  Future<List<PremiumizeTransfer>> transfers() async {
-    final body = await _get('/api/transfer/list');
+  Future<List<PremiumizeTransfer>> transfers({CancelToken? cancelToken}) async {
+    final body = await _get('/api/transfer/list', cancelToken: cancelToken);
     final values = body['transfers'];
     if (values is! List) {
       throw const PremiumizeException(
@@ -138,8 +140,13 @@ class PremiumizeClient {
   Future<Map<String, dynamic>> _get(
     String path, {
     Map<String, dynamic>? query,
+    CancelToken? cancelToken,
   }) => _request(
-    () => _dio.get<Map<String, dynamic>>(path, queryParameters: query),
+    () => _dio.get<Map<String, dynamic>>(
+      path,
+      queryParameters: query,
+      cancelToken: cancelToken,
+    ),
   );
 
   Future<Map<String, dynamic>> _post(

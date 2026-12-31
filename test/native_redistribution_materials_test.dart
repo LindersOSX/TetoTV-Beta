@@ -7,6 +7,31 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   final manifestFile = File('tool/release/native_playback_manifest.json');
 
+  test('bounded-cache corresponding sources are individually hash pinned', () {
+    final manifest =
+        jsonDecode(manifestFile.readAsStringSync()) as Map<String, dynamic>;
+    final build = manifest['build'] as Map<String, dynamic>;
+    final sources = (build['cacheExtensionFiles'] as List)
+        .cast<Map<String, dynamic>>();
+    expect(sources, hasLength(6));
+    expect(sources.map((source) => source['path']).toSet(), hasLength(6));
+    for (final source in sources) {
+      final path = source['path'] as String;
+      expect(path, matches(r'^torrent_cache/(?:tests/)?[A-Za-z0-9_.-]+$'));
+      expect(
+        source['sha256'],
+        sha256.convert(File('tool/native/$path').readAsBytesSync()).toString(),
+      );
+    }
+    expect(build['cacheExtensionSha256'], matches(r'^[0-9a-f]{64}$'));
+    final script = File(
+      'tool/native/build_native_playback.sh',
+    ).readAsStringSync();
+    expect(script, contains('REUSED_NATIVE_INPUT_PROVENANCE.json'));
+    expect(script, contains('Reused input does not match prior provenance'));
+    expect(script, contains('reusedStages:'));
+  });
+
   test('native playback manifest pins the resolved release binaries', () {
     final manifest =
         jsonDecode(manifestFile.readAsStringSync()) as Map<String, dynamic>;
@@ -36,20 +61,20 @@ void main() {
       artifacts.singleWhere(
         (item) => item['id'] == 'libtorrent4j-android-arm',
       )['sha256'],
-      'fe32deb93d8bada70c7be15918cb9a31e70261cac87ff66bc81e803eaaf2f75d',
+      'e2ba9ea0296aa79d9fea7a281b744de43f9044951ab717c9c441aca714b5b142',
     );
     expect(
       artifacts.singleWhere(
         (item) => item['id'] == 'libtorrent4j-android-arm64',
       )['sha256'],
-      '223e27338fb0a9dad9b6a6db6add7ec791c8633698a69e958757571c63e7de23',
+      '5fd1e32f6fd163c4b835ff3b150f62be9f99085210338971955cdb282ea4f582',
     );
     expect(
       artifacts
           .where((item) => (item['id'] as String).startsWith('libtorrent4j-'))
           .map((item) => item['version'])
           .toSet(),
-      {'2.1.0-38-tetotv.2'},
+      {'2.1.0-38-tetotv.3'},
     );
     expect(artifacts, hasLength(5));
     final sourceRoots = (manifest['sourceRoots'] as List<dynamic>)

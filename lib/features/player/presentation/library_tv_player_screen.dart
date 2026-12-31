@@ -1,4 +1,5 @@
-import 'package:anime_tv/core/localization/teto_localizations.dart';
+import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/widgets/teto_browse_status.dart';
 import 'dart:async';
 import 'dart:convert';
 
@@ -161,10 +162,17 @@ class _LibraryTvPlayerScreenState extends State<LibraryTvPlayerScreen> {
           if (snapshot.hasError) {
             return _LibraryPlaybackPreparationError(
               onBack: () => Navigator.of(context).maybePop(),
+              onRetry: widget.autoCloseOnPreparationFailure
+                  ? null
+                  : () => setState(_beginPreparation),
             );
           }
           final prepared = snapshot.data;
-          if (prepared == null) return const _LibraryPlaybackPreparing();
+          if (prepared == null) {
+            return _LibraryPlaybackPreparing(
+              onBack: () => Navigator.of(context).maybePop(),
+            );
+          }
           final request = prepared.request;
           final launch = libraryPlaybackLaunchForRequest(request);
           return TvPlayerScreen(
@@ -198,40 +206,39 @@ class _PreparedLibraryPlayback {
 }
 
 class _LibraryPlaybackPreparing extends StatelessWidget {
-  const _LibraryPlaybackPreparing();
-
-  @override
-  Widget build(BuildContext context) => const Scaffold(
-    backgroundColor: Colors.black,
-    body: Center(child: CircularProgressIndicator()),
-  );
-}
-
-class _LibraryPlaybackPreparationError extends StatelessWidget {
-  const _LibraryPlaybackPreparationError({required this.onBack});
-
+  const _LibraryPlaybackPreparing({required this.onBack});
   final VoidCallback onBack;
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    backgroundColor: Colors.black,
-    body: Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(
-            context.tr("Private media could not be prepared safely."),
-            textAlign: TextAlign.center,
-            style: TextStyle(color: Colors.white),
-          ),
-          const SizedBox(height: 24),
-          FilledButton(
-            autofocus: true,
-            onPressed: onBack,
-            child: Text(context.tr("Go back")),
-          ),
-        ],
+    backgroundColor: context.appPalette.background,
+    body: TetoBrowseLoading(
+      title: 'Preparing your video',
+      message: 'Your media stays on this device or your own media server.',
+      actions: TetoRetryButton(
+        onPressed: onBack,
+        label: 'Go back',
+        icon: Icons.arrow_back_rounded,
+        autofocus: true,
       ),
+    ),
+  );
+}
+
+class _LibraryPlaybackPreparationError extends StatelessWidget {
+  const _LibraryPlaybackPreparationError({required this.onBack, this.onRetry});
+
+  final VoidCallback onBack;
+  final VoidCallback? onRetry;
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    backgroundColor: context.appPalette.background,
+    body: TetoBrowseError(
+      title: 'Private media could not be prepared safely.',
+      message: 'Check access to the file or media server, then retry.',
+      onRetry: onRetry,
+      onBack: onBack,
     ),
   );
 }
@@ -258,6 +265,7 @@ PlaybackLaunch libraryPlaybackLaunchForRequest(LibraryPlaybackRequest request) {
     playbackLease: request.playbackLease,
     providerId: request.sourceProviderId,
     providerName: request.sourceProviderName,
+    isDownloaded: request.downloadedAsset != null,
   );
   return PlaybackLaunch(
     stream: stream,

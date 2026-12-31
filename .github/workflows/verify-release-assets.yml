@@ -37,18 +37,23 @@ jobs:
         run: |
           set -euo pipefail
           case "${GITHUB_REPOSITORY}:${RELEASE_TAG}" in
-            LindersOSX/TetoTV-Beta:v2.*.*)
+            LindersOSX/TetoTV-Beta:v1.*.*|LindersOSX/TetoTV-Beta:v2.*.*)
+              [[ "${RELEASE_TAG}" =~ ^v[12]\.[0-9]+\.[0-9]+$ ]]
               echo "name=Beta" >> "${GITHUB_OUTPUT}"
               ;;
+            LindersOSX/TetoTV-Public:*)
+              if [[ ! "${RELEASE_TAG}" =~ ^v(1\.(0|[1-9][0-9]{0,4})|0\.[1-9][0-9]{0,4})$ ]] ||
+                 (( ${RELEASE_TAG#*.} > 65535 )); then
+                echo "Public requires a canonical v1.x or pre-launch v0.x tag."
+                exit 1
+              fi
+              echo "name=Public" >> "${GITHUB_OUTPUT}"
+              ;;
             *)
-              echo "Only the Beta channel is enabled for publication."
+              echo "This tag does not belong to the repository's release channel."
               exit 1
               ;;
           esac
-          if [[ ! "${RELEASE_TAG}" =~ ^v[12]\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Release tag is not canonical semantic version syntax."
-            exit 1
-          fi
 
       - name: Require trustworthy release tag
         shell: bash
@@ -130,6 +135,7 @@ jobs:
         run: sdkmanager "cmdline-tools;latest" "build-tools;36.0.0"
 
       - name: Download and verify complete release payload
+        id: payload
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -142,6 +148,18 @@ jobs:
           source_name="TetoTV-${RELEASE_TAG}-native-playback-sources.zip"
           checksums_name="SHA256SUMS"
           expected_title="TetoTV ${version} Beta - Android TV / Google TV / Fire TV"
+          app_source_name="TetoTV-${RELEASE_TAG}-source.zip"
+          windows_json_name="TetoTV-${RELEASE_TAG}-windows-x64-update.json"
+          build_code="$(awk '/^version:/ {split($2, parts, "+"); print parts[2]}' pubspec.yaml)"
+          if [[ ! "${build_code}" =~ ^[1-9][0-9]{0,8}$ ]]; then
+            echo "Invalid shared release build code."
+            exit 1
+          fi
+          windows_installer_name="TetoTV-${RELEASE_TAG}-build${build_code}-windows-x64-release-setup.exe"
+          public_args=()
+          if [[ "${CHANNEL}" == Public ]]; then
+            public_args=(-PublicVersion "${version}" -PublicBuildNumber "${build_code}")
+          fi
 
           release_json="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}")"
           if [[ "$(jq -r '.draft' <<<"${release_json}")" != "false" ]]; then
@@ -153,17 +171,40 @@ jobs:
             exit 1
           fi
           release_title="$(jq -r '.name // ""' <<<"${release_json}")"
+          combined_release=false
+          legacy_windows_metadata=false
+          if jq -e --arg name "${windows_json_name}" '.assets[] | select(.name == $name)' <<<"${release_json}" >/dev/null; then
+            legacy_windows_metadata=true
+          fi
+          if [[ "${legacy_windows_metadata}" == true ]] || jq -e --arg name "${windows_installer_name}" '.assets[] | select(.name == $name)' <<<"${release_json}" >/dev/null; then
+            combined_release=true
+            expected_title="TetoTV ${version} Beta - Android and Windows"
+          fi
+          if [[ "${CHANNEL}" == Public ]]; then
+            if [[ "${combined_release}" != true ]]; then
+              echo "Public releases require the Android and Windows asset set."
+              exit 1
+            fi
+            expected_title="TetoTV ${version} - Android and Windows"
+          fi
           if [[ "${release_title}" != "${expected_title}" ]]; then
             echo "Expected release title '${expected_title}', got '${release_title}'."
             exit 1
           fi
 
           mapfile -t actual_assets < <(jq -r '.assets[].name' <<<"${release_json}" | sort)
-          mapfile -t expected_assets < <(printf '%s\n' "${apk_name}" "${source_name}" "${checksums_name}" | sort)
-          if [[ "${#actual_assets[@]}" -ne 3 ]] || ! diff -u \
+          expected_assets=("${apk_name}" "${source_name}" "${checksums_name}")
+          if [[ "${combined_release}" == true ]]; then
+            expected_assets+=("${app_source_name}" "${windows_installer_name}")
+            if [[ "${legacy_windows_metadata}" == true ]]; then
+              expected_assets+=("${windows_json_name}")
+            fi
+          fi
+          mapfile -t expected_assets < <(printf '%s\n' "${expected_assets[@]}" | sort)
+          if [[ "${#actual_assets[@]}" -ne "${#expected_assets[@]}" ]] || ! diff -u \
               <(printf '%s\n' "${expected_assets[@]}") \
               <(printf '%s\n' "${actual_assets[@]}"); then
-            echo "Release must contain exactly the universal APK, native source ZIP, and SHA256SUMS."
+            echo "Release must contain the exact Android-only or combined Android/Windows asset set."
             exit 1
           fi
           if jq -e '.assets[] | select(.size <= 0)' <<<"${release_json}" >/dev/null; then
@@ -173,13 +214,26 @@ jobs:
 
           download_dir="${RUNNER_TEMP}/tetotv-release"
           mkdir -p "${download_dir}"
-          for asset_name in "${apk_name}" "${source_name}" "${checksums_name}"; do
+          for asset_name in "${expected_assets[@]}"; do
             gh release download "${RELEASE_TAG}" \
               --repo "${GITHUB_REPOSITORY}" \
               --pattern "${asset_name}" \
               --dir "${download_dir}"
             local_digest="$(sha256sum "${download_dir}/${asset_name}" | awk '{print $1}')"
             hosted_digest="$(jq -r --arg name "${asset_name}" '.assets[] | select(.name == $name) | .digest // ""' <<<"${release_json}")"
+            if [[ "${asset_name}" == "${windows_installer_name}" || "${asset_name}" == "${windows_json_name}" ]]; then
+              if [[ ! "${hosted_digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || \
+                 [[ "$(jq -r --arg name "${asset_name}" '.assets[] | select(.name == $name) | .state' <<<"${release_json}")" != uploaded ]]; then
+                echo "Windows update assets require an uploaded state and a GitHub SHA-256 digest."
+                exit 1
+              fi
+            fi
+            if [[ "${CHANNEL}" == Public ]] &&
+               { [[ ! "${hosted_digest}" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+                 [[ "$(jq -r --arg name "${asset_name}" '.assets[] | select(.name == $name) | .state' <<<"${release_json}")" != uploaded ]]; }; then
+              echo "Public assets require an uploaded state and GitHub SHA-256 digest."
+              exit 1
+            fi
             if [[ -n "${hosted_digest}" && "sha256:${local_digest}" != "${hosted_digest}" ]]; then
               echo "GitHub asset digest mismatch for ${asset_name}."
               exit 1
@@ -192,6 +246,14 @@ jobs:
             fi
           done
 
+          if [[ "${combined_release}" == true ]]; then
+            windows_args=(-InstallerPath "${download_dir}/${windows_installer_name}" -AppSourcePath "${download_dir}/${app_source_name}")
+            if [[ "${legacy_windows_metadata}" == true ]]; then
+              windows_args+=(-UpdateManifestPath "${download_dir}/${windows_json_name}")
+            fi
+            pwsh -File ./tool/release/verify_windows_release_payload.ps1 "${windows_args[@]}" "${public_args[@]}"
+          fi
+
           jq -r '.body // ""' <<<"${release_json}" > "${download_dir}/RELEASE_NOTES.md"
           sed -i 's/\r$//' "${download_dir}/RELEASE_NOTES.md"
           tag_commit="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
@@ -202,6 +264,10 @@ jobs:
           status_marker_count="$(grep -Eic '<!--[[:space:]]*tetotv-native-license-review-status:' "${download_dir}/RELEASE_NOTES.md" || true)"
           exact_unreviewed_status_count="$(grep -Fxc '<!-- tetotv-native-license-review-status: unreviewed-beta -->' "${download_dir}/RELEASE_NOTES.md" || true)"
           if [[ "${status_marker_count}" -gt 0 ]]; then
+            if [[ "${CHANNEL}" != Beta ]]; then
+              echo "Public requires independent native-license review; the Beta exception is not permitted."
+              exit 1
+            fi
             if [[ "${status_marker_count}" -ne 1 ]] || [[ "${exact_unreviewed_status_count}" -ne 1 ]]; then
               echo "Release notes contain an invalid or duplicate native-license review status."
               exit 1
@@ -328,7 +394,7 @@ jobs:
             -NativeSourcePath "${download_dir}/${source_name}" \
             -ChecksumsPath "${download_dir}/${checksums_name}" \
             -ReleaseNotesPath "${download_dir}/RELEASE_NOTES.md" \
-            "${evidence_arguments[@]}"
+            "${evidence_arguments[@]}" "${public_args[@]}"
 
           jq -n \
             --arg releaseTag "${RELEASE_TAG}" \
@@ -375,10 +441,52 @@ jobs:
               )
             }' > "${download_dir}/release-verification-predicate.json"
 
-          latest_tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name')"
-          if [[ "${latest_tag}" != "${RELEASE_TAG}" ]]; then
-            echo "${RELEASE_TAG} is not exposed through /releases/latest."
+          # Only the approved temporary legacy bridge may remain Latest.
+          # All preceding payload, signing, native-review and authority checks
+          # still run for this exact 1.x release before this exception.
+          expected_latest_tag="${RELEASE_TAG}"
+          bridge_marker_count="$(grep -Ec 'tetotv-retained-beta-bridge-latest' "${download_dir}/RELEASE_NOTES.md" || true)"
+          if [[ "${bridge_marker_count}" -gt 0 ]]; then
+            exact_bridge_count="$(grep -Fxc '<!-- tetotv-retained-beta-bridge-latest: v2.0.80 -->' "${download_dir}/RELEASE_NOTES.md" || true)"
+            build_code="$(awk '/^version:/ {split($2, parts, "+"); print parts[2]}' pubspec.yaml)"
+            if [[ "${CHANNEL}" != Beta || "${bridge_marker_count}" -ne 1 || "${exact_bridge_count}" -ne 1 ||
+                  ! "${RELEASE_TAG}" =~ ^v1\.[0-9]+\.[0-9]+$ ||
+                  ! "${build_code}" =~ ^[0-9]+$ ]] || (( build_code <= 410060 )); then
+              echo "Invalid temporary Beta bridge publication metadata."
+              exit 1
+            fi
+            if [[ "$(printf '%s\n' '1.0.81' "${version}" | sort -V | head -n 1)" != '1.0.81' ]]; then
+              echo "Retained bridge mode requires 1.0.81 or newer."
+              exit 1
+            fi
+            expected_latest_tag='v2.0.80'
+          fi
+          latest_json="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest")"
+          latest_tag="$(jq -r '.tag_name' <<<"${latest_json}")"
+          if [[ "${latest_tag}" != "${expected_latest_tag}" ]]; then
+            echo "Expected ${expected_latest_tag} through /releases/latest after publishing ${RELEASE_TAG}."
             exit 1
+          fi
+          if [[ "${expected_latest_tag}" != "${RELEASE_TAG}" ]]; then
+            latest_body="$(jq -r '.body // ""' <<<"${latest_json}")"
+            if [[ "$(jq -r '.draft' <<<"${latest_json}")" != 'false' ||
+                  "$(jq -r '.prerelease' <<<"${latest_json}")" != 'false' ||
+                  "$(grep -Ec 'tetotv-android-version-code' <<<"${latest_body}" || true)" -ne 1 ||
+                  "$(grep -Fxc '<!-- tetotv-android-version-code: 410060 -->' <<<"${latest_body}" || true)" -ne 1 ]]; then
+              echo "Retained bridge Latest must be the completed v2.0.80/410060 release."
+              exit 1
+            fi
+          fi
+
+          if [[ "${CHANNEL}" == Public ]]; then
+            {
+              echo 'public-subjects<<TETOTV_PUBLIC_SUBJECTS'
+              printf '%s\n' "${download_dir}/${windows_installer_name}" "${download_dir}/${app_source_name}"
+              if [[ "${legacy_windows_metadata}" == true ]]; then
+                printf '%s\n' "${download_dir}/${windows_json_name}"
+              fi
+              echo 'TETOTV_PUBLIC_SUBJECTS'
+            } >> "${GITHUB_OUTPUT}"
           fi
 
       - name: Attest the verified release payload
@@ -389,7 +497,8 @@ jobs:
             ${{ runner.temp }}/tetotv-release/TetoTV-${{ env.RELEASE_TAG }}-universal.apk
             ${{ runner.temp }}/tetotv-release/TetoTV-${{ env.RELEASE_TAG }}-native-playback-sources.zip
             ${{ runner.temp }}/tetotv-release/SHA256SUMS
-          predicate-type: https://github.com/LindersOSX/TetoTV-Beta/attestations/release-verification/v2
+            ${{ steps.payload.outputs.public-subjects }}
+          predicate-type: https://github.com/${{ github.repository }}/attestations/release-verification/v2
           predicate-path: ${{ runner.temp }}/tetotv-release/release-verification-predicate.json
 
       - name: Verify the emitted release attestation bundle
@@ -397,6 +506,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ATTESTATION_BUNDLE: ${{ steps.release-attestation.outputs.bundle-path }}
+          PUBLIC_SUBJECTS: ${{ steps.payload.outputs.public-subjects }}
           ATTESTATION_SOURCE_REF: ${{ github.event_name == 'release' && format('refs/tags/{0}', github.event.release.tag_name) || github.ref }}
         run: |
           set -euo pipefail
@@ -412,15 +522,20 @@ jobs:
             echo "GitHub did not provide a valid immutable-release attestation."
             exit 1
           fi
-          for artifact in \
+          subjects=(
             "${RUNNER_TEMP}/tetotv-release/TetoTV-${RELEASE_TAG}-universal.apk" \
             "${RUNNER_TEMP}/tetotv-release/TetoTV-${RELEASE_TAG}-native-playback-sources.zip" \
-            "${RUNNER_TEMP}/tetotv-release/SHA256SUMS"; do
+            "${RUNNER_TEMP}/tetotv-release/SHA256SUMS"
+          )
+          while IFS= read -r artifact; do
+            if [[ -n "${artifact}" ]]; then subjects+=("${artifact}"); fi
+          done <<< "${PUBLIC_SUBJECTS}"
+          for artifact in "${subjects[@]}"; do
             gh attestation verify "${artifact}" \
               --repo "${GITHUB_REPOSITORY}" \
               --bundle "${ATTESTATION_BUNDLE}" \
-              --predicate-type "https://github.com/LindersOSX/TetoTV-Beta/attestations/release-verification/v2" \
-              --signer-workflow "LindersOSX/TetoTV-Beta/.github/workflows/verify-release-assets.yml" \
+              --predicate-type "https://github.com/${GITHUB_REPOSITORY}/attestations/release-verification/v2" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/verify-release-assets.yml" \
               --source-digest "${GITHUB_SHA}" \
               --source-ref "${ATTESTATION_SOURCE_REF}" \
               --signer-digest "${GITHUB_SHA}" \

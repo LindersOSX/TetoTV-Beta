@@ -1,8 +1,10 @@
+import 'package:anime_tv/core/widgets/teto_dialog.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
 import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
 import 'package:anime_tv/features/manga/application/manga_preferences_controller.dart';
 import 'package:anime_tv/features/manga/application/manga_series_preferences_controller.dart';
 import 'package:flutter/material.dart';
@@ -36,7 +38,7 @@ class _MangaReaderSettingsSheetState
   }
 
   Future<void> _confirmReset() async {
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showTetoDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         scrollable: true,
@@ -109,6 +111,8 @@ class _MangaReaderSettingsSheetState
       ),
       child: Material(
         color: palette.surface,
+        shape: TetoBoxStyle.shape(palette),
+        clipBehavior: Clip.antiAlias,
         child: SafeArea(
           top: false,
           child: Column(
@@ -117,6 +121,19 @@ class _MangaReaderSettingsSheetState
                 padding: const EdgeInsets.fromLTRB(20, 16, 10, 14),
                 child: Row(
                   children: [
+                    Container(
+                      width: 44,
+                      height: 44,
+                      decoration: TetoBoxStyle.decoration(
+                        palette,
+                        color: palette.accent.withValues(alpha: .12),
+                      ),
+                      child: Icon(
+                        Icons.tune_rounded,
+                        color: palette.accentBright,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -183,6 +200,21 @@ class _MangaReaderSettingsSheetState
                                   : null,
                             ),
                             const Divider(height: 20),
+                            _SettingChoice<MangaReaderRotation>(
+                              id: 'rotation',
+                              label: context.tr('Phone rotation'),
+                              help: context.tr(
+                                'While reading only. Automatic follows your device. TVs and large screens keep system rotation.',
+                              ),
+                              value: prefs.rotation,
+                              values: MangaReaderRotation.values,
+                              name: (v) => switch (v) {
+                                MangaReaderRotation.automatic => 'Automatic',
+                                MangaReaderRotation.portrait => 'Portrait',
+                                MangaReaderRotation.landscape => 'Landscape',
+                              },
+                              onChanged: ready ? controller.setRotation : null,
+                            ),
                             _SettingChoice<MangaReadingMode>(
                               id: 'mode',
                               label: context.tr("Reading mode"),
@@ -262,6 +294,17 @@ class _MangaReaderSettingsSheetState
                             "Applies to all manga. Original images stay unchanged.",
                           ),
                           children: [
+                            _SettingSwitch(
+                              id: 'trim-borders',
+                              label: context.tr('Trim empty borders'),
+                              help: context.tr(
+                                'Enlarge artwork by removing plain outer borders. Turn off to see the original page.',
+                              ),
+                              value: prefs.trimBorders,
+                              onChanged: ready
+                                  ? controller.setTrimBorders
+                                  : null,
+                            ),
                             _SettingChoice<MangaReaderBackground>(
                               id: 'background',
                               label: context.tr("Background"),
@@ -662,36 +705,41 @@ class _SettingChoice<T> extends StatelessWidget {
           help: help,
           enabled: onChanged != null,
         );
-        final choice = DecoratedBox(
-          decoration: BoxDecoration(
-            color: context.appPalette.surface,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: context.appPalette.accent.withValues(alpha: .25),
+        final choice = _ReaderSettingFocus(
+          id: id,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: context.appPalette.surface,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: context.appPalette.accent.withValues(alpha: .25),
+              ),
             ),
-          ),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            child: DropdownButtonHideUnderline(
-              child: DropdownButton<T>(
-                key: ValueKey('manga-settings-$id'),
-                value: value,
-                isExpanded: true,
-                borderRadius: BorderRadius.circular(12),
-                dropdownColor: context.appPalette.surface,
-                focusColor: context.appPalette.focusRing.withValues(alpha: .24),
-                items: [
-                  for (final item in values)
-                    DropdownMenuItem(
-                      value: item,
-                      child: Text(context.tr(name(item))),
-                    ),
-                ],
-                onChanged: onChanged == null
-                    ? null
-                    : (item) {
-                        if (item != null) unawaited(onChanged!(item));
-                      },
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: DropdownButtonHideUnderline(
+                child: DropdownButton<T>(
+                  key: ValueKey('manga-settings-$id'),
+                  value: value,
+                  isExpanded: true,
+                  borderRadius: BorderRadius.circular(12),
+                  dropdownColor: context.appPalette.surface,
+                  focusColor: context.appPalette.focusRing.withValues(
+                    alpha: .24,
+                  ),
+                  items: [
+                    for (final item in values)
+                      DropdownMenuItem(
+                        value: item,
+                        child: Text(context.tr(name(item))),
+                      ),
+                  ],
+                  onChanged: onChanged == null
+                      ? null
+                      : (item) {
+                          if (item != null) unawaited(onChanged!(item));
+                        },
+                ),
               ),
             ),
           ),
@@ -760,17 +808,20 @@ class _SettingSlider extends StatelessWidget {
             ),
           ),
         ],
-        Slider(
-          key: ValueKey('manga-settings-$id'),
-          value: value.clamp(0, max),
-          min: 0,
-          max: max,
-          divisions: divisions,
-          label: valueLabel,
-          semanticFormatterCallback: (_) => '$label: $valueLabel',
-          onChanged: onChanged == null
-              ? null
-              : (value) => unawaited(onChanged!(value)),
+        _ReaderSettingFocus(
+          id: id,
+          child: Slider(
+            key: ValueKey('manga-settings-$id'),
+            value: value.clamp(0, max),
+            min: 0,
+            max: max,
+            divisions: divisions,
+            label: valueLabel,
+            semanticFormatterCallback: (_) => '$label: $valueLabel',
+            onChanged: onChanged == null
+                ? null
+                : (value) => unawaited(onChanged!(value)),
+          ),
         ),
       ],
     ),
@@ -793,13 +844,70 @@ class _SettingSwitch extends StatelessWidget {
   final Future<void> Function(bool)? onChanged;
 
   @override
-  Widget build(BuildContext context) => SwitchListTile.adaptive(
-    key: ValueKey('manga-settings-$id'),
-    contentPadding: const EdgeInsets.symmetric(vertical: 5),
-    title: _SettingLabel(label: label, help: help, enabled: onChanged != null),
-    value: value,
-    onChanged: onChanged == null
-        ? null
-        : (value) => unawaited(onChanged!(value)),
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: 8),
+    child: _ReaderSettingFocus(
+      id: id,
+      child: SwitchListTile.adaptive(
+        key: ValueKey('manga-settings-$id'),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 5),
+        shape: TetoBoxStyle.shape(context.appPalette),
+        tileColor: TetoBoxStyle.fill(context.appPalette),
+        title: _SettingLabel(
+          label: label,
+          help: help,
+          enabled: onChanged != null,
+        ),
+        value: value,
+        onChanged: onChanged == null
+            ? null
+            : (value) => unawaited(onChanged!(value)),
+      ),
+    ),
+  );
+}
+
+/// Only the active input paints a ring; selected values are not focus states.
+class _ReaderSettingFocus extends StatefulWidget {
+  const _ReaderSettingFocus({required this.id, required this.child});
+  final String id;
+  final Widget child;
+  @override
+  State<_ReaderSettingFocus> createState() => _ReaderSettingFocusState();
+}
+
+class _ReaderSettingFocusState extends State<_ReaderSettingFocus> {
+  bool _focused = false;
+  @override
+  Widget build(BuildContext context) => Focus(
+    canRequestFocus: false,
+    onFocusChange: (focused) {
+      setState(() => _focused = focused);
+      if (focused) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _focused) {
+            unawaited(
+              Scrollable.ensureVisible(
+                context,
+                alignment: .35,
+                duration: const Duration(milliseconds: 120),
+              ),
+            );
+          }
+        });
+      }
+    },
+    child: AnimatedContainer(
+      key: ValueKey('manga-settings-focus-${widget.id}'),
+      duration: const Duration(milliseconds: 120),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          width: 2,
+          color: _focused ? context.appPalette.focusRing : Colors.transparent,
+        ),
+      ),
+      child: widget.child,
+    ),
   );
 }

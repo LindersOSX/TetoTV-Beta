@@ -1,24 +1,87 @@
+import 'package:anime_tv/features/catalog/application/latest_releases_provider.dart';
+import 'package:anime_tv/features/catalog/domain/latest_release.dart';
 import 'package:anime_tv/app/app.dart';
 import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/core/layout/interface_scaling.dart';
 import 'package:anime_tv/core/storage/storage_providers.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:anime_tv/core/widgets/network_artwork.dart';
+import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/features/auth/domain/tracking_provider.dart';
 import 'package:anime_tv/features/catalog/application/catalog_providers.dart';
 import 'package:anime_tv/features/catalog/application/anime_title_logo_provider.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
 import 'package:anime_tv/features/home/presentation/home_screen.dart';
 import 'package:anime_tv/features/settings/application/setup_progress_controller.dart';
+import 'package:anime_tv/features/settings/presentation/setup_extensions_screen.dart';
 import 'package:anime_tv/features/tracking/application/tracking_home_provider.dart';
 import 'package:anime_tv/features/tracking/domain/tracking_repository.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 
 void main() {
+  for (final completed in [true, false]) {
+    testWidgets(
+      'Home resumes pending phone extension installation before normal startup: completed=$completed',
+      (tester) async {
+        FlutterSecureStorage.setMockInitialValues({
+          if (completed) initialSetupCompletedStorageKey: 'true',
+          phoneSetupExtensionsPendingStorageKey: 'true',
+        });
+        final router = GoRouter(
+          routes: [
+            GoRoute(path: '/', builder: (context, state) => const HomeScreen()),
+            GoRoute(
+              path: SetupExtensionsScreen.routePath,
+              builder: (context, state) =>
+                  const Scaffold(body: Text('RESUMED EXTENSION INSTALLATION')),
+            ),
+            GoRoute(
+              path: '/setup/start',
+              builder: (context, state) =>
+                  const Scaffold(body: Text('FRESH SETUP')),
+            ),
+          ],
+        );
+        addTearDown(router.dispose);
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              latestReleasesProvider.overrideWith(
+                (ref) async => LatestReleasePage(
+                  items: const [],
+                  hasNextPage: false,
+                  asOf: DateTime.utc(2026, 10, 22),
+                ),
+              ),
+              trendingAnimeProvider.overrideWith(
+                (ref) => const <AnimeSummary>[],
+              ),
+              seasonalAnimeProvider.overrideWith(
+                (ref) => const <AnimeSummary>[],
+              ),
+              trackingHomeProvider.overrideWith(
+                (ref) => const TrackingHomeData(
+                  watching: [],
+                  planToWatch: [],
+                  completed: [],
+                ),
+              ),
+            ],
+            child: MaterialApp.router(routerConfig: router),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('RESUMED EXTENSION INSTALLATION'), findsOneWidget);
+        expect(find.text('FRESH SETUP'), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
   test('uses denser canvases as the active TV resolution increases', () {
     expect(tvCanvasWidthForPhysicalPixels(1280), 960);
     expect(tvCanvasWidthForPhysicalPixels(1920), 960);
@@ -38,6 +101,13 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          latestReleasesProvider.overrideWith(
+            (_) async => LatestReleasePage(
+              items: const [],
+              hasNextPage: false,
+              asOf: DateTime.utc(2026, 10, 20),
+            ),
+          ),
           trendingAnimeProvider.overrideWith((_) => const <AnimeSummary>[]),
           seasonalAnimeProvider.overrideWith((_) => const <AnimeSummary>[]),
           trackingHomeProvider.overrideWith(
@@ -56,11 +126,9 @@ void main() {
     expect(find.byKey(const ValueKey('main-nav-wordmark')), findsOneWidget);
     expect(find.byType(Image), findsWidgets);
     expect(find.text('Continue watching'), findsOneWidget);
-    expect(find.text('Recently released'), findsOneWidget);
-    expect(
-      find.text('No recently released titles are available yet.'),
-      findsOneWidget,
-    );
+    expect(find.text('Latest releases'), findsOneWidget);
+    await tester.pump();
+    expect(find.text('No recent releases'), findsOneWidget);
     expect(find.text('Watch now'), findsOneWidget);
     expect(find.byKey(const ValueKey('main-nav-my-list')), findsOneWidget);
     expect(find.byKey(const ValueKey('main-nav-settings')), findsOneWidget);
@@ -80,6 +148,13 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          latestReleasesProvider.overrideWith(
+            (_) async => LatestReleasePage(
+              items: const [],
+              hasNextPage: false,
+              asOf: DateTime.utc(2026, 10, 20),
+            ),
+          ),
           trendingAnimeProvider.overrideWith((_) => const <AnimeSummary>[]),
           seasonalAnimeProvider.overrideWith((_) => const <AnimeSummary>[]),
           trackingHomeProvider.overrideWith(
@@ -100,7 +175,7 @@ void main() {
   });
 
   testWidgets(
-    'keeps an enabled reordered Recently released shelf visible on outage',
+    'keeps an enabled reordered Latest releases shelf visible on outage',
     (tester) async {
       FlutterSecureStorage.setMockInitialValues({
         initialSetupCompletedStorageKey: 'true',
@@ -116,6 +191,10 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
+            latestReleasesProvider.overrideWith(
+              (_) =>
+                  throw StateError('release catalog temporarily unavailable'),
+            ),
             trendingAnimeProvider.overrideWith((_) => const <AnimeSummary>[]),
             seasonalAnimeProvider.overrideWith(
               (_) => throw StateError('catalog temporarily unavailable'),
@@ -134,9 +213,9 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
 
-      expect(find.text('Recently released'), findsOneWidget);
+      expect(find.text('Latest releases'), findsOneWidget);
       expect(
-        find.text('Recently released titles are temporarily unavailable.'),
+        find.text('Latest releases are temporarily unavailable'),
         findsOneWidget,
       );
       expect(find.text('Trending now'), findsNothing);
@@ -159,6 +238,13 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          latestReleasesProvider.overrideWith(
+            (_) async => LatestReleasePage(
+              items: const [],
+              hasNextPage: false,
+              asOf: DateTime.utc(2026, 10, 20),
+            ),
+          ),
           trendingAnimeProvider.overrideWith((_) async {
             trendingLoads++;
             return const [];
@@ -180,20 +266,21 @@ void main() {
     );
     await tester.pump();
 
-    await tester.tap(find.byIcon(Icons.home_rounded));
+    await tester.tap(find.byKey(const ValueKey('main-nav-home')));
     await tester.pump(const Duration(milliseconds: 100));
     expect(
       FocusManager.instance.primaryFocus?.debugLabel,
-      'home.navigation.home',
+      isNot('home.navigation.home'),
+      reason: 'Selecting Home closes navigation and returns focus to content.',
     );
-    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.tap(find.byKey(const ValueKey('main-nav-home')));
     await tester.pumpAndSettle();
 
     expect(trendingLoads, greaterThan(1));
     expect(seasonalLoads, greaterThan(1));
   });
 
-  testWidgets('holding an unwatched Home shelf card opens status actions', (
+  testWidgets('holding an unwatched Home shelf card opens the shared editor', (
     tester,
   ) async {
     FlutterSecureStorage.setMockInitialValues({
@@ -221,6 +308,13 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          latestReleasesProvider.overrideWith(
+            (_) async => LatestReleasePage(
+              items: const [],
+              hasNextPage: false,
+              asOf: DateTime.utc(2026, 10, 20),
+            ),
+          ),
           animeTitleLogoProvider.overrideWith((_, _) async => null),
           trendingAnimeProvider.overrideWith((_) async => [hero, unwatched]),
           seasonalAnimeProvider.overrideWith((_) async => const []),
@@ -237,14 +331,27 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    await tester.ensureVisible(find.text('Unwatched trending title'));
+    final card = find
+        .ancestor(
+          of: find.text('Unwatched trending title'),
+          matching: find.byType(TvFocusable),
+        )
+        .first;
+    tester.widget<TvFocusable>(card).focusNode!.requestFocus();
     await tester.pumpAndSettle();
-    await tester.longPress(find.text('Unwatched trending title'));
+    await tester.ensureVisible(card);
+    await tester.pumpAndSettle();
+    await tester.longPress(card);
     await tester.pumpAndSettle();
 
-    expect(find.text('Planning'), findsOneWidget);
     expect(
-      find.text('Add or update this show on every connected anime tracker.'),
+      find.byKey(const ValueKey('anime-tracker-editor-surface')),
+      findsOneWidget,
+    );
+    expect(
+      find.text(
+        'Connect an anime tracker in Settings to edit status and score.',
+      ),
       findsOneWidget,
     );
   });
@@ -279,6 +386,13 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          latestReleasesProvider.overrideWith(
+            (_) async => LatestReleasePage(
+              items: const [],
+              hasNextPage: false,
+              asOf: DateTime.utc(2026, 10, 20),
+            ),
+          ),
           animeTitleLogoProvider.overrideWith((_, _) async => null),
           trendingAnimeProvider.overrideWith((_) async => [first, second]),
           seasonalAnimeProvider.overrideWith((_) async => const []),
@@ -330,6 +444,13 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          latestReleasesProvider.overrideWith(
+            (_) async => LatestReleasePage(
+              items: const [],
+              hasNextPage: false,
+              asOf: DateTime.utc(2026, 10, 20),
+            ),
+          ),
           animeTitleLogoProvider.overrideWith((_, _) async => null),
           trendingAnimeProvider.overrideWith((_) async => const [hero]),
           seasonalAnimeProvider.overrideWith((_) async => const []),
@@ -388,6 +509,13 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          latestReleasesProvider.overrideWith(
+            (_) async => LatestReleasePage(
+              items: const [],
+              hasNextPage: false,
+              asOf: DateTime.utc(2026, 10, 20),
+            ),
+          ),
           animeTitleLogoProvider.overrideWith((_, _) async => null),
           trendingAnimeProvider.overrideWith(
             (_) async => const [hero, short, long],
@@ -493,6 +621,13 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
+            latestReleasesProvider.overrideWith(
+              (_) async => LatestReleasePage(
+                items: const [],
+                hasNextPage: false,
+                asOf: DateTime.utc(2026, 10, 20),
+              ),
+            ),
             trendingAnimeProvider.overrideWith((_) async => const []),
             seasonalAnimeProvider.overrideWith((_) async => const []),
             trackingHomeProvider.overrideWith(
@@ -541,7 +676,7 @@ void main() {
     },
   );
 
-  testWidgets('fresh TV installs choose a language then can defer setup', (
+  testWidgets('fresh TV installs choose a language then enter device setup', (
     tester,
   ) async {
     FlutterSecureStorage.setMockInitialValues({});
@@ -554,6 +689,13 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          latestReleasesProvider.overrideWith(
+            (_) async => LatestReleasePage(
+              items: const [],
+              hasNextPage: false,
+              asOf: DateTime.utc(2026, 10, 20),
+            ),
+          ),
           isTelevisionProvider.overrideWithValue(true),
           trendingAnimeProvider.overrideWith((_) => const <AnimeSummary>[]),
           seasonalAnimeProvider.overrideWith((_) => const <AnimeSummary>[]),
@@ -575,6 +717,11 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('choose-language-en')));
     await tester.pumpAndSettle();
 
+    expect(find.text('Before you start'), findsOneWidget);
+    expect(find.text('How would you like to set up TetoTV?'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('before-start-continue')));
+    await tester.pumpAndSettle();
+
     expect(find.text('How would you like to set up TetoTV?'), findsOneWidget);
     expect(find.text('Setup on device'), findsOneWidget);
     expect(find.text('Setup on another device'), findsOneWidget);
@@ -591,12 +738,11 @@ void main() {
     await tester.tap(find.text('Setup on device'));
     await tester.pumpAndSettle();
     expect(find.text('Set up TetoTV'), findsOneWidget);
-    expect(find.text('Set up later'), findsOneWidget);
+    expect(find.byKey(const ValueKey('setup-method-back')), findsOneWidget);
     expect(tester.takeException(), isNull);
-    await tester.tap(find.text('Set up later'));
+    await tester.tap(find.byKey(const ValueKey('setup-method-back')));
     await tester.pumpAndSettle();
     expect(find.text('Set up TetoTV'), findsNothing);
-    expect(find.byKey(const ValueKey('main-nav-wordmark')), findsOneWidget);
-    expect(find.byType(Image), findsWidgets);
+    expect(find.text('How would you like to set up TetoTV?'), findsOneWidget);
   });
 }

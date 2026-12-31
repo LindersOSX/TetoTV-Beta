@@ -52,6 +52,7 @@ class InterfaceScaleViewport extends StatelessWidget {
     required this.mediaQuery,
     required this.scale,
     required this.child,
+    this.stableViewport = false,
     super.key,
   });
 
@@ -59,10 +60,13 @@ class InterfaceScaleViewport extends StatelessWidget {
   final double scale;
   final Widget child;
 
+  /// Retain route/player state when desktop zoom crosses 100 percent.
+  final bool stableViewport;
+
   @override
   Widget build(BuildContext context) {
     final safeScale = scale.isFinite && scale > 0 ? scale : 1.0;
-    if ((safeScale - 1).abs() < .001) {
+    if (!stableViewport && (safeScale - 1).abs() < .001) {
       return MediaQuery(data: mediaQuery, child: child);
     }
 

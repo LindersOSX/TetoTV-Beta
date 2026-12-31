@@ -2,6 +2,7 @@
 // dependencies stay private.
 // ignore_for_file: prefer_initializing_formals
 
+import 'package:anime_tv/features/player/application/playback_compatibility_feedback.dart';
 import 'dart:async';
 
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
@@ -132,7 +133,18 @@ final nextEpisodePreparationControllerProvider =
         readDebridToken: ref.watch(debridTokenServiceProvider).accessToken,
         readSettings: () => ref.read(settingsPreferencesProvider),
         readDeviceProfile: AndroidTvBridge.instance.getDeviceProfile,
-        readFailureCounts: TetoTvDatabase.instance.failureCounts,
+        readFailureCounts: (deviceKey) async => {
+          ...await TetoTvDatabase.instance.failureCounts(deviceKey),
+          ...await ref
+              .read(playbackCompatibilityFeedbackProvider)
+              .failureCounts(
+                deviceKey,
+                ref.read(settingsPreferencesProvider).preferredPlayer ==
+                        PreferredPlayer.media3
+                    ? 'media3'
+                    : 'mpv',
+              ),
+        },
         prepareDownloadedEpisode:
             ({required episode, required requestedAudio}) async {
               final asset = await downloadedEpisodes.completedEpisode(
@@ -675,6 +687,7 @@ class NextEpisodePreparationController {
       details,
       episodeNumber,
       absoluteSeasonOffset: request.currentLaunch.episode.absoluteSeasonOffset,
+      publicProviderIds: request.currentLaunch.episode.publicProviderIds,
     );
     final preferredAudio = preferredAudioPreferenceForRelease(
       release: request.currentLaunch.selectedRelease,
@@ -685,6 +698,11 @@ class NextEpisodePreparationController {
     );
     final preferredAudioLanguage = preferredPlaybackAudioLanguage(
       globalPreference: preferredAudio,
+      globalLanguage: settings.preferredAudioLanguage,
+      seriesLanguage: request.seriesPreferences.audioLanguage,
+      seriesPreferenceSet: request.seriesPreferences.audioPreferenceSet,
+    );
+    final torrentLanguage = preferredTorrentAudioLanguage(
       globalLanguage: settings.preferredAudioLanguage,
       seriesLanguage: request.seriesPreferences.audioLanguage,
       seriesPreferenceSet: request.seriesPreferences.audioPreferenceSet,
@@ -778,16 +796,27 @@ class NextEpisodePreparationController {
       return const NextEpisodePreparationOutcome();
     }
     final rankedReleases = _rankReleases(
-      discovery.releases,
+      discovery.releases.where(
+        (release) =>
+            !assessReleaseCandidateEpisodeIdentity(episode, release).isMismatch,
+      ),
       current: request.currentLaunch.selectedRelease,
       settings: settings,
       seriesPreferences: request.seriesPreferences,
       preferredAudio: preferredAudio,
+      preferredAudioLanguage: torrentLanguage,
       device: device,
       failureCounts: failureCounts,
     );
     final rankedWebStreams = _rankWebStreams(
-      discovery.webStreams,
+      discovery.webStreams.where(
+        (stream) => !assessEpisodeCandidate(
+          episode: episode,
+          label: stream.title,
+          identity: stream.episodeIdentity,
+          fileNameHint: stream.episodeFileNameHint,
+        ).isMismatch,
+      ),
       current: request.currentLaunch,
       settings: settings,
       seriesPreferences: request.seriesPreferences,
@@ -814,57 +843,64 @@ class NextEpisodePreparationController {
         clock: _clock,
       );
 
-      for (final quality in settings.effectiveAutoPickQualityPriority) {
-        final targetHeight = quality.targetHeight;
-        if (targetHeight == null) continue;
-        final qualityReleases = audioReleases
-            .where((release) => releaseQualityHeight(release) == targetHeight)
-            .toList(growable: false);
-        final qualityWebStreams = audioWebStreams
-            .where((stream) => webStreamQualityHeight(stream) == targetHeight)
-            .toList(growable: false);
+      for (final languagePool in preferredAudioLanguagePools(
+        releases: audioReleases,
+        webStreams: audioWebStreams,
+        preferredAudio: preferredAudio,
+        preferredAudioLanguage: torrentLanguage,
+      )) {
+        for (final quality in settings.effectiveAutoPickQualityPriority) {
+          final targetHeight = quality.targetHeight;
+          if (targetHeight == null) continue;
+          final qualityReleases = languagePool.releases
+              .where((release) => releaseQualityHeight(release) == targetHeight)
+              .toList(growable: false);
+          final qualityWebStreams = languagePool.webStreams
+              .where((stream) => webStreamQualityHeight(stream) == targetHeight)
+              .toList(growable: false);
 
-        for (final source in settings.effectiveAutoPickSourcePriority) {
-          if (attemptBudget.exhausted) {
-            return const NextEpisodePreparationOutcome();
-          }
-          final launch = switch (source) {
-            AutoPickSourcePriority.debrid => await _prepareDebrid(
-              episode: episode,
-              service: debridService,
-              candidates: qualityReleases,
-              allReleaseCandidates: qualityReleases,
-              webAlternatives: qualityWebStreams,
-              requestedAudio: request.currentLaunch.requestedAudio,
-              slot: slot,
-              attemptBudget: attemptBudget,
-            ),
-            AutoPickSourcePriority.web => await _prepareWeb(
-              episode: episode,
-              candidates: qualityWebStreams,
-              releaseAlternatives: qualityReleases,
-              allWebCandidates: qualityWebStreams,
-              requestedAudio: request.currentLaunch.requestedAudio,
-              slot: slot,
-              attemptBudget: attemptBudget,
-            ),
-            // Private-library playback uses a LibraryPlaybackRequest rather
-            // than a network PlaybackLaunch. The episode resolver performs
-            // the same exact-match verification before it auto-opens media.
-            AutoPickSourcePriority.yourMedia => null,
-          };
-          if (launch != null) {
-            return NextEpisodePreparationOutcome(
-              prepared: PreparedNextEpisode(
-                launch: launch,
-                fillerDecision: fillerDecision,
-                fallbackDebridService: debridService,
-                preparedAt: _clock(),
+          for (final source in settings.effectiveAutoPickSourcePriority) {
+            if (attemptBudget.exhausted) {
+              return const NextEpisodePreparationOutcome();
+            }
+            final launch = switch (source) {
+              AutoPickSourcePriority.debrid => await _prepareDebrid(
+                episode: episode,
+                service: debridService,
+                candidates: qualityReleases,
+                allReleaseCandidates: qualityReleases,
+                webAlternatives: qualityWebStreams,
+                requestedAudio: request.currentLaunch.requestedAudio,
+                slot: slot,
+                attemptBudget: attemptBudget,
               ),
-            );
-          }
-          if (_disposed || slot.cancelled) {
-            return const NextEpisodePreparationOutcome();
+              AutoPickSourcePriority.web => await _prepareWeb(
+                episode: episode,
+                candidates: qualityWebStreams,
+                releaseAlternatives: qualityReleases,
+                allWebCandidates: qualityWebStreams,
+                requestedAudio: request.currentLaunch.requestedAudio,
+                slot: slot,
+                attemptBudget: attemptBudget,
+              ),
+              // Private-library playback uses a LibraryPlaybackRequest rather
+              // than a network PlaybackLaunch. The episode resolver performs
+              // the same exact-match verification before it auto-opens media.
+              AutoPickSourcePriority.yourMedia => null,
+            };
+            if (launch != null) {
+              return NextEpisodePreparationOutcome(
+                prepared: PreparedNextEpisode(
+                  launch: launch,
+                  fillerDecision: fillerDecision,
+                  fallbackDebridService: debridService,
+                  preparedAt: _clock(),
+                ),
+              );
+            }
+            if (_disposed || slot.cancelled) {
+              return const NextEpisodePreparationOutcome();
+            }
           }
         }
       }
@@ -872,6 +908,7 @@ class NextEpisodePreparationController {
     }
 
     bool strictRelease(ReleaseCandidate release) =>
+        releasePlaybackFailureCount(release, failureCounts) == 0 &&
         automaticReleaseMatchesFilters(
           release,
           language: preferredAudio.name,
@@ -885,18 +922,6 @@ class NextEpisodePreparationController {
       language: preferredAudio.name,
       quality: request.seriesPreferences.preferredQuality,
     );
-    final strictReleases = releases
-        .where(strictRelease)
-        .toList(growable: false);
-    final fallbackReleases = releases
-        .where((release) => !strictRelease(release))
-        .toList(growable: false);
-    final strictWebStreams = webStreams
-        .where(strictWeb)
-        .toList(growable: false);
-    final fallbackWebStreams = webStreams
-        .where((stream) => !strictWeb(stream))
-        .toList(growable: false);
 
     final preferredQualityHeight = releaseQualityHeight(
       request.currentLaunch.selectedRelease,
@@ -916,8 +941,10 @@ class NextEpisodePreparationController {
                   (release) => automaticPlaybackSafetyScore(
                     release,
                     device: device,
-                    previousFailures:
-                        failureCounts[release.infoHash.toLowerCase()] ?? 0,
+                    previousFailures: releasePlaybackFailureCount(
+                      release,
+                      failureCounts,
+                    ),
                   ),
                 )
                 .reduce((left, right) => left < right ? left : right);
@@ -927,8 +954,10 @@ class NextEpisodePreparationController {
               automaticPlaybackSafetyScore(
                     release,
                     device: device,
-                    previousFailures:
-                        failureCounts[release.infoHash.toLowerCase()] ?? 0,
+                    previousFailures: releasePlaybackFailureCount(
+                      release,
+                      failureCounts,
+                    ),
                   ) ==
                   minimumSafety)
             release.infoHash.toLowerCase(),
@@ -982,8 +1011,21 @@ class NextEpisodePreparationController {
     // quality. Provider/source and source-class affinity are applied inside
     // those pools and can never make an unsafe release win.
     for (final pool in [
-      ...qualityPools(strictReleases, strictWebStreams),
-      ...qualityPools(fallbackReleases, fallbackWebStreams),
+      for (final languagePool in preferredAudioLanguagePools(
+        releases: releases,
+        webStreams: webStreams,
+        preferredAudio: preferredAudio,
+        preferredAudioLanguage: torrentLanguage,
+      )) ...[
+        ...qualityPools(
+          languagePool.releases.where(strictRelease).toList(),
+          languagePool.webStreams.where(strictWeb).toList(),
+        ),
+        ...qualityPools(
+          languagePool.releases.where((r) => !strictRelease(r)).toList(),
+          languagePool.webStreams.where((s) => !strictWeb(s)).toList(),
+        ),
+      ],
     ]) {
       if (pool.releases.isEmpty && pool.webStreams.isEmpty) continue;
       final launch = await _prepareCandidatePool(
@@ -995,7 +1037,7 @@ class NextEpisodePreparationController {
         allReleases: releases,
         allWebStreams: webStreams,
         preferredAudio: preferredAudio,
-        preferredAudioLanguage: preferredAudioLanguage,
+        preferredAudioLanguage: torrentLanguage,
         sourcePriority: settings.streamSourcePriority,
         device: device,
         failureCounts: failureCounts,
@@ -1060,8 +1102,21 @@ class NextEpisodePreparationController {
                 (candidate) => automaticPlaybackSafetyScore(
                   candidate,
                   device: device,
-                  previousFailures:
-                      failureCounts[candidate.infoHash.toLowerCase()] ?? 0,
+                  previousFailures: releasePlaybackFailureCount(
+                    candidate,
+                    failureCounts,
+                  ),
+                ),
+              )
+              .reduce((left, right) => left < right ? left : right);
+    final minimumDebridAudio = releases.isEmpty
+        ? 0
+        : releases
+              .map(
+                (release) => releaseAudioPreferenceRank(
+                  release,
+                  preferredAudio,
+                  preferredLanguage: preferredAudioLanguage,
                 ),
               )
               .reduce((left, right) => left < right ? left : right);
@@ -1074,12 +1129,18 @@ class NextEpisodePreparationController {
                     automaticPlaybackSafetyScore(
                           candidate,
                           device: device,
-                          previousFailures:
-                              failureCounts[candidate.infoHash.toLowerCase()] ??
-                              0,
+                          previousFailures: releasePlaybackFailureCount(
+                            candidate,
+                            failureCounts,
+                          ),
                         ) ==
                         minimumDebridSafety &&
-                    releaseAudioPreferenceRank(candidate, preferredAudio) == 0,
+                    releaseAudioPreferenceRank(
+                          candidate,
+                          preferredAudio,
+                          preferredLanguage: preferredAudioLanguage,
+                        ) ==
+                        minimumDebridAudio,
               )
               .take(1)
               .toList(growable: false)
@@ -1135,10 +1196,12 @@ class NextEpisodePreparationController {
             StreamSourceClass.debrid => releaseAudioPreferenceRank(
               remainingReleases.first,
               preferredAudio,
+              preferredLanguage: preferredAudioLanguage,
             ),
             StreamSourceClass.web => webStreamAudioPreferenceRank(
               remainingWebStreams.first,
               preferredAudio,
+              preferredLanguage: preferredAudioLanguage,
             ),
           };
           return compareStreamSourceClasses(
@@ -1341,11 +1404,8 @@ class NextEpisodePreparationController {
           playbackLease: validated.session,
           providerId: candidate.providerId,
           providerName: '${candidate.providerName} web stream',
-          providerEpisodeIdentity: ProviderEpisodeIdentity.fromFields(
-            episodeNumber: candidate.matchedEpisodeNumber,
-            seasonNumber: candidate.matchedSeasonNumber,
-            seriesTitle: candidate.matchedSeriesTitle,
-          ),
+          providerEpisodeIdentity: candidate.episodeIdentity,
+          episodeFileNameHint: candidate.episodeFileNameHint,
         );
         verifyPlaybackEpisodeIdentity(
           episode: episode,
@@ -1505,6 +1565,7 @@ class _PreparationSlot {
 
   bool matchesSettings(SettingsPreferences otherSettings) =>
       settings.preferredAudio == otherSettings.preferredAudio &&
+      settings.preferredAudioLanguage == otherSettings.preferredAudioLanguage &&
       settings.debridProvider == otherSettings.debridProvider &&
       settings.debridStreamsEnabled == otherSettings.debridStreamsEnabled &&
       settings.webStreamsEnabled == otherSettings.webStreamsEnabled &&
@@ -1543,6 +1604,10 @@ class _PreparationSlot {
           other.seriesPreferences.subtitleEnabled &&
       request.seriesPreferences.subtitlePreferenceSet ==
           other.seriesPreferences.subtitlePreferenceSet &&
+      request.seriesPreferences.subtitleTrackPreference ==
+          other.seriesPreferences.subtitleTrackPreference &&
+      request.seriesPreferences.captionScope ==
+          other.seriesPreferences.captionScope &&
       request.seriesPreferences.preferredStreamLanguage ==
           other.seriesPreferences.preferredStreamLanguage &&
       request.seriesPreferences.preferredQuality ==
@@ -1619,6 +1684,7 @@ EpisodeReference _episodeReference(
   AnimeSummary details,
   int episode, {
   int? absoluteSeasonOffset,
+  Map<String, String> publicProviderIds = const {},
 }) {
   final alternatives = <String?>{
     details.titleEnglish,
@@ -1640,6 +1706,7 @@ EpisodeReference _episodeReference(
     format: details.format,
     episodeCount: details.episodes,
     absoluteSeasonOffset: absoluteSeasonOffset,
+    publicProviderIds: publicProviderIds,
     isAdult: details.isAdult,
     coverImageUrl: details.coverImageUrl,
     autoPlay: true,
@@ -1652,6 +1719,7 @@ List<ReleaseCandidate> _rankReleases(
   required SettingsPreferences settings,
   required SeriesPlaybackPreferences seriesPreferences,
   required PlaybackAudioPreference preferredAudio,
+  required String preferredAudioLanguage,
   required TvDeviceProfile device,
   required Map<String, int> failureCounts,
 }) {
@@ -1663,6 +1731,7 @@ List<ReleaseCandidate> _rankReleases(
     hdr: seriesPreferences.preferredHdrMode,
     allowBatch: seriesPreferences.allowBatchStreams,
     preferredAudio: preferredAudio,
+    preferredAudioLanguage: preferredAudioLanguage,
     rankingPreference: settings.debridStreamSort,
     device: device,
     failureCounts: failureCounts,
@@ -1746,11 +1815,8 @@ PlaybackStreamOption _optionForWebStream(WebStreamResult result) {
           .toList(growable: false),
       providerId: result.providerId,
       providerName: '${result.providerName} web stream',
-      providerEpisodeIdentity: ProviderEpisodeIdentity.fromFields(
-        episodeNumber: result.matchedEpisodeNumber,
-        seasonNumber: result.matchedSeasonNumber,
-        seriesTitle: result.matchedSeriesTitle,
-      ),
+      providerEpisodeIdentity: result.episodeIdentity,
+      episodeFileNameHint: result.episodeFileNameHint,
     ),
     release: release,
   );

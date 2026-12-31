@@ -238,6 +238,29 @@ void main() {
     },
   );
 
+  test(
+    'scaled desktop viewport distinguishes layout and window coordinates',
+    () {
+      final recorder = UiDiagnosticContext();
+      recorder.recordViewport(
+        width: 1600,
+        height: 855.8333333333333,
+        physicalWidth: 3840,
+        physicalHeight: 2054,
+        pixelRatio: 1.5,
+        layoutPixelRatio: 2.4,
+        textScale: 1,
+      );
+      final viewport = _current(recorder)['viewport']! as Map;
+      expect(viewport['width'], 1600);
+      expect(viewport['pixel_ratio'], 1.5);
+      expect(viewport['layout_pixel_ratio'], 2.4);
+      expect(viewport['window_width'], 2560);
+      expect(viewport['window_height'], closeTo(1369.3, .1));
+      expect(viewport['focus_coordinate_space'], 'window_logical');
+    },
+  );
+
   test('crash summary always obeys character, line and per-line budgets', () {
     final recorder = UiDiagnosticContext();
     recorder.configure(
@@ -347,6 +370,40 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('scaled focus bounds use one window coordinate space', (
+    tester,
+  ) async {
+    final recorder = UiDiagnosticContext();
+    final routes = _Routes('/manga');
+    final focus = FocusNode(debugLabel: 'manga.section.library');
+    addTearDown(routes.dispose);
+    addTearDown(focus.dispose);
+    await tester.pumpWidget(
+      _app(
+        recorder,
+        routes,
+        Align(
+          alignment: Alignment.topLeft,
+          child: Transform.scale(
+            scale: 1.5,
+            alignment: Alignment.topLeft,
+            child: Focus(
+              focusNode: focus,
+              autofocus: true,
+              child: const SizedBox(width: 100, height: 50),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final rect = (_current(recorder)['focus']! as Map)['rect'] as List;
+    expect(rect[2], 150);
+    expect(rect[3], 75);
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('printable keyboard characters never become navigation events', (
     tester,

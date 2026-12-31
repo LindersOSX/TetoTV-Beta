@@ -79,9 +79,10 @@ class TorBoxStreamResolver implements StreamResolver {
       final file = selectTorBoxEpisodeFile(
         torrent.files,
         episode.episode,
-        requestedSeason: catalogSeasonNumber(episode),
+        requestedSeason: torrentCandidateRequestedSeason(episode, release),
         requestedAbsoluteEpisode: absoluteEpisodeNumber(episode),
         requestedSpecial: episodeReferenceIsSpecial(episode),
+        requestedMovie: episodeReferenceIsMovie(episode),
         containerLabel: release.releaseName,
         requireNumberingSchemeEvidence:
             episodeReferenceHasUnresolvedSequelNumbering(episode),
@@ -124,6 +125,7 @@ TorBoxFile selectTorBoxEpisodeFile(
   int? requestedSeason,
   int? requestedAbsoluteEpisode,
   bool requestedSpecial = false,
+  bool requestedMovie = false,
   String? containerLabel,
   bool requireNumberingSchemeEvidence = false,
   int? preferredFileIndex,
@@ -140,6 +142,7 @@ TorBoxFile selectTorBoxEpisodeFile(
     requestedSeason: requestedSeason,
     requestedAbsoluteEpisode: requestedAbsoluteEpisode,
     requestedSpecial: requestedSpecial,
+    requestedMovie: requestedMovie,
     containerLabel: containerLabel,
     requireNumberingSchemeEvidence: requireNumberingSchemeEvidence,
     preferredFileIndex: preferredFileIndex,

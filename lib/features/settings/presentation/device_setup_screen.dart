@@ -1,9 +1,13 @@
 import 'package:anime_tv/core/localization/teto_localizations.dart';
+import 'package:anime_tv/core/widgets/teto_browse_status.dart';
 import 'dart:async';
 
 import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/platform/platform_capabilities.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
+import 'package:anime_tv/core/theme/teto_ui_tokens.dart';
+import 'package:anime_tv/core/widgets/teto_page_header.dart';
 import 'package:anime_tv/features/settings/application/device_setup_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -26,8 +30,24 @@ class _DeviceSetupScreenState extends ConsumerState<DeviceSetupScreen> {
   }
 
   Future<void> _finish() async {
-    await ref.read(deviceSetupProvider.notifier).markCompleted();
-    if (mounted && context.canPop()) context.pop();
+    try {
+      await ref.read(deviceSetupProvider.notifier).markCompleted();
+      if (mounted &&
+          ref.read(deviceSetupProvider).previouslyCompleted &&
+          context.canPop()) {
+        context.pop();
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: LocalizedText(
+              'Could not save recommendation. Please try again.',
+            ),
+          ),
+        );
+      }
+    }
   }
 
   @override
@@ -40,43 +60,20 @@ class _DeviceSetupScreenState extends ConsumerState<DeviceSetupScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              children: [
-                _CalibrationButton(
-                  icon: Icons.arrow_back_rounded,
-                  label: 'Back',
-                  autofocus: true,
-                  onPressed: context.pop,
-                ),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      LocalizedText(
-                        'Device calibration',
-                        style: Theme.of(context).textTheme.headlineSmall,
-                      ),
-                      LocalizedText(
-                        'TetoTV scans Android’s decoders, display, audio output, and subtitle engine.',
-                        style: TextStyle(color: context.appPalette.mutedText),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
+            TetoPageHeader(
+              title: 'Device calibration',
+              subtitle: PlatformCapabilities.windows
+                  ? 'TetoTV checks Windows GPU decoders, the current display, audio output, and subtitle engine.'
+                  : 'TetoTV scans Android’s decoders, display, audio output, and subtitle engine.',
+              autofocusBack: true,
+              onBack: context.pop,
             ),
-            const SizedBox(height: 18),
+            const SizedBox(height: TetoUiSpace.section),
             Expanded(
               child: state.loading
-                  ? Center(
-                      child: CircularProgressIndicator(
-                        color: context.appPalette.accentBright,
-                      ),
-                    )
+                  ? const TetoBrowseLoading(title: 'Checking your device')
                   : state.error != null
                   ? _CalibrationError(
-                      message: state.error!,
                       onRetry: () =>
                           ref.read(deviceSetupProvider.notifier).scan(),
                     )
@@ -91,15 +88,18 @@ class _DeviceSetupScreenState extends ConsumerState<DeviceSetupScreen> {
                 _CalibrationButton(
                   icon: Icons.refresh_rounded,
                   label: 'Scan again',
-                  onPressed: () =>
-                      ref.read(deviceSetupProvider.notifier).scan(),
+                  onPressed: state.loading
+                      ? null
+                      : () => ref.read(deviceSetupProvider.notifier).scan(),
                 ),
                 const SizedBox(width: 10),
                 _CalibrationButton(
                   icon: Icons.check_rounded,
                   label: 'Save recommendation',
                   primary: true,
-                  onPressed: state.report == null ? null : _finish,
+                  onPressed: state.loading || state.report?.canSave != true
+                      ? null
+                      : _finish,
                 ),
               ],
             ),
@@ -139,11 +139,11 @@ class _CalibrationReportView extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     LocalizedText(
-                      '${report.profile.manufacturer} ${report.profile.model}',
+                      report.profile.displayName,
                       style: Theme.of(context).textTheme.titleLarge,
                     ),
                     LocalizedText(
-                      'Android ${report.profile.sdk} • ${report.profile.abis.join(', ')}',
+                      report.profile.systemDescription,
                       style: TextStyle(color: context.appPalette.mutedText),
                     ),
                   ],
@@ -176,6 +176,13 @@ class _CalibrationReportView extends StatelessWidget {
           },
         ),
         const SizedBox(height: 12),
+        if (report.profile.isWindows) ...[
+          LocalizedText(
+            'These are driver-reported capabilities, not a playback test. Audio results do not confirm passthrough.',
+            style: TextStyle(color: context.appPalette.mutedText, fontSize: 12),
+          ),
+          const SizedBox(height: 12),
+        ],
         Container(
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
@@ -219,7 +226,7 @@ class _CapabilityCard extends StatelessWidget {
       color: context.appPalette.surface,
       borderRadius: BorderRadius.circular(10),
       border: Border.all(
-        color: check.supported
+        color: check.verified && check.supported
             ? const Color(0xFF2F8D63).withValues(alpha: .7)
             : Colors.white.withValues(alpha: .08),
       ),
@@ -228,10 +235,10 @@ class _CapabilityCard extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Icon(
-          check.supported
+          check.verified && check.supported
               ? Icons.check_circle_rounded
               : Icons.info_outline_rounded,
-          color: check.supported
+          color: check.verified && check.supported
               ? const Color(0xFF5FE0A2)
               : context.appPalette.mutedText,
         ),
@@ -263,30 +270,15 @@ class _CapabilityCard extends StatelessWidget {
 }
 
 class _CalibrationError extends StatelessWidget {
-  const _CalibrationError({required this.message, required this.onRetry});
+  const _CalibrationError({required this.onRetry});
 
-  final String message;
   final VoidCallback onRetry;
 
   @override
-  Widget build(BuildContext context) => Center(
-    child: Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(
-          Icons.error_outline_rounded,
-          color: context.appPalette.accentBright,
-        ),
-        const SizedBox(height: 10),
-        LocalizedText(message, textAlign: TextAlign.center),
-        const SizedBox(height: 12),
-        _CalibrationButton(
-          icon: Icons.refresh_rounded,
-          label: 'Try again',
-          onPressed: onRetry,
-        ),
-      ],
-    ),
+  Widget build(BuildContext context) => TetoBrowseError(
+    title: 'Device check failed',
+    message: 'TetoTV could not complete this device check. Retry, or go back.',
+    onRetry: onRetry,
   );
 }
 
@@ -296,14 +288,12 @@ class _CalibrationButton extends StatelessWidget {
     required this.label,
     required this.onPressed,
     this.primary = false,
-    this.autofocus = false,
   });
 
   final IconData icon;
   final String label;
   final VoidCallback? onPressed;
   final bool primary;
-  final bool autofocus;
 
   @override
   Widget build(BuildContext context) => IgnorePointer(
@@ -311,7 +301,7 @@ class _CalibrationButton extends StatelessWidget {
     child: Opacity(
       opacity: onPressed == null ? .45 : 1,
       child: TvFocusable(
-        autofocus: autofocus,
+        enabled: onPressed != null,
         onPressed: onPressed ?? () {},
         borderRadius: BorderRadius.circular(8),
         child: Container(

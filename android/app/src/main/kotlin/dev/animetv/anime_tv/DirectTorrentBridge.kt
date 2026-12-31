@@ -5,6 +5,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.StatFs
 import android.system.Os
 import android.system.OsConstants
 import io.flutter.plugin.common.MethodCall
@@ -28,7 +29,11 @@ object DirectTorrentBridge {
         result: MethodChannel.Result,
     ): Boolean = when (call.method) {
         "getDirectTorrentCapability" -> {
-            result.success(capability())
+            val appContext = context.applicationContext
+            worker.execute {
+                val values = runCatching { capability(appContext) }.getOrElse { capability() }
+                mainHandler.post { result.success(values) }
+            }
             true
         }
         "startDirectTorrent" -> {
@@ -50,7 +55,7 @@ object DirectTorrentBridge {
         else -> false
     }
 
-    private fun capability(): Map<String, Any> {
+    private fun capability(context: Context? = null): Map<String, Any> {
         val supportedAbi = supportsDirectTorrentRuntime(
             processIs64Bit = Process.is64Bit(),
             supportedAbis = Build.SUPPORTED_ABIS.toList(),
@@ -58,13 +63,24 @@ object DirectTorrentBridge {
                 Os.sysconf(OsConstants._SC_PAGESIZE)
             }.getOrDefault(-1L),
         )
-        return mapOf(
+        val result = mutableMapOf<String, Any>(
             "supported" to supportedAbi,
             "engine" to if (supportedAbi) "libtorrent4j" else "unavailable",
             "maximumFileBytes" to DIRECT_TORRENT_MAX_FILE_BYTES,
             "temporaryStorage" to true,
             "supportsSeeking" to true,
         )
+        if (supportedAbi && context != null) {
+            runCatching { StatFs(context.cacheDir.absolutePath).availableBytes }.getOrNull()?.let {
+                val bounded = DirectTorrentCacheNative.available
+                result["availableBytes"] = it
+                result["reservedBytes"] =
+                    if (bounded) DirectTorrentBufferPolicy.RESERVE_BYTES else DIRECT_TORRENT_MIN_FREE_RESERVE_BYTES
+                result["minimumBufferBytes"] =
+                    if (bounded) DirectTorrentBufferPolicy.MIN_CACHE_BYTES else 0L
+            }
+        }
+        return result
     }
 
     private fun start(
@@ -187,7 +203,12 @@ object DirectTorrentBridge {
                     }
                 }
                 stopServiceIfIdle(context)
-                mainHandler.post { result.error(error.code, error.message, null) }
+                val details = if (error.code == "DIRECT_TORRENT_STORAGE_LOW") mapOf(
+                    "availableBytes" to error.availableBytes,
+                    "requiredBytes" to error.requiredBytes,
+                    "boundedBuffer" to error.boundedBuffer,
+                ) else null
+                mainHandler.post { result.error(error.code, error.message, details) }
             } catch (_: Throwable) {
                 synchronized(lock) {
                     if (active === manager) {

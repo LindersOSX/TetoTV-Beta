@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "runtimeRevision": "aniyomi-39e9a749-tetotv-subset-2",
+  "runtimeRevision": "aniyomi-39e9a749-tetotv-subset-13",
   "retrievedOn": "2026-09-09",
   "upstream": {
     "repository": "https://github.com/aniyomiorg/aniyomi",
@@ -281,12 +281,58 @@
   "supportedApiVersions": {
     "anime": [
       "14",
-      "16"
+      "16",
+      "17"
     ],
     "manga": [
       "1.4",
-      "1.5"
+      "1.5",
+      "1.6"
     ]
+  },
+  "api17ContractReview": {
+    "repository": "https://github.com/aniyomiorg/extensions-lib",
+    "tag": "v17",
+    "commit": "971ce96e76202bb35432fe71f92553e3ae40d01d",
+    "reviewedOn": "2026-10-07",
+    "scope": "Base AnimeSource catalogue methods, SAnimeEpisodeUpdate and SAnimeSeasonUpdate contracts; legacy implementations retained. Compile-only stubs are not packaged as implementations.",
+    "catalogSchema": "index/index.proto; bounded TetoTV-authored wire decoder, existing JSON resource validation and no delegated fetches."
+  },
+  "mangaApi16ContractReview": {
+    "repository": "https://github.com/keiyoushi/extensions-lib",
+    "commit": "42255ee5fa96d9425697b7c143587483207308d1",
+    "license": "Apache-2.0 (full license retained as LICENSE-ANIYOMI)",
+    "reviewedOn": "2026-10-07",
+    "contracts": {
+      "Source.kt": "66816e9c1f5757ff797825d0562677fa05821c09",
+      "SourceFactory.kt": "6a5b06b97a821dd5f319eb3cced3d60296d25c9a",
+      "CatalogueSource.kt": "07d6b40d6a5a4d868b3f5441d875d12b80a272b3",
+      "SMangaUpdate.kt": "2a6ef4656f5a6003c4c8048676941b9b713b21f7",
+      "SManga.kt": "34214a43797f8146ef3563a8db53ec0435acbfc3",
+      "SChapter.kt": "05cd1a2a0ecf2c02f6bd54ea41f2a82bbec39262"
+    },
+    "scope": "Base Source catalogue methods, combined manga updates, native-only bounded manga/chapter memo, HttpSource home URL and related-manga defaults. Legacy Rx bridges retained; compile-only stub implementations are not packaged.",
+    "keiSourceAdapter": {
+      "repository": "https://github.com/keiyoushi/extensions-source",
+      "commit": "63ac848765afc2ac2eb8d4f8f1d65203b2f13022",
+      "upstreamPath": "core/src/main/kotlin/keiyoushi/source/KeiSource.kt",
+      "upstreamGitBlobSha1": "d7df3a4ff516a17e4371e7c6f3830eb25f2d91e4",
+      "localPath": "android/aniyomi-compat/src/main/kotlin/keiyoushi/source/KeiSource.kt",
+      "license": "Apache-2.0",
+      "adaptations": "Exact parent-owned class only. Source subclasses, Generated factories and other helpers remain APK-owned. Broker-only client, invocation-local bounded filters, dynamic headers via an open host property instead of reflected Lazy replacement, no background jobs, files, native compression or WebView. Provider compatibility remains capability-limited."
+    }
+  },
+  "optimizedMangaClientContractReview": {
+    "reviewedOn": "2026-10-07",
+    "okHttpRepository": "https://github.com/square/okhttp",
+    "okHttpCommit": "61423f472da24e0ccc42b6a2c0863fb27932fea5",
+    "license": "Apache-2.0; full terms retained in assets/legal/aniyomi/OKHTTP_LICENSE.txt",
+    "contracts": [
+      "okhttp-brotli/src/main/kotlin/okhttp3/brotli/Brotli.kt",
+      "okhttp-brotli/src/main/kotlin/okhttp3/brotli/BrotliInterceptor.kt",
+      "okhttp-zstd/src/main/kotlin/okhttp3/zstd/Zstd.kt"
+    ],
+    "adaptations": "TetoTV name-compatible socket-free default client interceptors permit independently shrunk KeiSource builders to initialize. OkHttp Brotli/Zstd ABI adapters support construction only and explicitly deny decoding; no native decoder dependency is added. Isolated requests carry identity encoding while the trusted broker negotiates compression and returns bounded decoded bodies. Plain API 1.6 title searches pass empty advanced filters, avoiding APK-owned disk-cache and GlobalScope filter fetching. The actual provider remains isolated APK code; no real Context, filesystem access, authentication or challenge-solving capability is granted."
   },
   "unsupported": [
     "networkInterceptors",

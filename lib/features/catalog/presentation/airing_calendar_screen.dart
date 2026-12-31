@@ -1,14 +1,18 @@
 import 'package:anime_tv/core/localization/teto_localizations.dart';
+import 'package:anime_tv/core/widgets/teto_browse_status.dart';
 import 'dart:async';
 
 import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/widgets/teto_back_button.dart';
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/core/tv/tv_shelf_focus.dart';
 import 'package:anime_tv/core/widgets/network_artwork.dart';
 import 'package:anime_tv/core/widgets/teto_top_level_shell.dart';
 import 'package:anime_tv/features/catalog/application/catalog_providers.dart';
+import 'package:anime_tv/features/catalog/application/calendar_tracking_provider.dart';
+import 'package:anime_tv/features/tracking/application/my_list_controller.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
 import 'package:anime_tv/features/home/presentation/main_navigation_bar.dart';
 import 'package:anime_tv/features/settings/application/display_preferences_controller.dart';
@@ -42,6 +46,8 @@ class _AiringCalendarScreenState extends ConsumerState<AiringCalendarScreen> {
     repeatInterval: const Duration(milliseconds: 92),
   );
   final _dayShelves = <DateTime, TvShelfFocusController>{};
+  final _dayRows = <DateTime, GlobalKey>{};
+  final _scheduleScroll = ScrollController();
 
   TvShelfFocusController _shelfFor(DateTime day, int entryCount) {
     final shelf = _dayShelves.putIfAbsent(
@@ -60,6 +66,7 @@ class _AiringCalendarScreenState extends ConsumerState<AiringCalendarScreen> {
     _refreshFocus.dispose();
     _headerGate.reset();
     _verticalGate.reset();
+    _scheduleScroll.dispose();
     for (final shelf in _dayShelves.values) {
       shelf.dispose();
     }
@@ -69,8 +76,9 @@ class _AiringCalendarScreenState extends ConsumerState<AiringCalendarScreen> {
   void _focusEntry(
     List<MapEntry<DateTime, List<AiringScheduleEntry>>> groups,
     int row,
-    int requestedIndex,
-  ) {
+    int requestedIndex, {
+    bool towardStart = false,
+  }) {
     if (row < 0 || row >= groups.length) return;
     final group = groups[row];
     final shelf = _shelfFor(group.key, group.value.length);
@@ -84,12 +92,31 @@ class _AiringCalendarScreenState extends ConsumerState<AiringCalendarScreen> {
     )) {
       return;
     }
-    final target = shelf.focusNodeAt(index).context;
+    // Reveal the whole day row in the vertical viewport, independently of
+    // the shelf's asynchronous horizontal reveal/selected-column restoration.
+    final target = _dayRows[group.key]?.currentContext;
     if (target != null) {
+      if (_scheduleScroll.hasClients) {
+        // A quick change of direction cancels the previous reveal even if
+        // this row is already visible at the current animation position.
+        _scheduleScroll.jumpTo(_scheduleScroll.position.pixels);
+        if (row == 0) {
+          unawaited(
+            _scheduleScroll.animateTo(
+              0,
+              duration: const Duration(milliseconds: 165),
+              curve: Curves.easeOutCubic,
+            ),
+          );
+          return;
+        }
+      }
       unawaited(
         Scrollable.ensureVisible(
           target,
-          alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+          alignmentPolicy: towardStart
+              ? ScrollPositionAlignmentPolicy.keepVisibleAtStart
+              : ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
           duration: const Duration(milliseconds: 165),
           curve: Curves.easeOutCubic,
         ),
@@ -195,14 +222,14 @@ class _AiringCalendarScreenState extends ConsumerState<AiringCalendarScreen> {
       return KeyEventResult.handled;
     }
     if (nextRow >= groups.length) return KeyEventResult.handled;
-    _focusEntry(groups, nextRow, focusIndex);
+    _focusEntry(groups, nextRow, focusIndex, towardStart: direction < 0);
     return KeyEventResult.handled;
   }
 
   @override
   Widget build(BuildContext context) {
     final schedule = ref.watch(airingWeekProvider);
-    final tracking = ref.watch(trackingHomeProvider);
+    final tracking = ref.watch(calendarTrackingProvider);
     final titlePreference = ref.watch(titleLanguagePreferenceProvider);
     final preferences = ref.watch(settingsPreferencesProvider);
     var groups = <MapEntry<DateTime, List<AiringScheduleEntry>>>[];
@@ -248,7 +275,7 @@ class _AiringCalendarScreenState extends ConsumerState<AiringCalendarScreen> {
               return Row(
                 children: [
                   if (preferences.interfaceMode == InterfaceMode.phone) ...[
-                    TvFocusable(
+                    TetoBackButton(
                       focusNode: _backFocus,
                       onKeyEvent: (_, event) => _handleHeaderKey(
                         event,
@@ -257,15 +284,6 @@ class _AiringCalendarScreenState extends ConsumerState<AiringCalendarScreen> {
                         groups: groups,
                       ),
                       onPressed: () => _returnToPreviousOrHome(context),
-                      borderRadius: BorderRadius.circular(9),
-                      focusScale: 1.02,
-                      child: const Padding(
-                        padding: EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 9,
-                        ),
-                        child: Icon(Icons.arrow_back_rounded),
-                      ),
                     ),
                     const SizedBox(width: 14),
                   ],
@@ -300,7 +318,7 @@ class _AiringCalendarScreenState extends ConsumerState<AiringCalendarScreen> {
                     ),
                     onPressed: () {
                       ref.invalidate(airingWeekProvider);
-                      ref.invalidate(trackingHomeProvider);
+                      ref.invalidate(trackingListProvider);
                     },
                     borderRadius: BorderRadius.circular(9),
                     focusScale: 1.02,
@@ -342,311 +360,330 @@ class _AiringCalendarScreenState extends ConsumerState<AiringCalendarScreen> {
           const SizedBox(height: 16),
           Expanded(
             child: schedule.when(
-              loading: () => Center(
-                child: CircularProgressIndicator(
-                  color: context.appPalette.accentBright,
-                ),
-              ),
-              error: (error, _) => Center(
-                child: Text(
-                  context.tr("Could not load schedule: {value1}", {
-                    'value1': error,
-                  }),
-                ),
+              loading: () => const TetoBrowseLoading(title: 'Loading schedule'),
+              error: (_, _) => TetoBrowseError(
+                title: 'Could not load schedule',
+                message: 'The catalog could not be reached. Please try again.',
+                onRetry: () => ref.invalidate(airingWeekProvider),
+                autofocus: false,
               ),
               data: (entries) {
                 if (tracking.isLoading) {
-                  return Center(
-                    child: CircularProgressIndicator(
-                      color: context.appPalette.accentBright,
-                    ),
-                  );
+                  return const TetoBrowseLoading(title: 'Loading your list');
                 }
                 if (tracking.hasError) {
-                  return Center(
-                    child: Text(
-                      context.tr(
-                        "Your tracker calendar could not be loaded. Check the tracker connection in Settings, then select Refresh.",
-                      ),
-                      textAlign: TextAlign.center,
-                      style: TextStyle(color: context.appPalette.mutedText),
-                    ),
+                  return TetoBrowseError(
+                    title: 'Could not load your calendar',
+                    message:
+                        'Your tracker calendar could not be loaded. Check the tracker connection in Settings, then select Refresh.',
+                    onRetry: () => ref.invalidate(trackingListProvider),
+                    autofocus: false,
                   );
                 }
                 if (groups.isEmpty) {
-                  return Center(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 540),
-                      child: Text(
-                        context.tr(
-                          "No followed shows are airing this week. Add a show to Watching or Planning on a connected tracker, then refresh your list.",
-                        ),
-                        textAlign: TextAlign.center,
-                        style: TextStyle(color: context.appPalette.mutedText),
-                      ),
-                    ),
+                  return const TetoBrowseStatus(
+                    icon: Icons.calendar_today_rounded,
+                    title: 'No episodes this week',
+                    message:
+                        'No followed shows are airing this week. Add a show to Watching or Planning on a connected tracker, then refresh your list.',
                   );
                 }
-                return ListView(
+                // A week has only a few day shelves. Keep their vertical
+                // anchors mounted so Up can always reach an earlier day;
+                // artwork/cards within each horizontal shelf remain lazy.
+                return SingleChildScrollView(
                   key: const ValueKey('calendar-schedule'),
+                  controller: _scheduleScroll,
                   padding: const EdgeInsets.fromLTRB(2, 4, 2, 28),
-                  children: [
-                    for (var row = 0; row < groups.length; row++) ...[
-                      Builder(
-                        builder: (context) {
-                          final group = groups[row];
-                          return Text(
-                            TetoLocalizations.of(
-                              context,
-                            ).weekdayDate(group.key),
-                            style: TextStyle(
-                              color: context.appPalette.accentBright,
-                              fontSize: 14,
-                              letterSpacing: .35,
-                              fontWeight: FontWeight.w900,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      for (var row = 0; row < groups.length; row++)
+                        Column(
+                          key: _dayRows.putIfAbsent(
+                            groups[row].key,
+                            GlobalKey.new,
+                          ),
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Builder(
+                              builder: (context) {
+                                final group = groups[row];
+                                return Text(
+                                  TetoLocalizations.of(
+                                    context,
+                                  ).weekdayDate(group.key),
+                                  style: TextStyle(
+                                    color: context.appPalette.accentBright,
+                                    fontSize: 14,
+                                    letterSpacing: .35,
+                                    fontWeight: FontWeight.w900,
+                                  ),
+                                );
+                              },
                             ),
-                          );
-                        },
-                      ),
-                      const SizedBox(height: 8),
-                      Builder(
-                        builder: (context) {
-                          final group = groups[row];
-                          final shelf = _shelfFor(
-                            group.key,
-                            group.value.length,
-                          );
-                          return SizedBox(
-                            height: 116,
-                            child: ListView.separated(
-                              controller: shelf.scrollController,
-                              scrollDirection: Axis.horizontal,
-                              clipBehavior: Clip.none,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 3,
-                                vertical: 3,
-                              ),
-                              itemCount: group.value.length,
-                              separatorBuilder: (_, _) =>
-                                  const SizedBox(width: _cardSpacing),
-                              itemBuilder: (context, index) {
-                                final entry = group.value[index];
-                                final mainIndex = index * 2;
-                                final reminderIndex = mainIndex + 1;
-                                final time = TimeOfDay.fromDateTime(
-                                  entry.airingAt.toLocal(),
-                                ).format(context);
+                            const SizedBox(height: 8),
+                            Builder(
+                              builder: (context) {
+                                final group = groups[row];
+                                final shelf = _shelfFor(
+                                  group.key,
+                                  group.value.length,
+                                );
                                 return SizedBox(
-                                  width: _cardWidth,
-                                  child: DecoratedBox(
-                                    decoration: BoxDecoration(
-                                      color: context.appPalette.surface
-                                          .withValues(alpha: .94),
-                                      borderRadius: BorderRadius.circular(10),
-                                      border: Border.all(
-                                        color: context.appPalette.primaryText
-                                            .withValues(alpha: .1),
-                                      ),
+                                  height: 116,
+                                  child: ListView.separated(
+                                    controller: shelf.scrollController,
+                                    scrollDirection: Axis.horizontal,
+                                    clipBehavior: Clip.none,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 3,
+                                      vertical: 3,
                                     ),
-                                    child: Row(
-                                      children: [
-                                        Expanded(
-                                          child: TvFocusable(
-                                            focusNode: shelf.focusNodeAt(
-                                              mainIndex,
+                                    itemCount: group.value.length,
+                                    separatorBuilder: (_, _) =>
+                                        const SizedBox(width: _cardSpacing),
+                                    itemBuilder: (context, index) {
+                                      final entry = group.value[index];
+                                      final mainIndex = index * 2;
+                                      final reminderIndex = mainIndex + 1;
+                                      final time = TimeOfDay.fromDateTime(
+                                        entry.airingAt.toLocal(),
+                                      ).format(context);
+                                      return SizedBox(
+                                        width: _cardWidth,
+                                        child: DecoratedBox(
+                                          decoration: BoxDecoration(
+                                            color: context.appPalette.surface
+                                                .withValues(alpha: .94),
+                                            borderRadius: BorderRadius.circular(
+                                              10,
                                             ),
-                                            onFocusChanged: (focused) {
-                                              if (focused) {
-                                                shelf.rememberIndex(mainIndex);
-                                              }
-                                            },
-                                            onKeyEvent: (_, event) =>
-                                                _handleEntryKey(
-                                                  event,
-                                                  row: row,
-                                                  focusIndex: mainIndex,
-                                                  groups: groups,
-                                                  layout: layout,
-                                                ),
-                                            onPressed: () => context.push(
-                                              '/anime/${entry.anime.id}',
+                                            border: Border.all(
+                                              color: context
+                                                  .appPalette
+                                                  .primaryText
+                                                  .withValues(alpha: .1),
                                             ),
-                                            borderRadius:
-                                                const BorderRadius.only(
-                                                  topLeft: Radius.circular(10),
-                                                  bottomLeft: Radius.circular(
-                                                    10,
+                                          ),
+                                          child: Row(
+                                            children: [
+                                              Expanded(
+                                                child: TvFocusable(
+                                                  focusNode: shelf.focusNodeAt(
+                                                    mainIndex,
                                                   ),
-                                                ),
-                                            focusScale: 1.018,
-                                            child: Row(
-                                              children: [
-                                                SizedBox(
-                                                  width: 72,
-                                                  child: ClipRRect(
-                                                    borderRadius:
-                                                        const BorderRadius.only(
-                                                          topLeft:
-                                                              Radius.circular(
-                                                                9,
-                                                              ),
-                                                          bottomLeft:
-                                                              Radius.circular(
-                                                                9,
-                                                              ),
-                                                        ),
-                                                    child: NetworkArtwork(
-                                                      url: entry
-                                                          .anime
-                                                          .coverImageUrl,
-                                                      cacheWidth: 160,
-                                                    ),
+                                                  onFocusChanged: (focused) {
+                                                    if (focused) {
+                                                      shelf.rememberIndex(
+                                                        mainIndex,
+                                                      );
+                                                    }
+                                                  },
+                                                  onKeyEvent: (_, event) =>
+                                                      _handleEntryKey(
+                                                        event,
+                                                        row: row,
+                                                        focusIndex: mainIndex,
+                                                        groups: groups,
+                                                        layout: layout,
+                                                      ),
+                                                  onPressed: () => context.push(
+                                                    '/anime/${entry.anime.id}',
                                                   ),
-                                                ),
-                                                const SizedBox(width: 10),
-                                                Expanded(
-                                                  child: Column(
-                                                    mainAxisAlignment:
-                                                        MainAxisAlignment
-                                                            .center,
-                                                    crossAxisAlignment:
-                                                        CrossAxisAlignment
-                                                            .start,
+                                                  borderRadius:
+                                                      const BorderRadius.only(
+                                                        topLeft:
+                                                            Radius.circular(10),
+                                                        bottomLeft:
+                                                            Radius.circular(10),
+                                                      ),
+                                                  focusScale: 1.018,
+                                                  child: Row(
                                                     children: [
-                                                      Text(
-                                                        entry.anime
-                                                            .displayTitle(
-                                                              titlePreference,
-                                                            ),
-                                                        maxLines: 2,
-                                                        overflow: TextOverflow
-                                                            .ellipsis,
-                                                        style: const TextStyle(
-                                                          fontWeight:
-                                                              FontWeight.w800,
+                                                      SizedBox(
+                                                        width: 72,
+                                                        child: ClipRRect(
+                                                          borderRadius:
+                                                              const BorderRadius.only(
+                                                                topLeft:
+                                                                    Radius.circular(
+                                                                      9,
+                                                                    ),
+                                                                bottomLeft:
+                                                                    Radius.circular(
+                                                                      9,
+                                                                    ),
+                                                              ),
+                                                          child: NetworkArtwork(
+                                                            url: entry
+                                                                .anime
+                                                                .coverImageUrl,
+                                                            cacheWidth: 160,
+                                                          ),
                                                         ),
                                                       ),
-                                                      const SizedBox(height: 6),
-                                                      Text(
-                                                        context.tr(
-                                                          "{value1} • Episode {value2}",
-                                                          {
-                                                            'value1': time,
-                                                            'value2':
-                                                                entry.episode,
-                                                          },
-                                                        ),
-                                                        style: TextStyle(
-                                                          color: context
-                                                              .appPalette
-                                                              .accentBright,
-                                                          fontSize: 10.5,
-                                                          fontWeight:
-                                                              FontWeight.w800,
+                                                      const SizedBox(width: 10),
+                                                      Expanded(
+                                                        child: Column(
+                                                          mainAxisAlignment:
+                                                              MainAxisAlignment
+                                                                  .center,
+                                                          crossAxisAlignment:
+                                                              CrossAxisAlignment
+                                                                  .start,
+                                                          children: [
+                                                            Text(
+                                                              entry.anime
+                                                                  .displayTitle(
+                                                                    titlePreference,
+                                                                  ),
+                                                              maxLines: 2,
+                                                              overflow:
+                                                                  TextOverflow
+                                                                      .ellipsis,
+                                                              style: const TextStyle(
+                                                                fontWeight:
+                                                                    FontWeight
+                                                                        .w800,
+                                                              ),
+                                                            ),
+                                                            const SizedBox(
+                                                              height: 6,
+                                                            ),
+                                                            Text(
+                                                              context.tr(
+                                                                "{value1} • Episode {value2}",
+                                                                {
+                                                                  'value1':
+                                                                      time,
+                                                                  'value2': entry
+                                                                      .episode,
+                                                                },
+                                                              ),
+                                                              style: TextStyle(
+                                                                color: context
+                                                                    .appPalette
+                                                                    .accentBright,
+                                                                fontSize: 10.5,
+                                                                fontWeight:
+                                                                    FontWeight
+                                                                        .w800,
+                                                              ),
+                                                            ),
+                                                          ],
                                                         ),
                                                       ),
                                                     ],
                                                   ),
                                                 ),
-                                              ],
-                                            ),
-                                          ),
-                                        ),
-                                        SizedBox(
-                                          width: 42,
-                                          child: TvFocusable(
-                                            focusNode: shelf.focusNodeAt(
-                                              reminderIndex,
-                                            ),
-                                            onFocusChanged: (focused) {
-                                              if (focused) {
-                                                shelf.rememberIndex(
-                                                  reminderIndex,
-                                                );
-                                              }
-                                            },
-                                            onKeyEvent: (_, event) =>
-                                                _handleEntryKey(
-                                                  event,
-                                                  row: row,
-                                                  focusIndex: reminderIndex,
-                                                  groups: groups,
-                                                  layout: layout,
-                                                ),
-                                            onPressed: () async {
-                                              final saved =
-                                                  await AndroidTvBridge.instance
-                                                      .scheduleReminder(
-                                                        mediaId: entry.anime.id,
-                                                        episode: entry.episode,
-                                                        title: entry.anime
-                                                            .displayTitle(
-                                                              titlePreference,
-                                                            ),
-                                                        airingAt:
-                                                            entry.airingAt,
+                                              ),
+                                              SizedBox(
+                                                width: 42,
+                                                child: TvFocusable(
+                                                  focusNode: shelf.focusNodeAt(
+                                                    reminderIndex,
+                                                  ),
+                                                  onFocusChanged: (focused) {
+                                                    if (focused) {
+                                                      shelf.rememberIndex(
+                                                        reminderIndex,
                                                       );
-                                              if (!context.mounted) return;
-                                              ScaffoldMessenger.of(
-                                                context,
-                                              ).showSnackBar(
-                                                SnackBar(
-                                                  content: Text(
-                                                    saved
-                                                        ? context.tr(
-                                                            "Reminder set for 10 minutes before airtime.",
-                                                          )
-                                                        : context.tr(
-                                                            "This airing is too soon for a reminder.",
-                                                          ),
-                                                  ),
-                                                ),
-                                              );
-                                            },
-                                            borderRadius:
-                                                const BorderRadius.only(
-                                                  topRight: Radius.circular(10),
-                                                  bottomRight: Radius.circular(
-                                                    10,
-                                                  ),
-                                                ),
-                                            focusScale: 1.018,
-                                            child: DecoratedBox(
-                                              decoration: BoxDecoration(
-                                                border: Border(
-                                                  left: BorderSide(
-                                                    color: context
-                                                        .appPalette
-                                                        .primaryText
-                                                        .withValues(alpha: .08),
+                                                    }
+                                                  },
+                                                  onKeyEvent: (_, event) =>
+                                                      _handleEntryKey(
+                                                        event,
+                                                        row: row,
+                                                        focusIndex:
+                                                            reminderIndex,
+                                                        groups: groups,
+                                                        layout: layout,
+                                                      ),
+                                                  onPressed: () async {
+                                                    final saved =
+                                                        await AndroidTvBridge
+                                                            .instance
+                                                            .scheduleReminder(
+                                                              mediaId: entry
+                                                                  .anime
+                                                                  .id,
+                                                              episode:
+                                                                  entry.episode,
+                                                              title: entry.anime
+                                                                  .displayTitle(
+                                                                    titlePreference,
+                                                                  ),
+                                                              airingAt: entry
+                                                                  .airingAt,
+                                                            );
+                                                    if (!context.mounted) {
+                                                      return;
+                                                    }
+                                                    ScaffoldMessenger.of(
+                                                      context,
+                                                    ).showSnackBar(
+                                                      SnackBar(
+                                                        content: Text(
+                                                          saved
+                                                              ? context.tr(
+                                                                  "Reminder set for 10 minutes before airtime.",
+                                                                )
+                                                              : context.tr(
+                                                                  "This airing is too soon for a reminder.",
+                                                                ),
+                                                        ),
+                                                      ),
+                                                    );
+                                                  },
+                                                  borderRadius:
+                                                      const BorderRadius.only(
+                                                        topRight:
+                                                            Radius.circular(10),
+                                                        bottomRight:
+                                                            Radius.circular(10),
+                                                      ),
+                                                  focusScale: 1.018,
+                                                  child: DecoratedBox(
+                                                    decoration: BoxDecoration(
+                                                      border: Border(
+                                                        left: BorderSide(
+                                                          color: context
+                                                              .appPalette
+                                                              .primaryText
+                                                              .withValues(
+                                                                alpha: .08,
+                                                              ),
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    child: Center(
+                                                      child: Icon(
+                                                        Icons
+                                                            .notifications_active_outlined,
+                                                        size: 19,
+                                                        color: context
+                                                            .appPalette
+                                                            .accentBright,
+                                                      ),
+                                                    ),
                                                   ),
                                                 ),
                                               ),
-                                              child: Center(
-                                                child: Icon(
-                                                  Icons
-                                                      .notifications_active_outlined,
-                                                  size: 19,
-                                                  color: context
-                                                      .appPalette
-                                                      .accentBright,
-                                                ),
-                                              ),
-                                            ),
+                                            ],
                                           ),
                                         ),
-                                      ],
-                                    ),
+                                      );
+                                    },
                                   ),
                                 );
                               },
                             ),
-                          );
-                        },
-                      ),
-                      const SizedBox(height: 16),
+                            const SizedBox(height: 16),
+                          ],
+                        ),
                     ],
-                  ],
+                  ),
                 );
               },
             ),

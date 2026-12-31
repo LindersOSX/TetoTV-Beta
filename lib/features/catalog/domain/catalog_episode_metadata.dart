@@ -9,6 +9,10 @@ class CatalogEpisodeMetadata {
     this.thumbnailUrl,
     this.synopsis,
     this.durationMinutes,
+    this.tvdbShowId,
+    this.tvdbSeasonNumber,
+    this.tvdbEpisodeNumber,
+    this.absoluteEpisodeNumber,
   });
 
   final int episode;
@@ -16,4 +20,11 @@ class CatalogEpisodeMetadata {
   final String? thumbnailUrl;
   final String? synopsis;
   final int? durationMinutes;
+
+  /// Identity-checked public crosswalks, not numbers inferred from sequel
+  /// titles or summed episode counts. TVDB's season may span multiple cours.
+  final int? tvdbShowId;
+  final int? tvdbSeasonNumber;
+  final int? tvdbEpisodeNumber;
+  final int? absoluteEpisodeNumber;
 }

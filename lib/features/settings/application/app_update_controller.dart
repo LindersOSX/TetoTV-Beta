@@ -1,6 +1,13 @@
 import 'dart:io';
+import 'dart:async';
+import 'package:anime_tv/core/diagnostics/anonymous_crash_reporter.dart';
 
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
+import 'package:anime_tv/core/platform/platform_capabilities.dart';
+import 'package:anime_tv/core/platform/windows_desktop_bridge.dart';
+import 'package:anime_tv/core/platform/windows_lifecycle.dart';
+import 'package:anime_tv/features/settings/data/windows_update_release_source.dart';
+import 'package:anime_tv/features/settings/data/update_request_guard.dart';
 import 'package:anime_tv/features/auth/application/pairing_controller.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
@@ -14,6 +21,7 @@ const _legacyGithubUpdateTokenStorageKey = 'github_update_token';
 const _legacyBetaUpdateAccessKeyStorageKey = 'beta_update_access_key';
 const automaticUpdatesStorageKey = 'automatic_app_updates';
 const lastAutomaticUpdateCheckStorageKey = 'last_automatic_update_check';
+const lastAutomaticUpdateAttemptStorageKey = 'last_automatic_update_attempt';
 const pendingReleaseNotesVersionStorageKey = 'pending_release_notes_version';
 const pendingReleaseNotesStorageKey = 'pending_release_notes';
 const updateChannelStorageKey = 'app_update_channel';
@@ -30,6 +38,20 @@ const maxAndroidVersionCode = 2100000000;
 // downgrade. Keep this boundary fixed: it is a one-way migration marker, not
 // a general license to install older APKs.
 const firstPublicReleaseVersionCode = 410001;
+// Visible Beta numbering changes from 2.x.y to 1.x.y at this signed build.
+// Keep the Android code increasing; older three-part Public names remain
+// distinguishable by their pre-migration build code.
+const firstRenumberedBetaVersionCode = 410057;
+// Temporary legacy-compatible release. Do not infer bridge behavior from an
+// arbitrary 2.x display name or a release's revision suffix.
+const temporaryBetaBridgeVersion = '2.0.80';
+const temporaryBetaBridgeVersionCode = 410060;
+const betaBridgeFollowupCheckStorageKey = 'beta_bridge_followup_checked_410060';
+
+bool isTemporaryBetaBridgeBuild(String version) =>
+    normalizeAppVersion(version).split('+').first ==
+        temporaryBetaBridgeVersion &&
+    appVersionCode(version) == temporaryBetaBridgeVersionCode;
 
 final appUpdateControllerProvider =
     StateNotifierProvider<AppUpdateController, AppUpdateState>((ref) {
@@ -42,14 +64,28 @@ final appUpdateControllerProvider =
           sendTimeout: const Duration(seconds: 15),
         ),
       );
+      github.interceptors.add(
+        UpdateRequestGuard(
+          readCooldown: () =>
+              storage.read(key: updateRequestCooldownStorageKey),
+          writeCooldown: (value) =>
+              storage.write(key: updateRequestCooldownStorageKey, value: value),
+        ),
+      );
       final controller = AppUpdateController(
         storage,
-        GitHubAppReleaseSource(
-          github,
-          repository: tetoTvPublicReleaseRepository,
-          releaseMajor: 1,
-          channelName: 'Public',
-        ),
+        PlatformCapabilities.windows
+            ? WindowsUpdateReleaseSource(
+                github,
+                repository: tetoTvPublicReleaseRepository,
+                channel: AppUpdateChannel.public,
+              )
+            : GitHubAppReleaseSource(
+                github,
+                repository: tetoTvPublicReleaseRepository,
+                channel: AppUpdateChannel.public,
+                channelName: 'Public',
+              ),
         () async {
           final version = await bridge.getAppVersion();
           if (version.code <= 0 || version.name.contains('+')) {
@@ -58,15 +94,23 @@ final appUpdateControllerProvider =
           return '${version.name}+${version.code}';
         },
         () async => (await bridge.getDeviceProfile()).abis,
-        getTemporaryDirectory,
+        PlatformCapabilities.windows
+            ? getApplicationCacheDirectory
+            : getTemporaryDirectory,
         bridge.installApk,
-        betaReleaseSource: GitHubAppReleaseSource(
-          github,
-          repository: tetoTvBetaReleaseRepository,
-          releaseMajor: 2,
-          channelName: 'Beta',
-          allowPrerelease: true,
-        ),
+        betaReleaseSource: PlatformCapabilities.windows
+            ? WindowsUpdateReleaseSource(
+                github,
+                repository: tetoTvBetaReleaseRepository,
+                channel: AppUpdateChannel.beta,
+              )
+            : GitHubAppReleaseSource(
+                github,
+                repository: tetoTvBetaReleaseRepository,
+                channel: AppUpdateChannel.beta,
+                channelName: 'Beta',
+                allowPrerelease: true,
+              ),
         apkInspector: bridge.inspectApk,
         automaticCheckInterval: const Duration(minutes: 5),
       );
@@ -74,7 +118,7 @@ final appUpdateControllerProvider =
       return controller;
     });
 
-/// Whether the currently installed APK belongs to the signed 2.x Beta family.
+/// Whether the installed APK belongs to the signed Beta family (1.x.y or 2.x.y).
 /// This deliberately ignores the selected update channel: selecting Beta from
 /// a Public APK must not activate Beta-only runtime behavior before install.
 final isInstalledBetaBuildProvider = Provider<bool>(
@@ -89,7 +133,7 @@ bool installedBetaRuntimeFeaturesEnabled(
   required bool isDebugBuild,
 }) =>
     !isDebugBuild &&
-    appVersionMajor(version) == AppUpdateChannel.beta.releaseMajor;
+    installedAppUpdateChannel(version) == AppUpdateChannel.beta;
 
 enum AppUpdatePhase {
   idle,
@@ -117,6 +161,7 @@ class AppUpdateState {
     this.developerMode = false,
     this.releaseHistory = const [],
     this.releaseHistoryLoading = false,
+    this.installWhenReady = false,
   });
 
   /// Whether the persisted update and Developer Mode preferences are ready.
@@ -138,10 +183,23 @@ class AppUpdateState {
   final List<AppReleaseInfo> releaseHistory;
   final bool releaseHistoryLoading;
 
+  /// Session-only consent for this exact verified release, never a background
+  /// download preference or a request that survives restart/channel changes.
+  final bool installWhenReady;
+
   bool get isBusy =>
       phase == AppUpdatePhase.checking ||
       phase == AppUpdatePhase.downloading ||
       phase == AppUpdatePhase.installing;
+
+  bool get publishedReleaseIsSuperseded =>
+      release != null &&
+      isSupersededAppRelease(
+        currentVersion: currentVersion,
+        releaseVersion: release!.version,
+        releaseVersionCode: release!.androidVersionCode,
+        channel: updateChannel,
+      );
 
   AppUpdateState copyWith({
     bool? loaded,
@@ -157,6 +215,7 @@ class AppUpdateState {
     bool? developerMode,
     List<AppReleaseInfo>? releaseHistory,
     bool? releaseHistoryLoading,
+    bool? installWhenReady,
   }) {
     return AppUpdateState(
       loaded: loaded ?? this.loaded,
@@ -181,11 +240,21 @@ class AppUpdateState {
       releaseHistory: releaseHistory ?? this.releaseHistory,
       releaseHistoryLoading:
           releaseHistoryLoading ?? this.releaseHistoryLoading,
+      installWhenReady: installWhenReady ?? this.installWhenReady,
     );
   }
 }
 
 enum AppUpdateChannel { public, beta }
+
+// Pre-launch Public tests use two-part 0.x names (starting at 0.1).
+// They are real Public variants, not arbitrary SemVer prereleases or Beta tags.
+// In particular 0.0.1 must remain excluded: its shape cannot identify this app.
+bool _isShortPublicAppVersion(String version) =>
+    RegExp(
+      r'^1\.\d+$',
+    ).hasMatch(normalizeAppVersion(version).split('+').first) ||
+    RegExp(r'^[vV]?0\.[1-9]\d*(?:\+[1-9]\d*)?$').hasMatch(version.trim());
 
 extension AppUpdateChannelLabel on AppUpdateChannel {
   String get displayName => switch (this) {
@@ -195,16 +264,69 @@ extension AppUpdateChannelLabel on AppUpdateChannel {
 
   String get description => switch (this) {
     AppUpdateChannel.public => 'Stable releases from the public release page',
-    AppUpdateChannel.beta => '2.x preview builds from the Beta release page',
+    AppUpdateChannel.beta => '1.x.x preview builds from the Beta release page',
   };
 
   String versionLabel(String version) =>
       this == AppUpdateChannel.beta ? '$version Beta' : version;
 
-  int get releaseMajor => switch (this) {
-    AppUpdateChannel.public => 1,
-    AppUpdateChannel.beta => 2,
-  };
+  // Repository identity stays the authority for release metadata. Retain
+  // historical three-part Public and 2.x Beta releases in their own feeds.
+  bool acceptsReleaseVersion(String version, {int? androidVersionCode}) {
+    final core = normalizeAppVersion(version).split('+').first;
+    final code = androidVersionCode ?? appVersionCode(version);
+    return switch (this) {
+      AppUpdateChannel.public =>
+        _isShortPublicAppVersion(version) ||
+            (RegExp(r'^1\.\d+\.\d+$').hasMatch(core) &&
+                (code == null || code < firstRenumberedBetaVersionCode)),
+      AppUpdateChannel.beta =>
+        RegExp(r'^2\.\d+\.\d+$').hasMatch(core) ||
+            (RegExp(r'^1\.\d+\.\d+$').hasMatch(core) &&
+                (code == null || code >= firstRenumberedBetaVersionCode)),
+    };
+  }
+}
+
+AppUpdateChannel? installedAppUpdateChannel(String version) {
+  final core = normalizeAppVersion(version).split('+').first;
+  if (RegExp(r'^2\.\d+\.\d+$').hasMatch(core)) {
+    return AppUpdateChannel.beta;
+  }
+  if (_isShortPublicAppVersion(version)) return AppUpdateChannel.public;
+  if (RegExp(r'^1\.\d+\.\d+$').hasMatch(core)) {
+    final code = appVersionCode(version);
+    return code != null && code < firstRenumberedBetaVersionCode
+        ? AppUpdateChannel.public
+        : AppUpdateChannel.beta;
+  }
+  return null;
+}
+
+String? appVersionNumberingNotice(String version) {
+  final core = normalizeAppVersion(version).split('+').first;
+  if (isTemporaryBetaBridgeBuild(version)) {
+    return 'This compatibility update prepares automatic updates to 1.x.x Beta. '
+        'Your accounts and settings are kept. Android may ask you to approve '
+        'the next installation.';
+  }
+  if (core == '1.0.81' &&
+      installedAppUpdateChannel(version) == AppUpdateChannel.beta) {
+    return 'New version numbering: 1.x.x Beta replaces 2.x.x. This is a newer '
+        'update, not an older release. Your accounts and settings are kept.';
+  }
+  if (core == '2.0.79') {
+    return 'Version numbering is changing. This transition update prepares '
+        'automatic updates to 1.0.80 Beta next. It will be a newer update, '
+        'not an older release. Public versions use 1.x; Beta versions use 1.x.x.';
+  }
+  if (core != '1.0.80' ||
+      installedAppUpdateChannel(version) != AppUpdateChannel.beta) {
+    return null;
+  }
+  return 'New version numbering: 1.0.80 Beta follows the 2.0.79 transition update. '
+      'This is the newer update, not an older release. '
+      'Public versions use 1.x; Beta versions use 1.x.x.';
 }
 
 /// Restores an explicit channel choice, otherwise follows the family of the
@@ -218,11 +340,7 @@ AppUpdateChannel resolveAppUpdateChannel({
   for (final channel in AppUpdateChannel.values) {
     if (storedValue == channel.name) return channel;
   }
-  final installedMajor = appVersionMajor(installedVersion);
-  for (final channel in AppUpdateChannel.values) {
-    if (installedMajor == channel.releaseMajor) return channel;
-  }
-  return AppUpdateChannel.public;
+  return installedAppUpdateChannel(installedVersion) ?? AppUpdateChannel.public;
 }
 
 const _notProvided = Object();
@@ -293,6 +411,7 @@ class GitHubAppReleaseSource implements AppReleaseSource {
     this._dio, {
     this.repository = tetoTvPublicReleaseRepository,
     this.releaseMajor = 1,
+    this.channel,
     this.channelName = 'Public',
     this.allowPrerelease = false,
   });
@@ -300,15 +419,95 @@ class GitHubAppReleaseSource implements AppReleaseSource {
   final Dio _dio;
   final String repository;
   final int releaseMajor;
+  final AppUpdateChannel? channel;
   final String channelName;
   final bool allowPrerelease;
+
+  bool _acceptsTag(String tag, {int? androidVersionCode}) {
+    final match = RegExp(
+      r'^[vV](\d+\.\d+(?:\.\d+)?)(?:-r([1-9][0-9]*))?$',
+    ).firstMatch(tag);
+    if (match == null) return false;
+    final version = match.group(1)!;
+    final isBeta =
+        channel == AppUpdateChannel.beta ||
+        (channel == null && releaseMajor == 2);
+    // Revision tags identify distinct GitHub releases, not Android versions.
+    // Keep this narrowly Beta-only; arbitrary suffixes/companion tags remain
+    // excluded, and the APK's increasing build code still decides precedence.
+    if (match.group(2) != null &&
+        (!isBeta || !RegExp(r'^[12]\.\d+\.\d+$').hasMatch(version))) {
+      return false;
+    }
+    return channel?.acceptsReleaseVersion(
+          version,
+          androidVersionCode: androidVersionCode,
+        ) ??
+        appVersionMajor(version) == releaseMajor;
+  }
 
   @override
   Future<AppReleaseInfo> latest({required List<String> deviceAbis}) async {
     final response = await _latestResponse();
     final data = response.data;
     if (data == null) throw StateError('GitHub returned an empty release.');
-    return _parseCompletedRelease(data, deviceAbis);
+    final latest = _parseCompletedRelease(data, deviceAbis);
+    if (channel != AppUpdateChannel.beta ||
+        appVersionMajor(latest.version) != 2) {
+      return latest;
+    }
+    // GitHub's auto-selected Latest can remain on 2.x after the visible reset.
+    // Inspect a bounded page in the same repository, never an alternate feed.
+    // Build codes outrank names; dates only discover an unverified candidate.
+    var selected = latest;
+    try {
+      final response = await _dio.get<List<dynamic>>(
+        'https://api.github.com/repos/$repository/releases',
+        queryParameters: const {'per_page': maxUpdateReleaseHistory},
+        options: Options(headers: _headers('application/vnd.github+json')),
+      );
+      final entries = response.data;
+      if (entries == null || entries.length > maxUpdateReleaseHistory) {
+        return latest;
+      }
+      for (final raw in entries.whereType<Map>()) {
+        final item = raw.cast<String, dynamic>();
+        final tag = _optionalString(item['tag_name']);
+        if (item['draft'] == true ||
+            (!allowPrerelease && item['prerelease'] == true) ||
+            tag == null ||
+            !_acceptsTag(tag) ||
+            appVersionMajor(tag) != 1 ||
+            compareAppVersions(tag, '1.0.80') < 0) {
+          continue;
+        }
+        try {
+          final candidate = _parseCompletedRelease(item, deviceAbis);
+          final candidateCode = candidate.androidVersionCode;
+          final selectedCode = selected.androidVersionCode;
+          final newer = candidateCode != null && selectedCode != null
+              ? candidateCode > selectedCode
+              : (selectedCode == null ||
+                        selectedCode < firstRenumberedBetaVersionCode) &&
+                    candidate.releasedAtUtc != null &&
+                    selected.releasedAtUtc != null &&
+                    candidate.releasedAtUtc!.isAfter(selected.releasedAtUtc!) &&
+                    (appVersionMajor(selected.version) == 2 ||
+                        compareAppVersions(
+                              candidate.version,
+                              selected.version,
+                            ) >
+                            0);
+          if (newer) selected = candidate;
+        } catch (_) {
+          // Companion, malformed, or incompatible entries cannot replace a
+          // strictly validated Latest release or bypass asset URL checks.
+        }
+      }
+    } catch (_) {
+      // Supplemental discovery must not break an otherwise valid feed.
+    }
+    return selected;
   }
 
   @override
@@ -336,14 +535,19 @@ class GitHubAppReleaseSource implements AppReleaseSource {
       // `v2.0.54-compliance`. Those are valid GitHub releases, but they are not
       // installable app versions. Filter them before strict release parsing so
       // one companion entry cannot make the complete history picker disappear.
-      if (tag == null ||
-          !RegExp(r'^v\d+\.\d+\.\d+$').hasMatch(tag) ||
-          appVersionMajor(tag) != releaseMajor) {
+      if (tag == null || !_acceptsTag(tag)) {
         continue;
       }
-      releases.add(_parseCompletedRelease(item, deviceAbis));
+      try {
+        releases.add(_parseCompletedRelease(item, deviceAbis));
+      } on FormatException {
+        // One retired, malformed or incompatible release must not hide the
+        // other releases. Latest/download validation remains strict.
+      } on StateError {
+        // Releases without a usable APK are not Android history entries.
+      }
     }
-    _validateReleaseHistoryOrder(releases);
+    _sortReleaseHistory(releases);
     return releases;
   }
 
@@ -356,8 +560,12 @@ class GitHubAppReleaseSource implements AppReleaseSource {
       throw FormatException('$channelName update is not a completed release.');
     }
     final tag = _requiredString(data['tag_name'], 'release tag');
-    if (!RegExp(r'^v\d+\.\d+\.\d+$').hasMatch(tag) ||
-        appVersionMajor(tag) != releaseMajor) {
+    if (!_acceptsTag(
+      tag,
+      androidVersionCode: _parseAndroidVersionCodeMetadata(
+        data['body'] as String? ?? '',
+      ),
+    )) {
       throw FormatException('$channelName update has an invalid release tag.');
     }
     final expectedAssetName = 'TetoTV-$tag-universal.apk';
@@ -476,9 +684,7 @@ class GitHubAppReleaseSource implements AppReleaseSource {
         )) {
       throw FormatException('$channelName update repository is invalid.');
     }
-    if (!_isSafeApkName(assetName) ||
-        !RegExp(r'^v\d+\.\d+\.\d+$').hasMatch(tag) ||
-        appVersionMajor(tag) != releaseMajor) {
+    if (!_isSafeApkName(assetName) || !_acceptsTag(tag)) {
       throw FormatException('$channelName update asset identity is invalid.');
     }
     final uri = Uri.tryParse(value);
@@ -696,19 +902,32 @@ String appReleaseDisplayLabel(
   return date == null ? version : '$version • $date';
 }
 
-void _validateReleaseHistoryOrder(List<AppReleaseInfo> releases) {
+void _sortReleaseHistory(List<AppReleaseInfo> releases) {
   final tags = <String>{};
   for (var index = 0; index < releases.length; index++) {
     final release = releases[index];
-    if (!tags.add(release.tagName) ||
-        (index > 0 &&
-            compareAppVersions(releases[index - 1].version, release.version) <=
-                0)) {
+    if (!tags.add(release.tagName)) {
       throw FormatException(
-        'The update service returned unordered or duplicate release history.',
+        'The update service returned duplicate release history.',
       );
     }
   }
+  // GitHub's list order is not an Android build-code order, especially after
+  // the 2.x -> 1.x reset. Present a deterministic publication history rather
+  // than rejecting a valid feed. Dates here are display order only; signed
+  // APK metadata and versionCode still control every installation.
+  releases.sort((left, right) {
+    final date = (right.releasedAtUtc?.millisecondsSinceEpoch ?? 0).compareTo(
+      left.releasedAtUtc?.millisecondsSinceEpoch ?? 0,
+    );
+    if (date != 0) return date;
+    final code = (right.androidVersionCode ?? -1).compareTo(
+      left.androidVersionCode ?? -1,
+    );
+    if (code != 0) return code;
+    final version = compareAppVersions(right.version, left.version);
+    return version != 0 ? version : left.tagName.compareTo(right.tagName);
+  });
 }
 
 String? _parseSha256Digest(Object? value) {
@@ -833,19 +1052,59 @@ String androidVersionDowngradeMessage({
   required int releaseVersionCode,
 }) =>
     'Android blocks in-place downgrades: target build $releaseVersionCode is '
-    'lower than installed build $installedVersionCode. Developer mode cannot '
+    'lower than installed build $installedVersionCode. Experimental options cannot '
     'bypass this rule. Use a signed channel build $installedVersionCode or '
     'newer. Uninstalling first erases TetoTV\'s local data.';
+
+/// A legacy 2.x Beta without build metadata must not outrank the installed
+/// renumbered 1.x Beta merely because its display major is larger. Explicit
+/// Android build metadata remains authoritative, including channel switches.
+bool isSupersededAppRelease({
+  required String currentVersion,
+  required String releaseVersion,
+  required AppUpdateChannel channel,
+  int? releaseVersionCode,
+}) {
+  final currentCode = appVersionCode(currentVersion);
+  final releaseCode = releaseVersionCode ?? appVersionCode(releaseVersion);
+  if (currentCode != null && releaseCode != null) {
+    return releaseCode < currentCode;
+  }
+  return releaseCode == null &&
+      currentCode != null &&
+      currentCode >= firstRenumberedBetaVersionCode &&
+      channel == AppUpdateChannel.beta &&
+      installedAppUpdateChannel(currentVersion) == AppUpdateChannel.beta &&
+      appVersionMajor(currentVersion) == 1 &&
+      appVersionMajor(releaseVersion) == 2;
+}
+
+/// A metadata-free 1.x Beta is a download candidate for the 2.0.79 transition,
+/// not proof of a newer package. Its signed APK must confirm an increasing
+/// Android build code before it can become ready to install.
+bool requiresBetaTransitionInspection({
+  required String currentVersion,
+  required String releaseVersion,
+  required AppUpdateChannel channel,
+  int? releaseVersionCode,
+}) {
+  final currentCode = appVersionCode(currentVersion);
+  return channel == AppUpdateChannel.beta &&
+      (releaseVersionCode ?? appVersionCode(releaseVersion)) == null &&
+      installedAppUpdateChannel(currentVersion) == AppUpdateChannel.beta &&
+      appVersionMajor(currentVersion) == 2 &&
+      currentCode == firstRenumberedBetaVersionCode - 1 &&
+      compareAppVersions(currentVersion, '2.0.79') >= 0 &&
+      RegExp(r'^1\.\d+\.\d+$').hasMatch(normalizeAppVersion(releaseVersion)) &&
+      compareAppVersions(releaseVersion, '1.0.80') >= 0;
+}
 
 /// Decides whether the selected channel's release should be offered.
 ///
 /// Public and Beta are two installable variants of the same signed app. Their
-/// user-facing versions deliberately live in different major families (1.x
-/// and 2.x), while paired builds may share the same monotonically allocated
-/// Android versionCode. Crossing families is therefore an explicit channel
-/// switch, not a SemVer upgrade/downgrade. Once the installed family matches
-/// the selected channel, normal numeric comparison resumes so automatic checks
-/// cannot repeatedly offer the already-installed counterpart.
+/// user-facing versions use Public 1.x and Beta 1.x.x (historically 2.x.x).
+/// Android build codes take priority when known, including the numbering reset.
+/// Equal-code channel counterparts remain eligible for an explicit switch.
 ///
 /// The one exception is a signed pre-Public 1.x build whose Android
 /// versionCode predates [firstPublicReleaseVersionCode]. Public versioning was
@@ -859,25 +1118,49 @@ bool shouldOfferAppRelease({
   required AppUpdateChannel channel,
   int? releaseVersionCode,
 }) {
-  final releaseMajor = appVersionMajor(releaseVersion);
-  if (releaseMajor != channel.releaseMajor) return false;
-  if (isKnownAndroidVersionDowngrade(
-    currentVersion: currentVersion,
-    releaseVersionCode: releaseVersionCode,
+  final releaseCode = releaseVersionCode ?? appVersionCode(releaseVersion);
+  if (!channel.acceptsReleaseVersion(
+    releaseVersion,
+    androidVersionCode: releaseCode,
   )) {
     return false;
   }
-  final currentMajor = appVersionMajor(currentVersion);
-  final isKnownOtherChannel =
-      currentMajor != null &&
-      currentMajor != channel.releaseMajor &&
-      AppUpdateChannel.values.any(
-        (candidate) => candidate.releaseMajor == currentMajor,
-      );
-  if (isKnownOtherChannel) return true;
+  if (isSupersededAppRelease(
+    currentVersion: currentVersion,
+    releaseVersion: releaseVersion,
+    releaseVersionCode: releaseCode,
+    channel: channel,
+  )) {
+    return false;
+  }
+  final currentCode = appVersionCode(currentVersion);
+  if (currentCode != null &&
+      releaseCode != null &&
+      currentCode != releaseCode) {
+    return releaseCode > currentCode;
+  }
+  if (requiresBetaTransitionInspection(
+    currentVersion: currentVersion,
+    releaseVersion: releaseVersion,
+    releaseVersionCode: releaseCode,
+    channel: channel,
+  )) {
+    return true;
+  }
+  // A three-part 1.x name without its Android build code is ambiguous:
+  // historical Public releases used that shape too. Do not infer a channel
+  // switch (and offer a numerically older release) from that name alone.
+  final ambiguousLegacyName =
+      currentCode == null &&
+      RegExp(
+        r'^1\.\d+\.\d+$',
+      ).hasMatch(normalizeAppVersion(currentVersion).split('+').first);
+  final currentChannel = ambiguousLegacyName
+      ? null
+      : installedAppUpdateChannel(currentVersion);
+  if (currentChannel != null && currentChannel != channel) return true;
   if (channel == AppUpdateChannel.public &&
-      currentMajor == AppUpdateChannel.public.releaseMajor) {
-    final currentCode = appVersionCode(currentVersion);
+      appVersionMajor(currentVersion) == 1) {
     if (currentCode != null && currentCode < firstPublicReleaseVersionCode) {
       return true;
     }
@@ -917,7 +1200,9 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
     AppReleaseSource? betaReleaseSource,
     this.automaticCheckInterval = const Duration(hours: 12),
     this.apkInspector,
+    DateTime Function()? now,
   }) : _betaReleaseSource = betaReleaseSource ?? _releaseSource,
+       _now = now ?? DateTime.now,
        super(const AppUpdateState());
 
   final FlutterSecureStorage _storage;
@@ -929,9 +1214,83 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
   final ApkInstaller _apkInstaller;
   final Duration automaticCheckInterval;
   final ApkInspector? apkInspector;
+  final DateTime Function() _now;
+  final Map<AppUpdateChannel, DateTime> _lastAttempts = {};
+  bool _metadataCheckInFlight = false;
 
   bool _loaded = false;
   Future<void>? _loadRequest;
+  AppReleaseInfo? _queuedInstall;
+  AppUpdateChannel? _queuedInstallChannel;
+
+  bool _sameInstaller(AppReleaseInfo a, AppReleaseInfo b) =>
+      a.tagName == b.tagName &&
+      a.androidVersionCode == b.androidVersionCode &&
+      a.asset.name == b.asset.name &&
+      a.asset.size == b.asset.size &&
+      a.asset.publicUrl == b.asset.publicUrl &&
+      a.asset.sha256Digest == b.asset.sha256Digest;
+
+  bool _installIsQueuedFor(AppReleaseInfo release) =>
+      _queuedInstall != null &&
+      _queuedInstallChannel == state.updateChannel &&
+      _sameInstaller(_queuedInstall!, release);
+
+  void cancelQueuedInstall() {
+    _queuedInstall = null;
+    _queuedInstallChannel = null;
+    if (mounted && state.installWhenReady) {
+      state = state.copyWith(installWhenReady: false);
+    }
+  }
+
+  /// An explicit Install click may arrive during the existing transfer. Bind
+  /// consent to its identity; do not create another download or persist consent.
+  Future<void> requestInstallWhenReady({
+    AppReleaseInfo? expectedRelease,
+  }) async {
+    await load();
+    if (!mounted ||
+        state.phase == AppUpdatePhase.checking ||
+        state.phase == AppUpdatePhase.installing) {
+      return;
+    }
+    final release = state.release;
+    if (release == null ||
+        (expectedRelease != null &&
+            !_sameInstaller(release, expectedRelease))) {
+      return;
+    }
+    if (!shouldOfferAppRelease(
+      currentVersion: state.currentVersion,
+      releaseVersion: release.version,
+      releaseVersionCode: release.androidVersionCode,
+      channel: state.updateChannel,
+    )) {
+      return;
+    }
+    _queuedInstall = release;
+    _queuedInstallChannel = state.updateChannel;
+    state = state.copyWith(installWhenReady: true);
+    if (state.phase == AppUpdatePhase.downloading) return;
+    if (state.phase == AppUpdatePhase.ready && state.downloadedPath != null) {
+      await _finishQueuedInstall(release);
+    } else {
+      await downloadUpdate(launchInstaller: false);
+    }
+  }
+
+  Future<void> _finishQueuedInstall(AppReleaseInfo release) async {
+    if (!mounted ||
+        !_installIsQueuedFor(release) ||
+        state.phase != AppUpdatePhase.ready ||
+        state.release == null ||
+        !_sameInstaller(state.release!, release)) {
+      return;
+    }
+    cancelQueuedInstall();
+    await installDownloadedUpdate();
+  }
 
   Future<void> load() {
     if (_loaded) return Future.value();
@@ -942,6 +1301,13 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
     return request.whenComplete(() {
       if (identical(_loadRequest, request)) _loadRequest = null;
     });
+  }
+
+  @override
+  void dispose() {
+    _queuedInstall = null;
+    _queuedInstallChannel = null;
+    super.dispose();
   }
 
   Future<void> _performLoad() async {
@@ -1019,14 +1385,15 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
       releaseHistory: enabled ? state.releaseHistory : const [],
       releaseHistoryLoading: false,
       message: enabled
-          ? 'Developer mode enabled. Release history is now available.'
-          : 'Developer mode disabled. Standard update controls remain available.',
+          ? 'Experimental options enabled. Release history is now available.'
+          : 'Experimental options disabled. Standard update controls remain available.',
     );
   }
 
   Future<void> setUpdateChannel(AppUpdateChannel channel) async {
     await load();
     if (state.isBusy || state.updateChannel == channel) return;
+    cancelQueuedInstall();
     await _storage.write(key: updateChannelStorageKey, value: channel.name);
     state = state.copyWith(
       updateChannel: channel,
@@ -1040,6 +1407,9 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
       message: '${channel.displayName} update channel selected.',
     );
     await _refreshReleaseHistory();
+    // Changing the feed is a request to check it, not permission to download
+    // or install. Keep that next step explicit on both Android and Windows.
+    await checkForUpdates(downloadAvailable: false);
   }
 
   Future<void> refreshReleaseHistory() async {
@@ -1056,9 +1426,10 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
       ).history(deviceAbis: await _deviceAbisLoader());
       if (!mounted) return;
       if (releases.any(
-        (release) =>
-            appVersionMajor(release.version) !=
-            state.updateChannel.releaseMajor,
+        (release) => !state.updateChannel.acceptsReleaseVersion(
+          release.version,
+          androidVersionCode: release.androidVersionCode,
+        ),
       )) {
         throw FormatException(
           'The ${state.updateChannel.displayName} update service returned a '
@@ -1078,8 +1449,9 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
       state = state.copyWith(
         releaseHistory: const [],
         releaseHistoryLoading: false,
-        message: 'Could not load release history: ${_safeUpdateError(error)}',
+        message: _updateErrorMessage(error, 'Could not load release history: '),
       );
+      _reportUpdateError(error);
     }
   }
 
@@ -1096,7 +1468,10 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
       }
     }
     if (selected == null ||
-        appVersionMajor(selected.version) != state.updateChannel.releaseMajor) {
+        !state.updateChannel.acceptsReleaseVersion(
+          selected.version,
+          androidVersionCode: selected.androidVersionCode,
+        )) {
       state = state.copyWith(
         phase: AppUpdatePhase.error,
         message:
@@ -1122,7 +1497,10 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
     final selectedVersionName = normalizeAppVersion(
       selected.version,
     ).split('+').first;
-    if (selectedVersionName == installedVersionName) {
+    if (selectedVersionName == installedVersionName &&
+        (selected.androidVersionCode == null ||
+            selected.androidVersionCode ==
+                appVersionCode(state.currentVersion))) {
       state = state.copyWith(
         phase: AppUpdatePhase.upToDate,
         message:
@@ -1165,11 +1543,28 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
     // A Public/Beta channel switch may intentionally target a lower SemVer
     // while keeping the same Android versionCode. Do not mistake the currently
     // installed opposite channel for a successful install of that target.
-    if (appVersionMajor(state.currentVersion) !=
-        appVersionMajor(targetVersion)) {
+    final targetName = normalizeAppVersion(targetVersion).split('+').first;
+    final currentName = normalizeAppVersion(
+      state.currentVersion,
+    ).split('+').first;
+    final currentCode = appVersionCode(state.currentVersion);
+    // Legacy pending notes did not include a code. Consume those only for the
+    // exact installed name, or within the pre-renumbering version family.
+    final legacyFamily =
+        appVersionCode(targetVersion) == null &&
+        currentCode != null &&
+        currentCode < firstRenumberedBetaVersionCode &&
+        appVersionMajor(state.currentVersion) == appVersionMajor(targetVersion);
+    if (targetName != currentName &&
+        !legacyFamily &&
+        installedAppUpdateChannel(state.currentVersion) !=
+            installedAppUpdateChannel(targetVersion)) {
       return null;
     }
-    if (compareAppVersions(state.currentVersion, targetVersion) < 0) {
+    final targetCode = appVersionCode(targetVersion);
+    if (currentCode != null && targetCode != null
+        ? currentCode < targetCode
+        : compareAppVersions(state.currentVersion, targetVersion) < 0) {
       return null;
     }
     await Future.wait([
@@ -1184,46 +1579,72 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
     bool launchInstaller = false,
     bool downloadAvailable = true,
   }) async {
+    if (_metadataCheckInFlight) return;
+    _metadataCheckInFlight = true;
+    try {
+      await _checkForUpdates(
+        automatic: automatic,
+        launchInstaller: launchInstaller,
+        downloadAvailable: downloadAvailable,
+      );
+    } finally {
+      _metadataCheckInFlight = false;
+    }
+  }
+
+  Future<void> _checkForUpdates({
+    required bool automatic,
+    required bool launchInstaller,
+    required bool downloadAvailable,
+  }) async {
     await load();
-    if (state.isBusy) return;
+    if (!mounted || state.isBusy) return;
     final stateBeforeCheck = state;
     if (automatic) {
-      final saved = await _storage.read(key: _automaticCheckStorageKey);
-      final lastCheck = DateTime.tryParse(saved ?? '');
-      if (lastCheck != null) {
-        final elapsed = DateTime.now().toUtc().difference(lastCheck.toUtc());
+      final bridgeFollowup =
+          state.updateChannel == AppUpdateChannel.beta &&
+          isTemporaryBetaBridgeBuild(state.currentVersion) &&
+          await _safeStorageRead(betaBridgeFollowupCheckStorageKey) != 'true';
+      final savedAttempt = await _safeStorageRead(_automaticAttemptStorageKey);
+      final lastAttempt =
+          _lastAttempts[state.updateChannel] ??
+          DateTime.tryParse(savedAttempt ?? '')?.toUtc();
+      if (lastAttempt != null) {
+        final elapsed = _now().toUtc().difference(lastAttempt);
         if (!elapsed.isNegative && elapsed < automaticCheckInterval) return;
       }
+      final saved = await _safeStorageRead(_automaticCheckStorageKey);
+      final lastCheck = DateTime.tryParse(saved ?? '');
+      if (lastCheck != null) {
+        final elapsed = _now().toUtc().difference(lastCheck.toUtc());
+        if (!bridgeFollowup &&
+            !elapsed.isNegative &&
+            elapsed < automaticCheckInterval) {
+          return;
+        }
+      }
     }
+    if (!mounted) return;
     state = state.copyWith(
       phase: AppUpdatePhase.checking,
       progress: 0,
       message: automatic ? null : 'Checking GitHub for updates…',
     );
     try {
+      if (automatic) await _recordUpdateAttempt();
+      if (!mounted) return;
       final releaseSource = _sourceFor(state.updateChannel);
       final release = await releaseSource.latest(
         deviceAbis: await _deviceAbisLoader(),
       );
-      if (appVersionMajor(release.version) !=
-          state.updateChannel.releaseMajor) {
+      if (!state.updateChannel.acceptsReleaseVersion(
+        release.version,
+        androidVersionCode: release.androidVersionCode,
+      )) {
         throw FormatException(
           'The ${state.updateChannel.displayName} update service returned a '
           'release from the wrong version family.',
         );
-      }
-      final downgradeMessage = _knownDowngradeMessage(release);
-      if (downgradeMessage != null) {
-        state = state.copyWith(
-          phase: AppUpdatePhase.error,
-          latestVersion: release.version,
-          release: release,
-          downloadedPath: null,
-          progress: 0,
-          message: downgradeMessage,
-        );
-        await _recordSuccessfulAutomaticCheck(automatic);
-        return;
       }
       if (!shouldOfferAppRelease(
         currentVersion: state.currentVersion,
@@ -1231,13 +1652,7 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
         channel: state.updateChannel,
         releaseVersionCode: release.androidVersionCode,
       )) {
-        state = state.copyWith(
-          phase: AppUpdatePhase.upToDate,
-          latestVersion: release.version,
-          release: release,
-          downloadedPath: null,
-          message: 'TetoTV ${state.currentVersion} is up to date.',
-        );
+        _markReleaseNotNewer(release);
         await _recordSuccessfulAutomaticCheck(automatic);
         return;
       }
@@ -1293,19 +1708,64 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
         await _recordSuccessfulAutomaticCheck(automatic);
       }
     } on DioException catch (error) {
+      if (!automatic) await _recordUpdateAttempt();
+      if (!mounted) return;
       final status = error.response?.statusCode;
+      if (status != 404) {
+        _reportUpdateError(error);
+      }
       state = state.copyWith(
         phase: AppUpdatePhase.error,
         message: status == 404
             ? 'No TetoTV update is available right now.'
-            : 'Update check failed: ${_safeUpdateError(error)}',
+            : _updateErrorMessage(error, 'Update check failed: '),
       );
     } catch (error) {
+      if (!mounted) return;
       state = state.copyWith(
         phase: AppUpdatePhase.error,
         message: 'Update check failed: ${_safeUpdateError(error)}',
       );
+      _reportUpdateError(error);
     }
+  }
+
+  String get _automaticAttemptStorageKey =>
+      '${lastAutomaticUpdateAttemptStorageKey}_${state.updateChannel.name}_'
+      '${normalizeAppVersion(state.currentVersion)}';
+
+  Future<void> _recordUpdateAttempt() async {
+    final attempted = _now().toUtc();
+    _lastAttempts[state.updateChannel] = attempted;
+    try {
+      await _storage.write(
+        key: _automaticAttemptStorageKey,
+        value: attempted.toIso8601String(),
+      );
+    } catch (_) {
+      /* The in-memory attempt still prevents repeat polling. */
+    }
+  }
+
+  String _updateErrorMessage(Object error, String prefix) {
+    final failure = error is DioException
+        ? UpdateRequestFailure.fromDio(error, now: _now().toUtc())
+        : null;
+    return failure?.userMessage ?? '$prefix${_safeUpdateError(error)}';
+  }
+
+  void _reportUpdateError(Object error) {
+    final safe = error is DioException
+        ? UpdateRequestFailure.fromDio(error, now: _now().toUtc())
+        : error;
+    // A locally suppressed request is not a fresh upstream incident.
+    if (safe is UpdateRequestFailure && safe.suppressed) return;
+    unawaited(
+      recordAnonymousHandledError(
+        area: AnonymousErrorArea.updates,
+        error: safe,
+      ),
+    );
   }
 
   Future<void> _recordSuccessfulAutomaticCheck(bool automatic) async {
@@ -1313,12 +1773,39 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
     try {
       await _storage.write(
         key: _automaticCheckStorageKey,
-        value: DateTime.now().toUtc().toIso8601String(),
+        value: _now().toUtc().toIso8601String(),
       );
+      if (state.updateChannel == AppUpdateChannel.beta &&
+          isTemporaryBetaBridgeBuild(state.currentVersion)) {
+        await _storage.write(
+          key: betaBridgeFollowupCheckStorageKey,
+          value: 'true',
+        );
+      }
     } catch (_) {
       // A failed bookkeeping write must not turn a valid update check into an
       // error. The next launch may simply check GitHub again.
     }
+  }
+
+  void _markReleaseNotNewer(AppReleaseInfo release) {
+    cancelQueuedInstall();
+    final superseded = isSupersededAppRelease(
+      currentVersion: state.currentVersion,
+      releaseVersion: release.version,
+      releaseVersionCode: release.androidVersionCode,
+      channel: state.updateChannel,
+    );
+    state = state.copyWith(
+      phase: AppUpdatePhase.upToDate,
+      latestVersion: release.version,
+      release: release,
+      downloadedPath: null,
+      progress: 0,
+      message:
+          'TetoTV ${state.currentVersion} is up to date.'
+          '${superseded ? ' Your installed build is newer than the latest published ${state.updateChannel.displayName} release.' : ''}',
+    );
   }
 
   Future<bool> _downloadedUpdateStillExists(
@@ -1340,16 +1827,48 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
     bool launchInstaller = false,
   }) async {
     await load();
+    if (PlatformCapabilities.windows) {
+      return _downloadWindowsUpdate(
+        release: release,
+        source: releaseSource,
+        launchInstaller: launchInstaller,
+      );
+    }
     final selected = release ?? state.release;
     if (selected == null || state.isBusy) return;
+    if (!_installIsQueuedFor(selected)) cancelQueuedInstall();
+    // Also guard direct download/retry calls, not only automatic checks. Do
+    // this before creating a cache file, fetching bytes, or opening Android.
+    if (isSupersededAppRelease(
+      currentVersion: state.currentVersion,
+      releaseVersion: selected.version,
+      releaseVersionCode: selected.androidVersionCode,
+      channel: state.updateChannel,
+    )) {
+      _markReleaseNotNewer(selected);
+      return;
+    }
     state = state.copyWith(
       phase: AppUpdatePhase.downloading,
+      release: selected,
+      downloadedPath: null,
       progress: 0,
       message:
           'Downloading TetoTV '
           '${state.updateChannel.versionLabel(selected.version)}…',
     );
     try {
+      final needsTransitionInspection = requiresBetaTransitionInspection(
+        currentVersion: state.currentVersion,
+        releaseVersion: selected.version,
+        releaseVersionCode: selected.androidVersionCode,
+        channel: state.updateChannel,
+      );
+      if (needsTransitionInspection && apkInspector == null) {
+        throw StateError(
+          'The numbering transition requires Android APK verification.',
+        );
+      }
       final cache = await _cacheDirectoryLoader();
       final directory = Directory(path.join(cache.path, 'updates'));
       await directory.create(recursive: true);
@@ -1377,6 +1896,7 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
         },
       );
       final file = File(destination);
+      if (!mounted) return;
       final size = await file.length();
       final expected = selected.asset.size;
       if (size < 1024 * 1024 || (expected > 0 && size != expected)) {
@@ -1394,24 +1914,41 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
         }
       }
       final inspection = await apkInspector?.call(destination);
+      if (!mounted) return;
       if (inspection != null) {
         if (!inspection.compatible) {
           await _deleteUpdateFile(file);
           throw StateError(_apkCompatibilityError(inspection));
         }
-        if (inspection.versionName != selected.version) {
+        if (inspection.versionName != selected.version ||
+            (selected.androidVersionCode != null &&
+                inspection.versionCode != selected.androidVersionCode)) {
           await _deleteUpdateFile(file);
           throw StateError(
-            'The downloaded APK did not match the selected release version.',
+            'The downloaded APK did not match the selected release version or build code.',
+          );
+        }
+        if (needsTransitionInspection &&
+            (inspection.versionCode < firstRenumberedBetaVersionCode ||
+                inspection.versionCode <=
+                    appVersionCode(state.currentVersion)! ||
+                inspection.versionCode <= inspection.installedVersionCode)) {
+          await _deleteUpdateFile(file);
+          throw StateError(
+            'The numbering transition APK must have a newer Android build code.',
           );
         }
       }
       if (selected.notes.trim().isNotEmpty) {
+        final notesVersionCode =
+            inspection?.versionCode ?? selected.androidVersionCode;
         try {
           await Future.wait([
             _storage.write(
               key: pendingReleaseNotesVersionStorageKey,
-              value: selected.version,
+              value: notesVersionCode == null
+                  ? selected.version
+                  : '${selected.version}+$notesVersionCode',
             ),
             _storage.write(
               key: pendingReleaseNotesStorageKey,
@@ -1422,6 +1959,7 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
           // Release-note bookkeeping must never block a valid app update.
         }
       }
+      if (!mounted) return;
       state = state.copyWith(
         phase: AppUpdatePhase.ready,
         progress: 1,
@@ -1430,17 +1968,107 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
             'TetoTV ${state.updateChannel.versionLabel(selected.version)} '
             'is ready to install.',
       );
-      if (launchInstaller) await installDownloadedUpdate();
+      if (_installIsQueuedFor(selected)) {
+        await _finishQueuedInstall(selected);
+      } else if (launchInstaller) {
+        await installDownloadedUpdate();
+      }
     } catch (error) {
+      if (!mounted) return;
+      cancelQueuedInstall();
       state = state.copyWith(
         phase: AppUpdatePhase.error,
-        message: 'Update download failed: ${_safeUpdateError(error)}',
+        message: _updateErrorMessage(error, 'Update download failed: '),
       );
+      _reportUpdateError(error);
     }
   }
 
   AppReleaseSource _sourceFor(AppUpdateChannel channel) =>
       channel == AppUpdateChannel.beta ? _betaReleaseSource : _releaseSource;
+
+  Future<void> _downloadWindowsUpdate({
+    AppReleaseInfo? release,
+    AppReleaseSource? source,
+    required bool launchInstaller,
+  }) async {
+    final selected = release ?? state.release;
+    if (selected == null || state.isBusy) return;
+    if (!_installIsQueuedFor(selected)) cancelQueuedInstall();
+    // Only the independently verified Windows feed may download an executable.
+    final selectedSource = source ?? _sourceFor(state.updateChannel);
+    if (selectedSource is! WindowsUpdateReleaseSource ||
+        selected.androidVersionCode == null ||
+        !selected.asset.name.endsWith('-setup.exe') ||
+        selected.asset.sha256Digest == null ||
+        isSupersededAppRelease(
+          currentVersion: state.currentVersion,
+          releaseVersion: selected.version,
+          channel: state.updateChannel,
+          releaseVersionCode: selected.androidVersionCode,
+        )) {
+      state = state.copyWith(
+        phase: AppUpdatePhase.error,
+        message:
+            'This is not a verified newer Windows installer. Android APKs and downgrades cannot be installed here.',
+      );
+      cancelQueuedInstall();
+      return;
+    }
+    state = state.copyWith(
+      phase: AppUpdatePhase.downloading,
+      release: selected,
+      latestVersion: selected.version,
+      downloadedPath: null,
+      progress: 0,
+      message: 'Downloading Windows update…',
+    );
+    try {
+      final directory = Directory(
+        path.join((await _cacheDirectoryLoader()).path, 'updates'),
+      );
+      await directory.create(recursive: true);
+      if (await FileSystemEntity.type(directory.path, followLinks: false) !=
+          FileSystemEntityType.directory) {
+        throw const FormatException(
+          'The Windows update directory is redirected.',
+        );
+      }
+      final destination = path.join(
+        directory.path,
+        path.basename(selected.asset.name),
+      );
+      await selectedSource.download(
+        release: selected,
+        destination: destination,
+        onProgress: (received, total) {
+          if (mounted && total > 0) {
+            state = state.copyWith(progress: (received / total).clamp(0, 1));
+          }
+        },
+      );
+      if (!mounted) return;
+      state = state.copyWith(
+        phase: AppUpdatePhase.ready,
+        downloadedPath: destination,
+        progress: 1,
+        message:
+            'Windows test update ready. This installer is unsigned; Windows may show a publisher warning. Install only if you trust this TetoTV release. Your settings and downloads are kept.',
+      );
+      // Only an explicit, release-bound Install click may queue execution.
+      // Automatic-download preferences/launchInstaller flags still cannot.
+      if (_installIsQueuedFor(selected)) await _finishQueuedInstall(selected);
+    } catch (error) {
+      if (mounted) {
+        cancelQueuedInstall();
+        state = state.copyWith(
+          phase: AppUpdatePhase.error,
+          message: _updateErrorMessage(error, 'Windows update failed: '),
+        );
+        _reportUpdateError(error);
+      }
+    }
+  }
 
   String? _knownDowngradeMessage(AppReleaseInfo release) {
     final installedVersionCode = appVersionCode(state.currentVersion);
@@ -1465,8 +2093,66 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
       : '${lastAutomaticUpdateCheckStorageKey}_${state.updateChannel.name}';
 
   Future<void> installDownloadedUpdate() async {
+    if (state.phase == AppUpdatePhase.downloading) {
+      await requestInstallWhenReady();
+      return;
+    }
     final apkPath = state.downloadedPath;
     if (apkPath == null || state.isBusy) return;
+    if (PlatformCapabilities.windows) {
+      final release = state.release;
+      if (release == null) return;
+      state = state.copyWith(
+        phase: AppUpdatePhase.installing,
+        message: 'Preparing to open the unsigned Windows test installer…',
+      );
+      try {
+        final expected = path.normalize(
+          path.join(
+            (await _cacheDirectoryLoader()).path,
+            'updates',
+            release.asset.name,
+          ),
+        );
+        if (path.normalize(apkPath) != expected ||
+            !release.asset.name.endsWith('-setup.exe')) {
+          throw const FormatException(
+            'The Windows update location is invalid.',
+          );
+        }
+        // Verify again at the moment of execution, not only after download.
+        await verifyWindowsInstaller(File(apkPath), release.asset);
+        if (!await WindowsLifecycle.instance.prepareClose()) {
+          throw StateError(
+            'Playback cleanup did not finish. Close the video and retry the update.',
+          );
+        }
+        await Process.start(
+          apkPath,
+          ['/UPGRADEPID=$pid'],
+          runInShell: false,
+          mode: ProcessStartMode.detached,
+        );
+        await WindowsDesktopBridge.channel.invokeMethod<void>(
+          'closeApplication',
+        );
+      } catch (error) {
+        if (mounted) {
+          state = state.copyWith(
+            phase: AppUpdatePhase.error,
+            message:
+                'Could not open the Windows installer: ${_safeUpdateError(error)}',
+          );
+          unawaited(
+            recordAnonymousHandledError(
+              area: AnonymousErrorArea.updates,
+              error: error,
+            ),
+          );
+        }
+      }
+      return;
+    }
     state = state.copyWith(
       phase: AppUpdatePhase.installing,
       message: 'Opening the Android installer…',
@@ -1482,6 +2168,12 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
         phase: AppUpdatePhase.error,
         message: 'Could not open the Android installer: $error',
       );
+      unawaited(
+        recordAnonymousHandledError(
+          area: AnonymousErrorArea.updates,
+          error: error,
+        ),
+      );
     }
   }
 }
@@ -1496,7 +2188,7 @@ String _apkCompatibilityError(ApkCompatibilityInfo inspection) {
         releaseVersionCode: target,
       );
     }
-    return 'Android blocks in-place downgrades. Developer mode can browse '
+    return 'Android blocks in-place downgrades. Experimental options can browse '
         'older releases but cannot bypass this device security rule.';
   }
   return 'This APK is not compatible: ${inspection.issues.join(' ')}';

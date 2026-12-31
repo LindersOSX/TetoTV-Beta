@@ -15,6 +15,45 @@ const _copyHint = 'Double-click or press OK twice to copy';
 void main() {
   tearDown(() => FlutterSecureStorage.setMockInitialValues({}));
 
+  testWidgets(
+    'reconnecting keeps the same pairing code and fits phone and TV',
+    (tester) async {
+      for (final size in [const Size(390, 844), const Size(960, 480)]) {
+        FlutterSecureStorage.setMockInitialValues({
+          authBrokerUrlStorageKey: 'https://auth.example.com',
+        });
+        await _setViewport(tester, size);
+        final controller = _StaticPairingController(
+          TrackingProvider.anilist,
+          _session().copyWith(connectionIssue: PairingConnectionIssue.dns),
+        );
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              pairingControllerProvider(
+                TrackingProvider.anilist,
+              ).overrideWith((_) => controller),
+            ],
+            child: const MaterialApp(
+              home: TrackingPairingScreen(provider: TrackingProvider.anilist),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        _expectVisiblePairingContent(tester, size);
+        expect(find.text('TETO-1234'), findsOneWidget);
+        expect(
+          find.text(
+            'Reconnecting… Check your network or Private DNS. '
+            'This code stays valid until it expires.',
+          ),
+          findsOneWidget,
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+    },
+  );
+
   testWidgets('TorBox pairing fits a phone and a short TV viewport', (
     tester,
   ) async {

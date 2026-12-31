@@ -1,17 +1,28 @@
+import 'package:anime_tv/core/widgets/teto_dialog.dart';
+import 'dart:async';
+import 'package:anime_tv/core/desktop/desktop_context_menu.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
 import 'package:anime_tv/core/preferences/title_language_preference.dart';
 import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/core/layout/poster_card_geometry.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_status_style.dart';
+import 'package:anime_tv/core/theme/teto_ui_tokens.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/core/tv/tv_shelf_focus.dart';
 import 'package:anime_tv/core/widgets/network_artwork.dart';
 import 'package:anime_tv/core/widgets/poster_metadata_overlay.dart';
 import 'package:anime_tv/core/widgets/teto_top_level_shell.dart';
+import 'package:anime_tv/core/widgets/teto_browse_status.dart';
+import 'package:anime_tv/core/widgets/teto_status_banner.dart';
 import 'package:anime_tv/features/tracking/application/my_list_controller.dart';
 import 'package:anime_tv/features/tracking/application/tracking_home_provider.dart';
+import 'package:anime_tv/features/tracking/application/tracking_sync_service.dart';
 import 'package:anime_tv/features/tracking/domain/tracking_repository.dart';
+import 'package:anime_tv/features/tracking/presentation/anime_tracking_editor_dialog.dart';
+import 'package:anime_tv/features/auth/domain/tracking_provider.dart';
 import 'package:anime_tv/features/settings/application/display_preferences_controller.dart';
 import 'package:anime_tv/features/settings/application/settings_preferences_controller.dart';
 import 'package:anime_tv/features/home/presentation/main_navigation_bar.dart';
@@ -41,9 +52,11 @@ class _MyListScreenState extends ConsumerState<MyListScreen> {
   );
   final _refreshFocus = FocusNode(debugLabel: 'my-list.refresh');
   final _sortFocus = FocusNode(debugLabel: 'my-list.sort');
+  final _retrySyncFocus = FocusNode(debugLabel: 'my-list.retry-sync');
   final _trackedShelfKey = GlobalKey<_TrackedShelfState>();
   bool _updating = false;
   bool _refreshing = false;
+  bool _retryingSync = false;
 
   @override
   void dispose() {
@@ -53,6 +66,7 @@ class _MyListScreenState extends ConsumerState<MyListScreen> {
     }
     _refreshFocus.dispose();
     _sortFocus.dispose();
+    _retrySyncFocus.dispose();
     super.dispose();
   }
 
@@ -78,7 +92,11 @@ class _MyListScreenState extends ConsumerState<MyListScreen> {
     }
     if (!_statusRepeatGate.accept(event)) return KeyEventResult.handled;
     if (key == LogicalKeyboardKey.arrowDown) {
-      _trackedShelfKey.currentState?.requestFocus();
+      if (_retrySyncFocus.context != null) {
+        _retrySyncFocus.requestFocus();
+      } else {
+        _trackedShelfKey.currentState?.requestFocus();
+      }
       return KeyEventResult.handled;
     }
     final index = TrackingListStatus.values.indexOf(status);
@@ -105,6 +123,50 @@ class _MyListScreenState extends ConsumerState<MyListScreen> {
     return KeyEventResult.handled;
   }
 
+  KeyEventResult _handleRetrySyncKey(KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+      _statusFocusNodes[_status]!.requestFocus();
+      return KeyEventResult.handled;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.arrowDown &&
+        (_trackedShelfKey.currentState?.requestFocus() ?? false)) {
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  Future<void> _retryTrackingSync() async {
+    if (_retryingSync) return;
+    final service = ref.read(trackingSyncServiceProvider);
+    setState(() => _retryingSync = true);
+    try {
+      await service.flush();
+      if (!mounted) return;
+      final remaining = await service.pendingProviders();
+      if (!mounted) return;
+      _showSyncFeedback(
+        remaining.isEmpty
+            ? context.tr('No tracker updates are pending.')
+            : context.tr('Updates are still saved locally. Try again later.'),
+      );
+    } catch (_) {
+      if (mounted) {
+        _showSyncFeedback(
+          context.tr('Could not retry tracker sync. Try again later.'),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _retryingSync = false);
+    }
+  }
+
+  void _showSyncFeedback(String message) {
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
+  }
+
   Future<void> _refresh() async {
     if (_refreshing) return;
     setState(() => _refreshing = true);
@@ -127,7 +189,7 @@ class _MyListScreenState extends ConsumerState<MyListScreen> {
                 {'value1': result.failedProviderNames},
               ),
             ),
-            backgroundColor: const Color(0xFF7D1E32),
+            backgroundColor: TetoStatusTone.error.surface(context.appPalette),
           ),
         );
         return;
@@ -141,7 +203,7 @@ class _MyListScreenState extends ConsumerState<MyListScreen> {
                 {'value1': result.failedProviderNames},
               ),
             ),
-            backgroundColor: const Color(0xFF7A4B00),
+            backgroundColor: TetoStatusTone.warning.surface(context.appPalette),
           ),
         );
         return;
@@ -153,7 +215,7 @@ class _MyListScreenState extends ConsumerState<MyListScreen> {
               "Refresh complete. Showing available connected tracker data.",
             ),
           ),
-          backgroundColor: context.appPalette.accent,
+          backgroundColor: TetoStatusTone.success.surface(context.appPalette),
         ),
       );
     } catch (error) {
@@ -174,7 +236,7 @@ class _MyListScreenState extends ConsumerState<MyListScreen> {
   }
 
   Future<void> _chooseSort(MyListSort current) async {
-    final selected = await showDialog<MyListSort>(
+    final selected = await showTetoDialog<MyListSort>(
       context: context,
       barrierDismissible: true,
       builder: (context) => _SortDialog(current: current),
@@ -197,12 +259,31 @@ class _MyListScreenState extends ConsumerState<MyListScreen> {
     HomeTrackedAnime item,
     TitleLanguagePreference titlePreference,
   ) async {
-    final selected = await showDialog<_MyListSelection>(
+    final selected = await showTetoDialog<_MyListSelection>(
       context: context,
       barrierDismissible: true,
       builder: (dialogContext) => _StatusDialog(
         item: item,
         titlePreference: titlePreference,
+        onAdjustScore: () {
+          Navigator.of(dialogContext).pop();
+          showAnimeTrackingEditor(
+            context: context,
+            title: item.tracked.displayTitle(titlePreference),
+            provider: item.provider,
+            scoreFirst: true,
+            ids: TrackingMediaIds(
+              anilistId: item.anilistId,
+              malId: item.malId,
+              kitsuId: item.provider == TrackingProvider.kitsu
+                  ? item.tracked.mediaId
+                  : null,
+              simklId: item.provider == TrackingProvider.simkl
+                  ? item.tracked.mediaId
+                  : null,
+            ),
+          );
+        },
         onOpen: () {
           Navigator.of(dialogContext).pop();
           _open(item);
@@ -283,6 +364,14 @@ class _MyListScreenState extends ConsumerState<MyListScreen> {
   @override
   Widget build(BuildContext context) {
     final list = ref.watch(trackingListProvider(_status));
+    final pendingSync = _visiblePendingSync(
+      ref.watch(pendingTrackingSyncProvider),
+    );
+    ref.listen(pendingTrackingSyncProvider, (previous, next) {
+      if (_visiblePendingSync(next).isEmpty && _retrySyncFocus.hasFocus) {
+        _statusFocusNodes[_status]!.requestFocus();
+      }
+    });
     final titlePreference = ref.watch(titleLanguagePreferenceProvider);
     final sort = ref.watch(myListSortProvider);
     final preferences = ref.watch(settingsPreferencesProvider);
@@ -399,22 +488,29 @@ class _MyListScreenState extends ConsumerState<MyListScreen> {
             },
           ),
           const SizedBox(height: 18),
+          if (pendingSync.isNotEmpty)
+            _PendingTrackingSyncBanner(
+              providers: pendingSync,
+              focusNode: _retrySyncFocus,
+              retrying: _retryingSync,
+              onKeyEvent: (_, event) => _handleRetrySyncKey(event),
+              onRetry: _retryTrackingSync,
+            ),
           Expanded(
             child: Stack(
               children: [
                 Positioned.fill(
                   child: list.when(
-                    loading: () => Center(
-                      child: CircularProgressIndicator(
-                        color: context.appPalette.accentBright,
-                      ),
-                    ),
-                    error: (error, _) => _ListMessage(
-                      icon: Icons.cloud_off_rounded,
+                    loading: () =>
+                        const TetoBrowseLoading(title: 'Loading your list'),
+                    error: (_, _) => TetoBrowseError(
                       title: context.tr("Could not load {value1}", {
                         'value1': context.tr(_status.displayName),
                       }),
-                      body: error.toString(),
+                      message:
+                          'Your tracker could not be reached. Check the connection or linked account, then retry.',
+                      onRetry: () => unawaited(_refresh()),
+                      autofocus: false,
                     ),
                     data: (result) {
                       if (!result.allAttemptedFailed) {
@@ -474,7 +570,10 @@ class _MyListScreenState extends ConsumerState<MyListScreen> {
                                   ? layout.focusRail
                                   : null,
                               onMoveUp: () =>
-                                  _statusFocusNodes[_status]!.requestFocus(),
+                                  (_retrySyncFocus.context != null
+                                          ? _retrySyncFocus
+                                          : _statusFocusNodes[_status]!)
+                                      .requestFocus(),
                             ),
                           ),
                         ],
@@ -711,13 +810,7 @@ class _SortDialog extends StatelessWidget {
       child: Container(
         width: 520,
         padding: const EdgeInsets.all(24),
-        decoration: BoxDecoration(
-          color: context.appPalette.surface,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(
-            color: context.appPalette.accent.withValues(alpha: .7),
-          ),
-        ),
+        decoration: TetoBoxStyle.decoration(context.appPalette),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -839,14 +932,25 @@ class _TrackedShelfState extends State<_TrackedShelf> {
   );
 
   Widget _buildShelf(BuildContext context, {required double availableWidth}) {
-    final metrics = _myListPosterMetrics(
+    final roomy = _myListPosterMetrics(
       context,
-      dense: widget.preferences.homeLayout == HomeLayout.compact,
+      dense: false,
       matchSearchDefault: widget.modernPosterSizing,
       availableWidth: availableWidth,
     );
+    final compact = _myListPosterMetrics(
+      context,
+      dense: true,
+      matchSearchDefault: widget.modernPosterSizing,
+      availableWidth: availableWidth,
+    );
+    final amount = widget.preferences.effectiveHomeLayoutCompactness;
+    final metrics = (
+      width: roomy.width + (compact.width - roomy.width) * amount,
+      height: roomy.height + (compact.height - roomy.height) * amount,
+    );
     _itemExtent = metrics.width * widget.preferences.thumbnailScale;
-    _itemSpacing = 10 * widget.preferences.contentDensity.spacingScale;
+    _itemSpacing = 10 * widget.preferences.effectiveContentDensityScale;
     return ListView.separated(
       controller: _focusController.scrollController,
       scrollDirection: Axis.horizontal,
@@ -866,149 +970,138 @@ class _TrackedShelfState extends State<_TrackedShelf> {
             key: ValueKey('my-list-poster-card-${item.anilistId}'),
             width: metrics.width * widget.preferences.thumbnailScale,
             height: metrics.height * widget.preferences.thumbnailScale,
-            child: TvFocusable(
-              focusNode: _focusController.focusNodeAt(index),
-              onFocusChanged: (focused) {
-                if (!focused) return;
-                _focusController.rememberIndex(index);
-                _focusController.reveal(
-                  index: index,
-                  itemExtent: _itemExtent,
-                  spacing: _itemSpacing,
-                );
-              },
-              onKeyEvent: (_, event) {
-                final horizontal = _focusController.handleHorizontalKey(
-                  event,
-                  currentIndex: index,
-                  itemExtent: _itemExtent,
-                  spacing: _itemSpacing,
-                  onLeftEdge: widget.onLeftEdge,
-                );
-                if (horizontal == KeyEventResult.handled) return horizontal;
-                if (event.logicalKey != LogicalKeyboardKey.arrowUp) {
-                  return KeyEventResult.ignored;
-                }
-                if (event is KeyDownEvent || event is KeyRepeatEvent) {
-                  widget.onMoveUp();
-                }
-                return KeyEventResult.handled;
-              },
-              onPressed: () => widget.onPressed(item),
-              onLongPress: () => widget.onManage(item),
-              focusScale: 1.025,
-              borderRadius: BorderRadius.circular(8),
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: context.appPalette.surface.withValues(alpha: .94),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(
-                    color: context.appPalette.primaryText.withValues(alpha: .1),
-                  ),
+            child: DesktopContextMenu(
+              actions: [
+                DesktopMenuAction(
+                  'Open / resume',
+                  Icons.play_arrow_rounded,
+                  () => widget.onPressed(item),
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(
-                      child: Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          NetworkArtwork(
-                            url: item.coverImageUrl,
-                            cacheWidth: 210,
-                          ),
-                          if (animeAiringStatusLabel(
-                                item.tracked.airingStatus,
-                              ) !=
-                              null)
-                            Positioned(
-                              left: 7,
-                              top: 7,
-                              child: PosterAiringStatusBadge(
-                                status: item.tracked.airingStatus,
-                              ),
+                DesktopMenuAction(
+                  'Manage / tracking options',
+                  Icons.bookmark_outline_rounded,
+                  () => widget.onManage(item),
+                ),
+              ],
+              child: TvFocusable(
+                focusNode: _focusController.focusNodeAt(index),
+                onFocusChanged: (focused) {
+                  if (!focused) return;
+                  _focusController.rememberIndex(index);
+                  _focusController.reveal(
+                    index: index,
+                    itemExtent: _itemExtent,
+                    spacing: _itemSpacing,
+                  );
+                },
+                onKeyEvent: (_, event) {
+                  final horizontal = _focusController.handleHorizontalKey(
+                    event,
+                    currentIndex: index,
+                    itemExtent: _itemExtent,
+                    spacing: _itemSpacing,
+                    onLeftEdge: widget.onLeftEdge,
+                  );
+                  if (horizontal == KeyEventResult.handled) return horizontal;
+                  if (event.logicalKey != LogicalKeyboardKey.arrowUp) {
+                    return KeyEventResult.ignored;
+                  }
+                  if (event is KeyDownEvent || event is KeyRepeatEvent) {
+                    widget.onMoveUp();
+                  }
+                  return KeyEventResult.handled;
+                },
+                onPressed: () => widget.onPressed(item),
+                onLongPress: () => widget.onManage(item),
+                focusScale: 1.025,
+                borderRadius: BorderRadius.circular(8),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: context.appPalette.surface.withValues(alpha: .94),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: context.appPalette.primaryText.withValues(
+                        alpha: .1,
+                      ),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            NetworkArtwork(
+                              url: item.coverImageUrl,
+                              cacheWidth: 210,
                             ),
-                          Align(
-                            alignment: Alignment.topRight,
-                            child: Container(
-                              margin: const EdgeInsets.all(7),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 7,
-                                vertical: 4,
-                              ),
-                              decoration: BoxDecoration(
-                                color: const Color(0xE6000000),
-                                borderRadius: BorderRadius.circular(5),
-                                border: Border.all(
-                                  color: context.appPalette.accent.withValues(
-                                    alpha: .5,
-                                  ),
+                            if (animeAiringStatusLabel(
+                                  item.tracked.airingStatus,
+                                ) !=
+                                null)
+                              Positioned(
+                                left: 7,
+                                top: 7,
+                                child: PosterAiringStatusBadge(
+                                  status: item.tracked.airingStatus,
                                 ),
                               ),
-                              child: Text(
-                                item.provider.displayName,
-                                style: TextStyle(
-                                  color: context.appPalette.accentBright,
-                                  fontSize: 9,
-                                  fontWeight: FontWeight.w900,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 6),
-                      child: Text(
-                        item.tracked.displayTitle(widget.titlePreference),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: context.appPalette.primaryText,
-                          fontSize: 11,
-                          height: 1.05,
-                          fontWeight: FontWeight.w800,
+                          ],
                         ),
                       ),
-                    ),
-                    const SizedBox(height: 3),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 6),
-                      child: Text(
-                        item.tracked.totalEpisodes == null
-                            ? context.tr("Episode {value1}", {
-                                'value1': item.tracked.progress,
-                              })
-                            : context.tr("Episode {value1} / {value2}", {
-                                'value1': item.tracked.progress,
-                                'value2': item.tracked.totalEpisodes!,
-                              }),
-                        style: TextStyle(
-                          color: context.appPalette.mutedText,
-                          fontSize: 9,
-                        ),
-                      ),
-                    ),
-                    if (progress != null) ...[
-                      const SizedBox(height: 5),
+                      const SizedBox(height: 8),
                       Padding(
-                        padding: const EdgeInsets.fromLTRB(6, 0, 6, 6),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(99),
-                          child: LinearProgressIndicator(
-                            minHeight: 3,
-                            value: progress,
-                            color: context.appPalette.accentBright,
-                            backgroundColor: context.appPalette.primaryText
-                                .withValues(alpha: .12),
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: Text(
+                          item.tracked.displayTitle(widget.titlePreference),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: context.appPalette.primaryText,
+                            fontSize: 11,
+                            height: 1.05,
+                            fontWeight: FontWeight.w800,
                           ),
                         ),
                       ),
-                    ] else
-                      const SizedBox(height: 6),
-                  ],
+                      const SizedBox(height: 3),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: Text(
+                          item.tracked.totalEpisodes == null
+                              ? context.tr("Episode {value1}", {
+                                  'value1': item.tracked.progress,
+                                })
+                              : context.tr("Episode {value1} / {value2}", {
+                                  'value1': item.tracked.progress,
+                                  'value2': item.tracked.totalEpisodes!,
+                                }),
+                          style: TextStyle(
+                            color: context.appPalette.mutedText,
+                            fontSize: 9,
+                          ),
+                        ),
+                      ),
+                      if (progress != null) ...[
+                        const SizedBox(height: 5),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(6, 0, 6, 6),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(99),
+                            child: LinearProgressIndicator(
+                              minHeight: 3,
+                              value: progress,
+                              color: context.appPalette.accentBright,
+                              backgroundColor: context.appPalette.primaryText
+                                  .withValues(alpha: .12),
+                            ),
+                          ),
+                        ),
+                      ] else
+                        const SizedBox(height: 6),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -1048,12 +1141,14 @@ class _StatusDialog extends StatelessWidget {
     required this.item,
     required this.titlePreference,
     required this.onOpen,
+    required this.onAdjustScore,
     this.onViewSource,
   });
 
   final HomeTrackedAnime item;
   final TitleLanguagePreference titlePreference;
   final VoidCallback onOpen;
+  final VoidCallback onAdjustScore;
   final VoidCallback? onViewSource;
 
   @override
@@ -1063,13 +1158,7 @@ class _StatusDialog extends StatelessWidget {
       child: Container(
         width: 760,
         padding: const EdgeInsets.all(28),
-        decoration: BoxDecoration(
-          color: context.appPalette.surface,
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(
-            color: context.appPalette.accent.withValues(alpha: .55),
-          ),
-        ),
+        decoration: TetoBoxStyle.decoration(context.appPalette),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -1109,6 +1198,28 @@ class _StatusDialog extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 22),
+            TvFocusable(
+              onPressed: onAdjustScore,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 11,
+                ),
+                decoration: TetoBoxStyle.decoration(context.appPalette),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.star_outline_rounded, size: 18),
+                    const SizedBox(width: 8),
+                    Text(
+                      context.tr('Adjust score'),
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
             Row(
               children: [
                 Expanded(
@@ -1289,45 +1400,63 @@ class _RemoveButton extends StatelessWidget {
   }
 }
 
+Set<TrackingProvider> _visiblePendingSync(
+  AsyncValue<Set<TrackingProvider>> status,
+) => status.hasError ? const {} : status.valueOrNull ?? const {};
+
+class _PendingTrackingSyncBanner extends StatelessWidget {
+  const _PendingTrackingSyncBanner({
+    required this.providers,
+    required this.focusNode,
+    required this.retrying,
+    required this.onKeyEvent,
+    required this.onRetry,
+  });
+
+  final Set<TrackingProvider> providers;
+  final FocusNode focusNode;
+  final bool retrying;
+  final FocusOnKeyEventCallback onKeyEvent;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final names = TrackingProvider.values
+        .where(providers.contains)
+        .map((provider) => provider.displayName)
+        .join(' · ');
+    return Padding(
+      padding: const EdgeInsets.only(bottom: TetoUiSpace.control),
+      child: TetoStatusBanner(
+        tone: TetoStatusTone.warning,
+        title: context.tr('Saved locally · Sync pending'),
+        message: names,
+        actions: [
+          TetoRetryButton(
+            key: const Key('my-list-retry-sync'),
+            focusNode: focusNode,
+            onKeyEvent: onKeyEvent,
+            enabled: !retrying,
+            onPressed: onRetry,
+            compact: true,
+            label: retrying ? 'Syncing…' : 'Retry sync',
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _TrackerWarningBanner extends StatelessWidget {
   const _TrackerWarningBanner({required this.message});
 
   final String message;
 
   @override
-  Widget build(BuildContext context) {
-    return Semantics(
-      liveRegion: true,
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 12),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        decoration: BoxDecoration(
-          color: const Color(0xFF3B2600),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: const Color(0xFFB97500)),
-        ),
-        child: Row(
-          children: [
-            const Icon(
-              Icons.warning_amber_rounded,
-              color: Color(0xFFFFC15A),
-              size: 20,
-            ),
-            const SizedBox(width: 9),
-            Expanded(
-              child: Text(
-                message,
-                style: const TextStyle(
-                  color: Color(0xFFFFDEA3),
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: TetoUiSpace.control),
+    child: TetoStatusBanner(tone: TetoStatusTone.warning, message: message),
+  );
 }
 
 class _ListMessage extends StatelessWidget {
@@ -1343,24 +1472,6 @@ class _ListMessage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 58, color: context.appPalette.accentBright),
-          const SizedBox(height: 14),
-          Text(title, style: Theme.of(context).textTheme.headlineSmall),
-          const SizedBox(height: 7),
-          SizedBox(
-            width: 560,
-            child: Text(
-              body,
-              textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.bodyMedium,
-            ),
-          ),
-        ],
-      ),
-    );
+    return TetoBrowseStatus(icon: icon, title: title, message: body);
   }
 }

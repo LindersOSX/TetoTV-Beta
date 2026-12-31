@@ -11,6 +11,7 @@ String watchPartyPlayerCopy(String value) =>
 
 String? watchPartyPlayerStatus(
   WatchPartyState state, {
+  bool compact = false,
   TetoLocalizations localizations = const TetoLocalizations(
     AppLanguage.english,
   ),
@@ -20,8 +21,17 @@ String? watchPartyPlayerStatus(
   final connection = state.connection == WatchPartyConnection.connected
       ? ''
       : ' • ${localizations.text('RECONNECTING')}';
+  final hostWaitingForStreams =
+      state.isHost &&
+      state.snapshot?.media != null &&
+      !watchPartyAllGuestsReady(
+        participantCount: state.snapshot!.participantCount,
+        readyCount: state.snapshot!.readyCount,
+      );
   final status = state.isHost
-      ? 'HOST'
+      ? hostWaitingForStreams
+            ? 'WAITING FOR STREAMS'
+            : 'HOST'
       : switch (state.timelineCompatibility) {
           WatchPartyTimelineCompatibility.exact => 'EXACT SOURCE',
           WatchPartyTimelineCompatibility.compatible => 'SOURCE ALIGNED',
@@ -29,6 +39,7 @@ String? watchPartyPlayerStatus(
           WatchPartyTimelineCompatibility.differentCut => 'DIFFERENT CUT',
           WatchPartyTimelineCompatibility.unverified => 'VERIFYING',
         };
+  if (compact) return '${localizations.text(status)}$connection';
   return localizations.text('PARTY {code} • {status}{connection}', {
     'code': session.roomCode,
     'status': localizations.text(status),

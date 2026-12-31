@@ -53,7 +53,7 @@ require_command() {
 }
 
 for command_name in git curl sha256sum stat unzip tar cmake meson ninja \
-  autoconf automake libtoolize make pkg-config nasm java javac jar jq; do
+  autoconf automake libtoolize make pkg-config nasm java javac jar jq python3; do
   require_command "${command_name}"
 done
 
@@ -327,6 +327,7 @@ build_libtorrent4j_abi() {
 
   local source_copy="${arch_root}/libtorrent4j"
   cp -a -- "${source_root}" "${source_copy}"
+  python3 "${SCRIPT_DIR}/torrent_cache/prepare_sources.py" "${source_copy}"
   export ANDROID_TOOLCHAIN="${toolchain}"
   export BOOST_ROOT="${boost_root}"
   export OPENSSL_ROOT="${openssl_root}"
@@ -404,6 +405,29 @@ build_libtorrent4j() {
   done
 }
 
+# Reusing a completed stage must retain the evidence for those exact input
+# bytes. A resumed build is not a claim that every component was rebuilt today.
+reuse_evidence_sha256=''
+if [[ "${TETOTV_NATIVE_SKIP_LIBMPV:-0}" == '1' || "${TETOTV_NATIVE_SKIP_LIBTORRENT4J:-0}" == '1' ]]; then
+  reuse_evidence="${OUTPUT_DIR}/REUSED_NATIVE_INPUT_PROVENANCE.json"
+  if [[ ! -f "${reuse_evidence}" && -f "${OUTPUT_DIR}/NATIVE_BUILD_PROVENANCE.json" ]]; then
+    cp -- "${OUTPUT_DIR}/NATIVE_BUILD_PROVENANCE.json" "${reuse_evidence}"
+  fi
+  [[ -s "${reuse_evidence}" ]] || { printf 'Skipped stages require prior input provenance.\n' >&2; exit 1; }
+  jq -e '.selfBuilt == true and (.outputChecksums | type == "array")' "${reuse_evidence}" >/dev/null
+  for artifact in default-arm64-v8a.jar default-armeabi-v7a.jar libtorrent4j-2.1.0-38.jar libtorrent4j-android-arm-2.1.0-38.jar libtorrent4j-android-arm64-2.1.0-38.jar; do
+    case "${artifact}" in
+      default-*) [[ "${TETOTV_NATIVE_SKIP_LIBMPV:-0}" == '1' ]] || continue ;;
+      *) [[ "${TETOTV_NATIVE_SKIP_LIBTORRENT4J:-0}" == '1' ]] || continue ;;
+    esac
+    actual="$(sha256sum "${OUTPUT_DIR}/${artifact}" | cut -d' ' -f1)  ${artifact}"
+    jq -e --arg record "${actual}" '.outputChecksums | index($record) != null' "${reuse_evidence}" >/dev/null || {
+      printf 'Reused input does not match prior provenance: %s\n' "${artifact}" >&2; exit 1
+    }
+  done
+  reuse_evidence_sha256="$(sha256sum "${reuse_evidence}" | cut -d' ' -f1)"
+fi
+
 rm -f -- "${OUTPUT_DIR}/NATIVE_BUILD_PROVENANCE.json" \
   "${OUTPUT_DIR}/SHA256SUMS"
 if [[ "${TETOTV_NATIVE_SKIP_LIBMPV:-0}" == "1" ]]; then
@@ -436,12 +460,29 @@ else
   build_libtorrent4j
 fi
 
+# A skipped/reused JNI artifact must not silently disable the bounded cache.
+mkdir -p "${WORK_DIR}/cache-verification"
+for cache_abi in armeabi-v7a arm64-v8a; do
+  if [[ "${cache_abi}" == "armeabi-v7a" ]]; then cache_artifact=libtorrent4j-android-arm-2.1.0-38.jar
+  else cache_artifact=libtorrent4j-android-arm64-2.1.0-38.jar; fi
+  cache_binary="${WORK_DIR}/cache-verification/${cache_abi}.so"
+  unzip -p "${OUTPUT_DIR}/${cache_artifact}" "lib/${cache_abi}/libtorrent4j.so" > "${cache_binary}"
+  "${NDK28}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" --dynamic --defined-only "${cache_binary}" |
+    awk '{print $NF}' | grep -Fx 'Java_dev_animetv_anime_1tv_DirectTorrentCacheNative_version' >/dev/null || {
+      printf 'JNI artifact is missing the bounded-cache extension: %s\n' "${cache_abi}" >&2
+      exit 1
+    }
+done
+
 (
   cd "${OUTPUT_DIR}"
   sha256sum -- *.jar | sort -k2 > SHA256SUMS
 )
 
 jq -n \
+  --arg reuseEvidenceSha256 "${reuse_evidence_sha256}" \
+  --argjson reusedLibmpv "${TETOTV_NATIVE_SKIP_LIBMPV:-0}" \
+  --argjson reusedLibtorrent4j "${TETOTV_NATIVE_SKIP_LIBTORRENT4J:-0}" \
   --arg buildScriptSha256 "$(sha256sum "${BASH_SOURCE[0]}" | cut -d' ' -f1)" \
   --arg ndk25Sha256 "${NDK25_SHA256}" \
   --arg ndk28Sha256 "${NDK28_SHA256}" \
@@ -449,9 +490,13 @@ jq -n \
   --arg cmake "$(cmake --version | head -n1)" \
   --arg meson "$(meson --version)" \
   --arg java "$(java -version 2>&1 | head -n1)" \
+  --arg cacheExtensionSha256 "$(cd "${SCRIPT_DIR}"; find torrent_cache -maxdepth 1 -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)" \
   --rawfile outputs "${OUTPUT_DIR}/SHA256SUMS" \
   '{schemaVersion: 1, selfBuilt: true, sourceDateEpoch: 1704067200,
     buildScriptSha256: $buildScriptSha256,
+    reusedStages: {libmpv: ($reusedLibmpv == 1), libtorrent4j: ($reusedLibtorrent4j == 1)},
+    reuseEvidenceSha256: (if $reuseEvidenceSha256 == "" then null else $reuseEvidenceSha256 end),
+    boundedCacheVersion: 1, cacheExtensionSha256: $cacheExtensionSha256,
     toolchains: {androidNdk25cSha256: $ndk25Sha256,
       androidNdk28cSha256: $ndk28Sha256},
     host: {kernel: $host, cmake: $cmake, meson: $meson, java: $java},

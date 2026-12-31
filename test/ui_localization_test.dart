@@ -1,4 +1,6 @@
 import 'dart:io';
+import 'package:anime_tv/core/desktop/desktop_shortcuts.dart';
+import 'package:anime_tv/core/localization/catalogs/catalog_registry.dart';
 
 import 'package:anime_tv/core/localization/app_language.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
@@ -24,6 +26,82 @@ Widget _app(AppLanguage language, Widget child) => MaterialApp(
 );
 
 void main() {
+  test('runtime and coverage audit share the complete catalog registry', () {
+    expect(identical(TetoLocalizations.catalogs, translationCatalogs), isTrue);
+  });
+  test('audit catches untranslated menu-action and provider-message keys', () {
+    final result = audit.auditUiLocalizationSources([
+      (
+        path: 'helper_fixture.dart',
+        content: '''
+void build() {
+  DesktopMenuAction('Missing fixture menu label', icon, callback, shortcut: 'Ctrl+C');
+  aniyomiFailureMessageKey('Missing fixture provider explanation.');
+  Text(providerName);
+  Text(externalProviderError);
+}
+''',
+      ),
+    ]);
+    expect(
+      result.missing.keys,
+      unorderedEquals([
+        'Missing fixture menu label',
+        'Missing fixture provider explanation.',
+      ]),
+    );
+    expect(
+      result.raw,
+      isEmpty,
+      reason:
+          'Provider metadata and technical shortcuts are not UI message keys.',
+    );
+  });
+  test(
+    'shared helper audit accepts translated keys and checks nested translation calls',
+    () {
+      final result = audit.auditUiLocalizationSources([
+        (
+          path: 'helper_fixture.dart',
+          content: '''
+void build() {
+  DesktopMenuAction('Copy title', icon, callback);
+  DesktopMenuAction(context.tr('Missing nested fixture label'), icon, callback);
+  aniyomiFailureMessageKey('Aniyomi provider operation failed.');
+}
+''',
+        ),
+      ]);
+      expect(result.missing.keys, ['Missing nested fixture label']);
+      expect(result.raw, isEmpty);
+    },
+  );
+  test(
+    'dynamic Windows shortcut labels and validation messages are translated',
+    () {
+      final keys = <String>{
+        for (final action in DesktopShortcutAction.values) ...[
+          action.label,
+          action.group,
+        ],
+        'That key is reserved for navigation or text editing.',
+        'That shortcut is reserved by Windows or text editing.',
+        'Use Ctrl, Alt or a function key for this action.',
+        'Already used for {action}.',
+      };
+      final missing = <String>[];
+      for (final locale in ['es', 'pt', 'fr', 'hi', 'de']) {
+        for (final key in keys) {
+          if (!translationCatalogs.any(
+            (catalog) => catalog[locale]?.containsKey(key) ?? false,
+          )) {
+            missing.add('$locale: $key');
+          }
+        }
+      }
+      expect(missing, isEmpty);
+    },
+  );
   test('app-owned literal UI messages are wired and have translations', () {
     final result = audit.auditUiLocalizations();
     expect(

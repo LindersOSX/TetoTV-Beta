@@ -13,7 +13,10 @@ void main() {
     );
     expect(manifest, contains('android:scheme="https"'));
     final authenticationActivity = RegExp(
-      r'<activity\s+[^>]*android:name="com\.discord\.socialsdk\.AuthenticationActivity"[^>]*>[\s\S]*?</activity>',
+      r'<activity-alias\s+[^>]*android:name="com\.discord\.socialsdk\.AuthenticationActivity"[^>]*>[\s\S]*?</activity-alias>',
+    ).firstMatch(manifest)?.group(0);
+    final guardedTarget = RegExp(
+      r'<activity\s+[^>]*android:name="\.DiscordAuthenticationActivity"[^>]*/>',
     ).firstMatch(manifest)?.group(0);
     final mainActivity = RegExp(
       r'<activity\s+[^>]*android:name="\.MainActivity"[^>]*>[\s\S]*?</activity>',
@@ -22,11 +25,26 @@ void main() {
     expect(
       authenticationActivity,
       isNotNull,
-      reason: 'Discord AuthenticationActivity must be declared by the app.',
+      reason: 'The SDK component must resolve to the guarded activity alias.',
     );
     expect(mainActivity, isNotNull);
     expect(authenticationActivity, contains('android:exported="true"'));
-    expect(authenticationActivity, contains('android:launchMode="singleTask"'));
+    expect(guardedTarget, isNotNull);
+    expect(guardedTarget, contains('android:launchMode="singleTask"'));
+    expect(guardedTarget, contains('android:exported="false"'));
+    expect(
+      authenticationActivity,
+      contains('android:targetActivity=".DiscordAuthenticationActivity"'),
+    );
+    expect(
+      manifest,
+      matches(
+        RegExp(
+          r'<activity\s+android:name="com\.discord\.socialsdk\.AuthenticationActivity"\s+tools:node="remove"\s*/>',
+        ),
+      ),
+    );
+    expect(guardedTarget, isNot(contains('android:taskAffinity')));
     expect(
       authenticationActivity,
       isNot(contains('android:taskAffinity')),

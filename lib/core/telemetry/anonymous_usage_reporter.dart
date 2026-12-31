@@ -104,7 +104,7 @@ String validatedAnonymousPresenceOrigin() {
   final uri = Uri.tryParse(AppConfig.anonymousPresenceBaseUrl);
   if (uri == null ||
       uri.scheme != 'https' ||
-      uri.host != 'tetotv-bot.wisp.uno' ||
+      uri.host != 'tetotv.wisp.uno' ||
       uri.port != 443 ||
       uri.userInfo.isNotEmpty ||
       uri.hasQuery ||

@@ -25,6 +25,67 @@ abstract interface class DirectTorrentPlatformClient {
   Future<bool> stop(String sessionId);
 }
 
+/// Only one native peer-stream session can own the local torrent engine.
+/// This is a recoverable playback conflict, not an application crash.
+class DirectTorrentBusyException implements Exception {
+  const DirectTorrentBusyException();
+
+  @override
+  String toString() =>
+      'Another direct torrent is still playing. Exit that player before starting a new torrent.';
+}
+
+/// A device capacity limit, not a decoder bug or an application crash.
+/// The native guard stays enabled; never expose its private paths/details.
+class DirectTorrentStorageException implements Exception {
+  const DirectTorrentStorageException({
+    this.fileLimit = false,
+    this.availableBytes,
+    this.requiredBytes,
+    this.boundedBuffer = false,
+  });
+
+  factory DirectTorrentStorageException.fromPlatformDetails(Object? details) {
+    if (details is! Map) return const DirectTorrentStorageException();
+    final available = details['availableBytes'];
+    final required = details['requiredBytes'];
+    final valid =
+        available is int &&
+        available >= 0 &&
+        required is int &&
+        required > available;
+    return DirectTorrentStorageException(
+      availableBytes: valid ? available : null,
+      requiredBytes: valid ? required : null,
+      boundedBuffer: details['boundedBuffer'] == true,
+    );
+  }
+  final bool fileLimit;
+  final int? availableBytes;
+  final int? requiredBytes;
+  final bool boundedBuffer;
+  String get reasonCode => fileLimit ? 'file_limit' : 'storage_low';
+
+  @override
+  String toString() => boundedBuffer
+      ? 'Free up space for the torrent buffer or choose a web or debrid stream.'
+      : fileLimit
+      ? 'This torrent exceeds the temporary-storage limit. Choose a smaller release or use a web/debrid stream.'
+      : 'Not enough free space for this torrent. Free up device storage, choose a smaller release, or use a web/debrid stream.';
+}
+
+/// A bounded peer-network availability failure before a playable file exists.
+/// It is eligible for the normal candidate failover, never a process crash or
+/// a Media3 decoder error. Do not expose native messages, magnets or trackers.
+class DirectTorrentMetadataTimeoutException implements Exception {
+  const DirectTorrentMetadataTimeoutException();
+  String get reasonCode => 'metadata_timeout';
+
+  @override
+  String toString() =>
+      'Torrent file information did not arrive from peers in time. Try another release or use a connected debrid service.';
+}
+
 class AndroidDirectTorrentPlatformClient
     implements DirectTorrentPlatformClient {
   const AndroidDirectTorrentPlatformClient();
@@ -150,7 +211,10 @@ class DirectTorrentStreamResolver implements StreamResolver {
           throw StateError('No torrent releases were found for this episode.');
         }
         final selected = releases.first;
-        final requestedSeason = catalogSeasonNumber(episode);
+        final requestedSeason = torrentCandidateRequestedSeason(
+          episode,
+          selected,
+        );
         requestId = _newRequestId();
         if (cancelled) return;
         late final DirectTorrentNativeSession session;
@@ -171,6 +235,20 @@ class DirectTorrentStreamResolver implements StreamResolver {
             preferredFileIndex: selected.preferredFileIndex,
           );
         } on PlatformException catch (error) {
+          if (error.code.toUpperCase() == 'DIRECT_TORRENT_STORAGE_LOW') {
+            throw DirectTorrentStorageException.fromPlatformDetails(
+              error.details,
+            );
+          }
+          if (error.code.toUpperCase() == 'DIRECT_TORRENT_FILE_LIMIT') {
+            throw const DirectTorrentStorageException(fileLimit: true);
+          }
+          if (error.code.toUpperCase() == 'DIRECT_TORRENT_METADATA_TIMEOUT') {
+            throw const DirectTorrentMetadataTimeoutException();
+          }
+          if (error.code.toUpperCase() == 'DIRECT_TORRENT_BUSY') {
+            throw const DirectTorrentBusyException();
+          }
           if (error.code.toUpperCase() == 'DIRECT_TORRENT_EPISODE_AMBIGUOUS') {
             throw const EpisodeIdentityAmbiguousException(
               reasonCode: 'episode_file_identity_ambiguous',

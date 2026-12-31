@@ -1,7 +1,11 @@
+import 'package:anime_tv/core/widgets/teto_dialog.dart';
+import 'package:anime_tv/core/widgets/teto_compact_menu.dart';
+import 'package:anime_tv/core/platform/platform_capabilities.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
 import 'dart:async';
 
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_box_style.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/features/player/presentation/watch_party_player_status.dart';
 import 'package:anime_tv/features/watch_together/application/watch_party_controller.dart';
@@ -12,9 +16,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 Future<void> showWatchPartyPlayerDialog(BuildContext context) =>
-    showDialog<void>(
+    showTetoDialog<void>(
       context: context,
-      barrierColor: const Color(0xDD000000),
+      barrierColor: PlatformCapabilities.windows
+          ? const Color(0x33000000)
+          : const Color(0xDD000000),
       builder: (_) => const WatchPartyPlayerDialog(),
     );
 
@@ -28,7 +34,7 @@ String watchPartyReadyGuestCountLabel(int count) {
   return '$safeCount ${safeCount == 1 ? 'guest' : 'guests'} ready';
 }
 
-/// Playback-safe Watch Party entry point for MPV playback.
+/// Playback-safe Watch Party entry point for both built-in players.
 ///
 /// Closing this dialog deliberately leaves the room and player attachment
 /// intact. Ending a room remains an explicit action on the full Watch Party
@@ -44,25 +50,21 @@ class WatchPartyPlayerDialog extends ConsumerStatefulWidget {
 class _WatchPartyPlayerDialogState
     extends ConsumerState<WatchPartyPlayerDialog> {
   final _copyFocus = FocusNode(debugLabel: 'player.watch-party.copy');
+  final _detailsFocus = FocusNode(debugLabel: 'player.watch-party.details');
+  final _detailsScroll = ScrollController();
   final _retryFocus = FocusNode(debugLabel: 'player.watch-party.retry');
-  final _resyncFocus = FocusNode(debugLabel: 'player.watch-party.resync');
-  final _earlierFocus = FocusNode(debugLabel: 'player.watch-party.earlier');
-  final _laterFocus = FocusNode(debugLabel: 'player.watch-party.later');
   final _closeFocus = FocusNode(debugLabel: 'player.watch-party.close');
-  final _leaveFocus = FocusNode(debugLabel: 'player.watch-party.leave');
   final _participantFocusNodes = <String, FocusNode>{};
   bool _creating = false;
-  bool _leaving = false;
   bool _createAttempted = false;
-  bool _resyncing = false;
   bool _managingParticipant = false;
   bool _participantFocusCleanupScheduled = false;
   bool _recoverParticipantFocus = false;
-  String? _localMessage;
 
   @override
   void initState() {
     super.initState();
+    _detailsFocus.addListener(_detailsFocusChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && !ref.read(watchPartyControllerProvider).isActive) {
         unawaited(_createRoom());
@@ -73,16 +75,86 @@ class _WatchPartyPlayerDialogState
   @override
   void dispose() {
     _copyFocus.dispose();
+    _detailsFocus.dispose();
+    _detailsScroll.dispose();
     _retryFocus.dispose();
-    _resyncFocus.dispose();
-    _earlierFocus.dispose();
-    _laterFocus.dispose();
     _closeFocus.dispose();
-    _leaveFocus.dispose();
     for (final node in _participantFocusNodes.values) {
       node.dispose();
     }
     super.dispose();
+  }
+
+  void _detailsFocusChanged() {
+    if (mounted) setState(() {});
+  }
+
+  KeyEventResult _handleRoomKey(FocusNode _, KeyEvent event) {
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.escape || key == LogicalKeyboardKey.goBack) {
+      if (event is KeyDownEvent) Navigator.of(context).pop();
+      return KeyEventResult.handled;
+    }
+    if (!ref.read(watchPartyControllerProvider).isActive) {
+      return KeyEventResult.ignored;
+    }
+    final directional =
+        key == LogicalKeyboardKey.arrowUp ||
+        key == LogicalKeyboardKey.arrowDown ||
+        key == LogicalKeyboardKey.arrowLeft ||
+        key == LogicalKeyboardKey.arrowRight;
+    if (!directional) return KeyEventResult.ignored;
+    final pressed = event is KeyDownEvent || event is KeyRepeatEvent;
+    if (_copyFocus.hasPrimaryFocus) {
+      // The code is the first and only top-level action. Never let an edge
+      // direction escape to the player or open the app navigation underneath.
+      if (pressed && key == LogicalKeyboardKey.arrowDown) {
+        final firstParticipant = _participantFocusNodes.values
+            .where((node) => node.context != null && node.canRequestFocus)
+            .firstOrNull;
+        if (firstParticipant != null) {
+          firstParticipant.requestFocus();
+        } else if (_detailsScroll.hasClients &&
+            _detailsScroll.position.maxScrollExtent > 0) {
+          _detailsFocus.requestFocus();
+        }
+      }
+      return KeyEventResult.handled;
+    }
+    if (_detailsFocus.hasPrimaryFocus) {
+      if (!pressed) return KeyEventResult.handled;
+      if (key == LogicalKeyboardKey.arrowLeft ||
+          key == LogicalKeyboardKey.arrowRight ||
+          (key == LogicalKeyboardKey.arrowUp &&
+              (!_detailsScroll.hasClients || _detailsScroll.offset <= 1))) {
+        _copyFocus.requestFocus();
+      } else if (_detailsScroll.hasClients) {
+        final position = _detailsScroll.position;
+        _detailsScroll.jumpTo(
+          (position.pixels + (key == LogicalKeyboardKey.arrowDown ? 120 : -120))
+              .clamp(0.0, position.maxScrollExtent),
+        );
+      }
+      return KeyEventResult.handled;
+    }
+    final participants = _participantFocusNodes.values
+        .where((node) => node.context != null && node.canRequestFocus)
+        .toList(growable: false);
+    final selected = participants.indexWhere((node) => node.hasPrimaryFocus);
+    if (selected >= 0) {
+      if (selected == 0 &&
+          (key == LogicalKeyboardKey.arrowUp ||
+              key == LogicalKeyboardKey.arrowLeft)) {
+        if (pressed) _copyFocus.requestFocus();
+        return KeyEventResult.handled;
+      }
+      if (selected == participants.length - 1 &&
+          (key == LogicalKeyboardKey.arrowDown ||
+              key == LogicalKeyboardKey.arrowRight)) {
+        return KeyEventResult.handled;
+      }
+    }
+    return KeyEventResult.ignored;
   }
 
   Set<String> _actionableParticipantIds(
@@ -156,7 +228,6 @@ class _WatchPartyPlayerDialogState
     setState(() {
       _creating = true;
       _createAttempted = true;
-      _localMessage = null;
     });
     ref
         .read(watchPartyClientProvider)
@@ -166,52 +237,20 @@ class _WatchPartyPlayerDialogState
     setState(() => _creating = false);
   }
 
-  Future<void> _leaveRoom(WatchPartyRole role) async {
-    if (_leaving) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      barrierColor: const Color(0xCC000000),
-      builder: (_) => _ConfirmLeaveRoomDialog(role: role),
-    );
-    if (!mounted || confirmed != true) return;
-    setState(() => _leaving = true);
-    await ref.read(watchPartyControllerProvider.notifier).leave();
-    if (!mounted) return;
-    Navigator.of(context).pop();
-  }
-
   Future<void> _copyCode(String code) async {
     await Clipboard.setData(ClipboardData(text: code));
-    if (mounted) setState(() => _localMessage = 'Room code copied.');
-  }
-
-  Future<void> _resyncParty() async {
-    if (_resyncing) return;
-    setState(() {
-      _resyncing = true;
-      _localMessage = null;
-    });
-    final succeeded = await ref
-        .read(watchPartyControllerProvider.notifier)
-        .resyncParty();
     if (!mounted) return;
-    setState(() {
-      _resyncing = false;
-      _localMessage = succeeded
-          ? 'Everyone was moved to the host’s current scene.'
-          : 'Resync is available after playback is ready.';
-    });
-  }
-
-  void _adjustGuestSync(Duration delta) {
-    ref
-        .read(watchPartyControllerProvider.notifier)
-        .adjustGuestSyncOffset(delta);
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        content: Text(context.tr('Room code copied.')),
+        duration: const Duration(seconds: 2),
+      ),
+    );
   }
 
   Future<void> _manageParticipant(WatchPartyParticipant participant) async {
     if (_managingParticipant || participant.participantId == null) return;
-    final action = await showDialog<_ParticipantManagementAction>(
+    final action = await showTetoDialog<_ParticipantManagementAction>(
       context: context,
       barrierColor: const Color(0xCC000000),
       builder: (_) => _ManageParticipantDialog(participant: participant),
@@ -219,7 +258,6 @@ class _WatchPartyPlayerDialogState
     if (!mounted || action == null) return;
     setState(() {
       _managingParticipant = true;
-      _localMessage = null;
     });
     final controller = ref.read(watchPartyControllerProvider.notifier);
     final succeeded = switch (action) {
@@ -228,14 +266,7 @@ class _WatchPartyPlayerDialogState
       _ParticipantManagementAction.kick => await controller.kick(participant),
     };
     if (!mounted) return;
-    setState(() {
-      _managingParticipant = false;
-      if (succeeded) {
-        _localMessage = action == _ParticipantManagementAction.transferHost
-            ? 'Host controls transferred to ${participant.displayName}.'
-            : '${participant.displayName} was removed from the room.';
-      }
-    });
+    setState(() => _managingParticipant = false);
     if (succeeded) {
       _scheduleParticipantFocusCleanup(recoverFocus: true);
     }
@@ -246,12 +277,11 @@ class _WatchPartyPlayerDialogState
     final palette = context.appPalette;
     final state = ref.watch(watchPartyControllerProvider);
     final session = state.session;
-    final snapshot = state.snapshot;
     final media = MediaQuery.of(context);
     final compact = media.size.width < 720 || media.size.height < 480;
     final hasRoom = session != null;
     final participants =
-        snapshot?.participants ?? const <WatchPartyParticipant>[];
+        state.snapshot?.participants ?? const <WatchPartyParticipant>[];
     final canManageParticipants =
         state.isHost &&
         !state.membershipActionInFlight &&
@@ -266,359 +296,283 @@ class _WatchPartyPlayerDialogState
           )
         : null;
 
-    return Dialog(
-      key: const ValueKey('player-watch-party-dialog'),
-      backgroundColor: Colors.transparent,
-      insetPadding: EdgeInsets.all(compact ? 14 : 28),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 760),
-        child: DecoratedBox(
-          key: const ValueKey('player-watch-party-panel'),
-          decoration: BoxDecoration(
-            color: palette.surface.withValues(alpha: .98),
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: palette.accent.withValues(alpha: .72)),
-            boxShadow: [
-              BoxShadow(
-                color: palette.background.withValues(alpha: .78),
-                blurRadius: 34,
-                offset: const Offset(0, 14),
-              ),
-            ],
+    final panel = ConstrainedBox(
+      constraints: BoxConstraints(
+        maxWidth: PlatformCapabilities.windows ? 360 : 520,
+        maxHeight: PlatformCapabilities.windows
+            ? MediaQuery.sizeOf(context).height * .72
+            : double.infinity,
+      ),
+      child: DecoratedBox(
+        key: const ValueKey('player-watch-party-panel'),
+        decoration: BoxDecoration(
+          color: palette.surface.withValues(alpha: .98),
+          borderRadius: BorderRadius.circular(TetoBoxStyle.radius),
+          border: Border.all(color: TetoBoxStyle.outline(palette)),
+          boxShadow: [
+            BoxShadow(
+              color: palette.background.withValues(alpha: .78),
+              blurRadius: 34,
+              offset: const Offset(0, 14),
+            ),
+          ],
+        ),
+        child: Padding(
+          padding: EdgeInsets.all(
+            PlatformCapabilities.windows
+                ? 14
+                : compact
+                ? 18
+                : 24,
           ),
-          child: Padding(
-            padding: EdgeInsets.all(compact ? 18 : 24),
+          child: Semantics(
+            namesRoute: true,
+            label: context.tr(
+              hasRoom ? 'Watch Party room' : 'Start Watch Party',
+            ),
             child: FocusTraversalGroup(
               policy: OrderedTraversalPolicy(),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Icon(Icons.groups_rounded, color: palette.accentBright),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          hasRoom
-                              ? context.tr("Watch Party room")
-                              : context.tr("Start Watch Party"),
-                          style: Theme.of(context).textTheme.headlineSmall
-                              ?.copyWith(fontWeight: FontWeight.w900),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    context.tr(
-                      "Playback keeps running. Closing this panel does not end the room.",
-                    ),
-                    style: TextStyle(color: palette.mutedText),
-                  ),
-                  SizedBox(height: compact ? 14 : 20),
-                  if (hasRoom)
-                    Flexible(
-                      child: SingleChildScrollView(
-                        child: _ActivePlayerParty(
-                          roomCode: session.roomCode,
-                          watchUrl: session.watchUrl,
-                          participantCount: watchPartyViewerCount(state),
-                          readyCount: snapshot?.readyCount ?? 0,
-                          participants: participants,
-                          participantFocusNodes: _participantFocusNodes,
-                          timelineDetail: context.tr(
-                            watchPartyTimelineDetail(state),
-                          ),
-                          guestSyncOffset: state.guestSyncOffset,
-                          canManageParticipants: canManageParticipants,
-                          onManageParticipant: (participant) =>
-                              unawaited(_manageParticipant(participant)),
-                        ),
-                      ),
-                    )
-                  else if (_creating || state.isBusy)
-                    Padding(
-                      padding: EdgeInsets.symmetric(vertical: 24),
-                      child: Row(
+              child: Focus(
+                canRequestFocus: false,
+                onKeyEvent: _handleRoomKey,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (PlatformCapabilities.windows)
+                      Row(
                         children: [
-                          SizedBox.square(
-                            dimension: 26,
-                            child: CircularProgressIndicator(strokeWidth: 3),
+                          Icon(
+                            Icons.groups_rounded,
+                            size: 18,
+                            color: palette.accentBright,
                           ),
-                          SizedBox(width: 14),
-                          Text(context.tr("Creating a private room…")),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              context.tr('Watch Party'),
+                              style: const TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            key: const ValueKey('windows-watch-party-close'),
+                            tooltip: context.tr('Close'),
+                            icon: const Icon(Icons.close_rounded, size: 18),
+                            onPressed: () => Navigator.of(context).pop(),
+                          ),
                         ],
                       ),
-                    )
-                  else
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 12),
-                      child: Text(
-                        failureMessage ?? context.tr('Preparing Watch Party…'),
-                        key: const ValueKey('player-watch-party-error'),
-                        style: TextStyle(color: palette.accentBright),
+                    if (hasRoom) ...[
+                      Center(
+                        child: _RoomCode(
+                          roomCode: session.roomCode,
+                          focusNode: _copyFocus,
+                          onPressed: () =>
+                              unawaited(_copyCode(session.roomCode)),
+                        ),
                       ),
-                    ),
-                  if (state.message case final message?
-                      when hasRoom && message.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    Text(
-                      watchPartyPlayerCopy(message),
-                      style: TextStyle(color: palette.mutedText),
-                    ),
-                  ],
-                  if (_localMessage case final message?) ...[
-                    const SizedBox(height: 10),
-                    Text(
-                      message,
-                      key: const ValueKey('player-watch-party-message'),
-                      style: TextStyle(color: palette.accentBright),
-                    ),
-                  ],
-                  const SizedBox(height: 18),
-                  Wrap(
-                    spacing: 10,
-                    runSpacing: 10,
-                    children: [
-                      if (hasRoom && state.isHost)
-                        FocusTraversalOrder(
-                          order: const NumericFocusOrder(1),
-                          child: _DialogAction(
-                            key: const ValueKey('player-watch-party-resync'),
-                            focusNode: _resyncFocus,
-                            autofocus: false,
-                            icon: Icons.sync_rounded,
-                            label: _resyncing
-                                ? context.tr("Resyncing…")
-                                : context.tr("Resync party"),
-                            onPressed: _resyncing
-                                ? () {}
-                                : () => unawaited(_resyncParty()),
-                          ),
-                        ),
-                      if (hasRoom && !state.isHost) ...[
-                        FocusTraversalOrder(
-                          order: const NumericFocusOrder(1),
-                          child: _DialogAction(
-                            key: const ValueKey(
-                              'player-watch-party-sync-earlier',
-                            ),
-                            focusNode: _earlierFocus,
-                            autofocus: false,
-                            icon: Icons.fast_rewind_rounded,
-                            label: context.tr("5s earlier"),
-                            onPressed: () =>
-                                _adjustGuestSync(const Duration(seconds: -5)),
-                          ),
-                        ),
-                        FocusTraversalOrder(
-                          order: const NumericFocusOrder(2),
-                          child: _DialogAction(
-                            key: const ValueKey(
-                              'player-watch-party-sync-later',
-                            ),
-                            focusNode: _laterFocus,
-                            icon: Icons.fast_forward_rounded,
-                            label: context.tr("5s later"),
-                            onPressed: () =>
-                                _adjustGuestSync(const Duration(seconds: 5)),
-                          ),
-                        ),
-                        if (state.guestSyncOffset != Duration.zero)
-                          FocusTraversalOrder(
-                            order: const NumericFocusOrder(3),
-                            child: _DialogAction(
+                      if (participants.isNotEmpty) ...[
+                        const SizedBox(height: 16),
+                        Flexible(
+                          child: Focus(
+                            focusNode: _detailsFocus,
+                            child: Container(
                               key: const ValueKey(
-                                'player-watch-party-sync-reset',
+                                'player-watch-party-details-viewport',
                               ),
-                              icon: Icons.restore_rounded,
-                              label: context.tr("Reset sync"),
-                              onPressed: () => ref
-                                  .read(watchPartyControllerProvider.notifier)
-                                  .resetGuestSyncOffset(),
+                              padding: const EdgeInsets.all(6),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(
+                                  TetoBoxStyle.radius,
+                                ),
+                                border: Border.all(
+                                  width: 2,
+                                  color: _detailsFocus.hasPrimaryFocus
+                                      ? palette.accentBright
+                                      : Colors.transparent,
+                                ),
+                              ),
+                              child: SingleChildScrollView(
+                                controller: _detailsScroll,
+                                padding: const EdgeInsets.all(4),
+                                child: _CompactParticipantPreview(
+                                  participants: participants,
+                                  participantFocusNodes: _participantFocusNodes,
+                                  canManageParticipants: canManageParticipants,
+                                  onManageParticipant: (participant) =>
+                                      unawaited(
+                                        _manageParticipant(participant),
+                                      ),
+                                ),
+                              ),
                             ),
                           ),
+                        ),
                       ],
-                      if (hasRoom)
-                        FocusTraversalOrder(
-                          order: const NumericFocusOrder(4),
-                          child: _DialogAction(
-                            key: const ValueKey('player-watch-party-copy'),
-                            focusNode: _copyFocus,
-                            autofocus: true,
-                            icon: Icons.copy_rounded,
-                            label: context.tr("Copy code"),
-                            onPressed: () =>
-                                unawaited(_copyCode(session.roomCode)),
+                    ] else ...[
+                      Row(
+                        children: [
+                          Icon(
+                            Icons.groups_rounded,
+                            color: palette.accentBright,
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              context.tr('Start Watch Party'),
+                              style: Theme.of(context).textTheme.headlineSmall
+                                  ?.copyWith(fontWeight: FontWeight.w900),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      if (_creating || state.isBusy)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 16),
+                          child: Row(
+                            children: [
+                              const SizedBox.square(
+                                dimension: 26,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 3,
+                                ),
+                              ),
+                              const SizedBox(width: 14),
+                              Expanded(
+                                child: Text(
+                                  context.tr('Creating a private room…'),
+                                ),
+                              ),
+                            ],
                           ),
                         )
-                      else if (!_creating && !state.isBusy)
-                        FocusTraversalOrder(
-                          order: const NumericFocusOrder(1),
-                          child: _DialogAction(
-                            key: const ValueKey('player-watch-party-retry'),
-                            focusNode: _retryFocus,
-                            autofocus: true,
-                            icon: Icons.refresh_rounded,
-                            label: context.tr("Try again"),
-                            onPressed: () => unawaited(_createRoom()),
+                      else
+                        Text(
+                          failureMessage ??
+                              context.tr('Preparing Watch Party…'),
+                          key: const ValueKey('player-watch-party-error'),
+                          style: TextStyle(color: palette.accentBright),
+                        ),
+                      const SizedBox(height: 18),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 10,
+                        children: [
+                          if (!_creating && !state.isBusy)
+                            _DialogAction(
+                              key: const ValueKey('player-watch-party-retry'),
+                              focusNode: _retryFocus,
+                              autofocus: true,
+                              icon: Icons.refresh_rounded,
+                              label: context.tr('Try again'),
+                              onPressed: () => unawaited(_createRoom()),
+                            ),
+                          _DialogAction(
+                            key: const ValueKey('player-watch-party-close'),
+                            focusNode: _closeFocus,
+                            autofocus: _creating || state.isBusy,
+                            icon: Icons.close_rounded,
+                            label: context.tr('Close'),
+                            onPressed: () => Navigator.of(context).pop(),
                           ),
-                        ),
-                      FocusTraversalOrder(
-                        order: const NumericFocusOrder(5),
-                        child: _DialogAction(
-                          key: const ValueKey('player-watch-party-close'),
-                          focusNode: _closeFocus,
-                          autofocus: !hasRoom && (_creating || state.isBusy),
-                          icon: Icons.close_rounded,
-                          label: context.tr("Close"),
-                          onPressed: () => Navigator.of(context).pop(),
-                        ),
+                        ],
                       ),
-                      if (hasRoom)
-                        FocusTraversalOrder(
-                          order: const NumericFocusOrder(6),
-                          child: _DialogAction(
-                            key: const ValueKey('player-watch-party-leave'),
-                            focusNode: _leaveFocus,
-                            icon: session.role == WatchPartyRole.host
-                                ? Icons.stop_circle_outlined
-                                : Icons.logout_rounded,
-                            label: _leaving
-                                ? context.tr("Leaving…")
-                                : session.role == WatchPartyRole.host
-                                ? context.tr("End room")
-                                : context.tr("Leave room"),
-                            onPressed: _leaving
-                                ? () {}
-                                : () => unawaited(_leaveRoom(session.role)),
-                          ),
-                        ),
                     ],
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
         ),
       ),
     );
+    if (PlatformCapabilities.windows) {
+      return TetoAnchoredPanel(
+        key: const ValueKey('player-watch-party-dialog'),
+        maxWidth: 360,
+        maxHeight: MediaQuery.sizeOf(context).height * .8,
+        child: Material(type: MaterialType.transparency, child: panel),
+      );
+    }
+    return Dialog(
+      key: const ValueKey('player-watch-party-dialog'),
+      backgroundColor: Colors.transparent,
+      insetPadding: EdgeInsets.all(compact ? 14 : 28),
+      child: panel,
+    );
   }
 }
 
-class _ActivePlayerParty extends StatelessWidget {
-  const _ActivePlayerParty({
+/// The code itself remains copyable; an extra button and footer are unnecessary.
+class _RoomCode extends StatelessWidget {
+  const _RoomCode({
     required this.roomCode,
-    required this.watchUrl,
-    required this.participantCount,
-    required this.readyCount,
-    required this.participants,
-    required this.participantFocusNodes,
-    required this.timelineDetail,
-    required this.guestSyncOffset,
-    required this.canManageParticipants,
-    required this.onManageParticipant,
+    required this.focusNode,
+    required this.onPressed,
   });
-
   final String roomCode;
-  final Uri watchUrl;
-  final int participantCount;
-  final int readyCount;
-  final List<WatchPartyParticipant> participants;
-  final Map<String, FocusNode> participantFocusNodes;
-  final String timelineDetail;
-  final Duration guestSyncOffset;
-  final bool canManageParticipants;
-  final ValueChanged<WatchPartyParticipant> onManageParticipant;
+  final FocusNode focusNode;
+  final VoidCallback onPressed;
 
   @override
   Widget build(BuildContext context) {
     final palette = context.appPalette;
-    final details = Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Container(
+    if (PlatformCapabilities.windows) {
+      return Tooltip(
+        message: context.tr('Copy code'),
+        child: TextButton.icon(
           key: const ValueKey('player-watch-party-room-code-action'),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            color: palette.selectableSurface,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: palette.accentBright.withValues(alpha: .42),
+          focusNode: focusNode,
+          autofocus: true,
+          onPressed: onPressed,
+          icon: const Icon(Icons.copy_rounded, size: 18),
+          label: Text(
+            roomCode,
+            key: const ValueKey('player-watch-party-room-code'),
+            style: TextStyle(
+              fontSize: 24,
+              letterSpacing: 3,
+              color: palette.accentBright,
+              fontWeight: FontWeight.w700,
             ),
           ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                roomCode,
-                key: const ValueKey('player-watch-party-room-code'),
-                style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-                  color: palette.accentBright,
-                  fontWeight: FontWeight.w900,
-                  letterSpacing: 4,
-                ),
+        ),
+      );
+    }
+    return Semantics(
+      label: context.tr('Room code'),
+      child: TvFocusable(
+        key: const ValueKey('player-watch-party-room-code-action'),
+        focusNode: focusNode,
+        autofocus: true,
+        focusScale: 1,
+        onPressed: onPressed,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+          decoration: TetoBoxStyle.decoration(
+            palette,
+            color: palette.selectableSurface,
+          ),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              roomCode,
+              key: const ValueKey('player-watch-party-room-code'),
+              maxLines: 1,
+              style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+                color: palette.accentBright,
+                fontWeight: FontWeight.w900,
+                letterSpacing: 4,
               ),
-              const SizedBox(width: 8),
-              Icon(Icons.people_outline_rounded, color: palette.accentBright),
-            ],
+            ),
           ),
         ),
-        const SizedBox(height: 8),
-        Text(
-          '${context.tr(participantCount == 1 ? '{count} person watching' : '{count} people watching', {'count': participantCount < 0 ? 0 : participantCount})} • '
-          '${context.tr(readyCount == 1 ? '{count} guest ready' : '{count} guests ready', {'count': readyCount < 0 ? 0 : readyCount})}',
-          style: TextStyle(color: palette.mutedText),
-        ),
-        const SizedBox(height: 6),
-        Text(
-          guestSyncOffset == Duration.zero
-              ? timelineDetail
-              : context.tr('{timeline} • local adjustment {offset}s', {
-                  'timeline': timelineDetail,
-                  'offset':
-                      '${guestSyncOffset.isNegative ? '-' : '+'}${guestSyncOffset.abs().inSeconds}',
-                }),
-          key: const ValueKey('player-watch-party-timeline-status'),
-          style: TextStyle(
-            color: palette.accentBright,
-            fontSize: 12,
-            fontWeight: FontWeight.w800,
-          ),
-        ),
-        const SizedBox(height: 10),
-        _CompactParticipantPreview(
-          participants: participants,
-          participantFocusNodes: participantFocusNodes,
-          canManageParticipants: canManageParticipants,
-          onManageParticipant: onManageParticipant,
-        ),
-        const SizedBox(height: 10),
-        Text(
-          context.tr(
-            "Share this room code to invite someone from TetoTV or the Watch Party website.",
-          ),
-          style: const TextStyle(fontWeight: FontWeight.w700),
-        ),
-        const SizedBox(height: 6),
-        Text(
-          watchUrl.toString(),
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(color: palette.mutedText, fontSize: 12),
-        ),
-        const SizedBox(height: 8),
-        Text(
-          context.tr(
-            "Room timing, public show identity, and a privacy-preserving source hint are synchronized. Stream URLs, tokens, headers, and video data stay on each viewer’s device.",
-          ),
-          style: TextStyle(color: palette.mutedText, fontSize: 12),
-        ),
-      ],
+      ),
     );
-    return details;
   }
 }
 
@@ -637,43 +591,37 @@ class _CompactParticipantPreview extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final palette = context.appPalette;
-    if (participants.isEmpty) {
-      return Text(
-        context.tr("Participant profiles will appear here as people join."),
-        key: const ValueKey('player-watch-party-participants-empty'),
-        style: TextStyle(color: palette.mutedText, fontSize: 12),
+    final people = <Widget>[
+      for (final participant in participants)
+        _ParticipantChip(
+          key: ValueKey(
+            'player-watch-party-participant-${_participantStableKey(participant)}',
+          ),
+          participant: participant,
+          focusNode: participant.participantId == null
+              ? null
+              : participantFocusNodes[participant.participantId],
+          onPressed:
+              canManageParticipants &&
+                  participant.role == WatchPartyRole.guest &&
+                  participant.participantId != null
+              ? () => onManageParticipant(participant)
+              : null,
+        ),
+    ];
+    if (PlatformCapabilities.windows) {
+      return Column(
+        key: const ValueKey('player-watch-party-participants'),
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: people,
       );
     }
-    return Container(
+    return Wrap(
       key: const ValueKey('player-watch-party-participants'),
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        color: palette.background.withValues(alpha: .55),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        children: [
-          for (final participant in participants)
-            _ParticipantChip(
-              key: ValueKey(
-                'player-watch-party-participant-${_participantStableKey(participant)}',
-              ),
-              participant: participant,
-              focusNode: participant.participantId == null
-                  ? null
-                  : participantFocusNodes[participant.participantId],
-              onPressed:
-                  canManageParticipants &&
-                      participant.role == WatchPartyRole.guest &&
-                      participant.participantId != null
-                  ? () => onManageParticipant(participant)
-                  : null,
-            ),
-        ],
-      ),
+      alignment: WrapAlignment.center,
+      spacing: 10,
+      runSpacing: 10,
+      children: people,
     );
   }
 }
@@ -699,14 +647,20 @@ class _ParticipantChip extends StatelessWidget {
     final palette = context.appPalette;
     final avatarUrl = participant.avatarUrl;
     final chip = Container(
-      constraints: const BoxConstraints(maxWidth: 190),
+      constraints: BoxConstraints(
+        maxWidth: PlatformCapabilities.windows ? double.infinity : 190,
+      ),
       padding: const EdgeInsets.fromLTRB(5, 5, 9, 5),
       decoration: BoxDecoration(
         color: palette.selectableSurface,
-        borderRadius: BorderRadius.circular(999),
+        borderRadius: BorderRadius.circular(
+          PlatformCapabilities.windows ? 8 : 999,
+        ),
       ),
       child: Row(
-        mainAxisSize: MainAxisSize.min,
+        mainAxisSize: PlatformCapabilities.windows
+            ? MainAxisSize.max
+            : MainAxisSize.min,
         children: [
           CircleAvatar(
             radius: 13,
@@ -731,25 +685,9 @@ class _ParticipantChip extends StatelessWidget {
               style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
             ),
           ),
-          const SizedBox(width: 5),
-          Icon(
-            participant.role == WatchPartyRole.host
-                ? Icons.star_rounded
-                : participant.ready
-                ? Icons.check_circle_rounded
-                : Icons.hourglass_empty_rounded,
-            size: 15,
-            color: participant.role == WatchPartyRole.host || participant.ready
-                ? palette.accentBright
-                : palette.mutedText,
-          ),
-          if (onPressed != null) ...[
+          if (participant.role == WatchPartyRole.host) ...[
             const SizedBox(width: 5),
-            Icon(
-              Icons.admin_panel_settings_outlined,
-              size: 15,
-              color: palette.accentBright,
-            ),
+            Icon(Icons.star_rounded, size: 15, color: palette.accentBright),
           ],
         ],
       ),
@@ -761,6 +699,18 @@ class _ParticipantChip extends StatelessWidget {
       child: TvFocusable(
         focusNode: focusNode,
         onPressed: onPressed!,
+        onFocusChanged: (focused) {
+          final participantContext = focusNode?.context;
+          if (focused && participantContext != null) {
+            unawaited(
+              Scrollable.ensureVisible(
+                participantContext,
+                alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+                duration: const Duration(milliseconds: 120),
+              ),
+            );
+          }
+        },
         focusScale: 1.025,
         borderRadius: BorderRadius.circular(999),
         child: chip,
@@ -813,46 +763,6 @@ class _ManageParticipantDialog extends StatelessWidget {
   );
 }
 
-class _ConfirmLeaveRoomDialog extends StatelessWidget {
-  const _ConfirmLeaveRoomDialog({required this.role});
-
-  final WatchPartyRole role;
-
-  @override
-  Widget build(BuildContext context) {
-    final host = role == WatchPartyRole.host;
-    return AlertDialog(
-      title: Text(
-        host
-            ? context.tr("End Watch Party room?")
-            : context.tr("Leave this room?"),
-      ),
-      content: Text(
-        host
-            ? context.tr(
-                "This ends the room for every participant. Playback on your device keeps running.",
-              )
-            : context.tr(
-                "You will stop following the host. Playback on your device keeps running.",
-              ),
-      ),
-      actions: [
-        _DialogAction(
-          icon: Icons.close_rounded,
-          label: context.tr("Cancel"),
-          autofocus: true,
-          onPressed: () => Navigator.of(context).pop(false),
-        ),
-        _DialogAction(
-          icon: host ? Icons.stop_circle_outlined : Icons.logout_rounded,
-          label: host ? context.tr("End room") : context.tr("Leave room"),
-          onPressed: () => Navigator.of(context).pop(true),
-        ),
-      ],
-    );
-  }
-}
-
 class _DialogAction extends StatelessWidget {
   const _DialogAction({
     required this.icon,
@@ -870,25 +780,35 @@ class _DialogAction extends StatelessWidget {
   final bool autofocus;
 
   @override
-  Widget build(BuildContext context) => TvFocusable(
-    focusNode: focusNode,
-    autofocus: autofocus,
-    onPressed: onPressed,
-    borderRadius: BorderRadius.circular(10),
-    child: Container(
-      padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 11),
-      decoration: BoxDecoration(
-        color: context.appPalette.selectableSurface,
-        borderRadius: BorderRadius.circular(10),
+  Widget build(BuildContext context) {
+    final palette = context.appPalette;
+    return TvFocusable(
+      focusNode: focusNode,
+      autofocus: autofocus,
+      onPressed: onPressed,
+      borderRadius: BorderRadius.circular(TetoBoxStyle.radius),
+      focusScale: 1.02,
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 52),
+        padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 11),
+        decoration: TetoBoxStyle.decoration(
+          palette,
+          color: palette.selectableSurface,
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 19),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text(
+                label,
+                style: const TextStyle(fontWeight: FontWeight.w800),
+              ),
+            ),
+          ],
+        ),
       ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 19),
-          const SizedBox(width: 8),
-          Text(label, style: const TextStyle(fontWeight: FontWeight.w800)),
-        ],
-      ),
-    ),
-  );
+    );
+  }
 }

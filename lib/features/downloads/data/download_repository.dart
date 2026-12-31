@@ -84,6 +84,7 @@ class DownloadRepository {
       job.toDatabase(),
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+    await _recordJobFailure(database, job);
   }
 
   Future<void> upsertJobs(Iterable<DownloadJob> jobs) async {
@@ -101,6 +102,33 @@ class DownloadRepository {
       }
       await batch.commit(noResult: true);
     });
+    for (final job in values) {
+      await _recordJobFailure(database, job);
+    }
+  }
+
+  Future<void> _recordJobFailure(Database database, DownloadJob job) async {
+    if (job.status != DownloadJobStatus.failed) return;
+    final code = job.errorCode;
+    final safeCode = code != null && RegExp(r'^[a-z0-9_]{1,64}$').hasMatch(code)
+        ? code
+        : 'unknown';
+    try {
+      // Never include the download's title, media/job ID, file or source URL.
+      await persistDiagnosticEvent(
+        database,
+        component: 'download-failure',
+        severity: 'error',
+        message: 'Offline download failed ($safeCode)',
+        context: {
+          'status': 'failed',
+          'reason_code': safeCode,
+          'transport': job.transport.name,
+        },
+      );
+    } catch (_) {
+      /* Diagnostic storage cannot break the persistent queue. */
+    }
   }
 
   /// Atomically replaces the single resumable season request.

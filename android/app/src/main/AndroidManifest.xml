@@ -1,4 +1,5 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -6,6 +7,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
     <uses-permission android:name="com.android.providers.tv.permission.WRITE_EPG_DATA" />
 
     <!--
@@ -106,17 +108,27 @@
             link; a null/custom affinity would strand that callback outside
             the task holding the SDK's pending authorization session.
         -->
+        <!-- Replace the library's unguarded entry with a compatible alias. The
+             SDK uses this exact component name for explicit authorization. -->
         <activity
             android:name="com.discord.socialsdk.AuthenticationActivity"
-            android:exported="true"
-            android:launchMode="singleTask">
+            tools:node="remove" />
+        <activity
+            android:name=".DiscordAuthenticationActivity"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:exported="false"
+            android:launchMode="singleTask" />
+        <activity-alias
+            android:name="com.discord.socialsdk.AuthenticationActivity"
+            android:targetActivity=".DiscordAuthenticationActivity"
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="discord-1536801401710055474" />
             </intent-filter>
-        </activity>
+        </activity-alias>
 
         <receiver
             android:name=".AiringReminderReceiver"
@@ -207,12 +219,9 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
-        <service
-            android:name=".aniyomi.AniyomiIsolatedService"
-            android:exported="false"
-            android:isolatedProcess="true"
-            android:process=":aniyomi_worker"
-            android:stopWithTask="true" />
+        <receiver
+            android:name=".TestApkInstallReceiver"
+            android:exported="false" />
     </application>
 
     <queries>

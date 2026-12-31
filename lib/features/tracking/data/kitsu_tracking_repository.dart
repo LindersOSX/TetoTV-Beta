@@ -1,11 +1,15 @@
 import 'package:anime_tv/features/tracking/domain/tracking_repository.dart';
+import 'package:anime_tv/features/tracking/domain/anime_tracking_editor.dart';
 import 'package:dio/dio.dart';
+import 'package:anime_tv/core/network/service_health_interceptor.dart';
 
 class KitsuTrackingRepository
     implements
         TrackingRepository,
         ExternalIdTrackingRepository,
-        RatingTrackingRepository {
+        AutomaticCompletionTrackingRepository,
+        RatingTrackingRepository,
+        AnimeTrackingEditorRepository {
   KitsuTrackingRepository({required String accessToken, Dio? dio})
     : _dio =
           dio ??
@@ -22,10 +26,46 @@ class KitsuTrackingRepository
               followRedirects: false,
               maxRedirects: 0,
             ),
-          );
+          ) {
+    withServiceHealthMonitoring(_dio, MonitoredService.kitsu);
+  }
 
   final Dio _dio;
   String? _cachedUserId;
+
+  @override
+  Future<AnimeTrackingEditorState> readAnimeEditor(TrackingMediaIds ids) async {
+    final entry = await _entry(await _resolveMediaId(ids));
+    final attributes = _map(entry?['attributes']);
+    final score = (attributes['ratingTwenty'] as num?)?.toDouble();
+    return AnimeTrackingEditorState(
+      scale: AnimeScoreScale.kitsu,
+      score: score == null || score == 0 ? null : score / 2,
+      status: parseEditorStatus(attributes['status'], const {
+        'current': TrackingListStatus.watching,
+        'planned': TrackingListStatus.planToWatch,
+        'completed': TrackingListStatus.completed,
+        'dropped': TrackingListStatus.dropped,
+        'on_hold': TrackingListStatus.onHold,
+      }),
+    );
+  }
+
+  @override
+  Future<void> updateAnimeScore({
+    required TrackingMediaIds ids,
+    required double? score,
+    required AnimeScoreScale expectedScale,
+  }) async {
+    AnimeScoreScale.kitsu.validate(score);
+    final entry = await _entry(await _resolveMediaId(ids));
+    if (entry == null) {
+      throw StateError('This tracker entry changed. Reload before rating.');
+    }
+    // The editor only rates an existing entry. Do not recreate a removed
+    // entry as Planning if it disappeared between the editor read and Save.
+    await _patchEntry(entry, {'ratingTwenty': _ratingTwenty(score)});
+  }
 
   @override
   Future<List<TrackedAnime>> list(TrackingListStatus status) async {
@@ -171,6 +211,42 @@ class KitsuTrackingRepository
     mediaId: await _resolveMediaId(ids),
     completedEpisodes: completedEpisodes,
   );
+
+  @override
+  Future<void> updateProgressAndCompletion({
+    required TrackingMediaIds ids,
+    required int completedEpisodes,
+  }) async {
+    if (completedEpisodes <= 0) {
+      throw ArgumentError.value(completedEpisodes, 'completedEpisodes');
+    }
+    final mediaId = await _resolveMediaId(ids);
+    final response = await _dio.get<Map<String, dynamic>>(
+      '/anime/$mediaId',
+      queryParameters: const {'fields[anime]': 'episodeCount,status'},
+    );
+    final anime = _map(response.data?['data']);
+    if (anime['type'] != 'anime' || _resourceId(anime) != '$mediaId') {
+      throw const FormatException('Kitsu completion metadata did not match.');
+    }
+    final attributes = _map(anime['attributes']);
+    await updateProgress(
+      mediaId: mediaId,
+      completedEpisodes: completedEpisodes,
+    );
+    if (trackingSeriesIsComplete(
+      completedEpisodes: completedEpisodes,
+      totalEpisodes: attributes['episodeCount'] is int
+          ? attributes['episodeCount'] as int
+          : null,
+      finishedAiring: attributes['status'] == 'finished',
+    )) {
+      await updateStatus(
+        mediaId: mediaId,
+        status: TrackingListStatus.completed,
+      );
+    }
+  }
 
   @override
   Future<void> updateStatus({

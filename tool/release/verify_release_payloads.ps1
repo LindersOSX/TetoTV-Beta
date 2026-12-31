@@ -20,7 +20,10 @@ param(
 
     [string]$NativeLicenseReviewSha256 = "",
 
-    [string]$UnreviewedBetaDeclarationSha256 = ""
+    [string]$UnreviewedBetaDeclarationSha256 = "",
+
+    [ValidatePattern('^(?:0\.[1-9][0-9]{0,4}|1\.(?:0|[1-9][0-9]{0,4}))$')][string]$PublicVersion = '',
+    [ValidateRange(0,999999999)][int]$PublicBuildNumber = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,18 +33,25 @@ $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $pubspecText = Get-Content -LiteralPath (Join-Path $repositoryRoot "pubspec.yaml") -Raw
 $versionMatch = [regex]::Match(
     $pubspecText,
-    '(?m)^version:\s*((?<major>[12])\.\d+\.\d+)\+(?<code>\d+)\s*$'
+    '(?m)^version:\s*((?<major>[12])\.\d+(?:\.\d+)?)\+(?<code>\d+)\s*$'
 )
 if (-not $versionMatch.Success) {
-    throw "pubspec.yaml does not contain a supported Public 1.x or Beta 2.x version and Android build code."
+    throw "pubspec.yaml does not contain a supported Public 1.x or Beta 1.x.x/legacy 2.x.x version and Android build code."
 }
 
 $versionName = $versionMatch.Groups[1].Value
-$versionMajor = [int]$versionMatch.Groups['major'].Value
 $buildCode = $versionMatch.Groups['code'].Value
-$expectedMajor = if ($Channel -eq "Public") { 1 } else { 2 }
-if ($versionMajor -ne $expectedMajor) {
-    throw "$Channel releases require a $expectedMajor.x version; pubspec.yaml contains $versionName."
+if ($PublicVersion) {
+    if ($Channel -ne 'Public' -or $PublicBuildNumber -ne [long]$buildCode) {
+        throw 'Public payload must use the Public channel and match the shared build code.'
+    }
+    $versionName = $PublicVersion
+} elseif ($PublicBuildNumber -ne 0) {
+    throw 'PublicBuildNumber requires PublicVersion.'
+}
+$channelVersionPattern = if ($Channel -eq "Public") { '^(?:0\.[1-9]\d*|1\.\d+)$' } else { '^[12]\.\d+\.\d+$' }
+if ($versionName -notmatch $channelVersionPattern) {
+    throw "$Channel version shape does not match pubspec.yaml version $versionName."
 }
 
 $releaseTag = "v$versionName"
@@ -84,9 +94,12 @@ if ($checksumsInfo.Length -le 0) {
     throw "SHA256SUMS is empty."
 }
 
-& (Join-Path $PSScriptRoot "verify_release_apk.ps1") `
-    -ApkPath $resolvedApk `
-    -Channel $Channel
+$apkVerificationArguments = @{ ApkPath = $resolvedApk; Channel = $Channel }
+if ($PublicVersion) {
+    $apkVerificationArguments.PublicVersion = $PublicVersion
+    $apkVerificationArguments.PublicBuildNumber = $PublicBuildNumber
+}
+& (Join-Path $PSScriptRoot "verify_release_apk.ps1") @apkVerificationArguments
 $nativeVerificationArguments = @{
     BundlePath = $resolvedNativeSource
     # Post-release verification has the final APK and the build provenance

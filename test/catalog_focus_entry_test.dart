@@ -4,6 +4,7 @@ import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/core/tv/tv_shortcuts.dart';
 import 'package:anime_tv/features/catalog/application/catalog_providers.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
+import 'package:anime_tv/features/catalog/domain/catalog_credit_details.dart';
 import 'package:anime_tv/features/catalog/presentation/catalog_collection_screen.dart';
 import 'package:anime_tv/features/catalog/presentation/credits_screen.dart';
 import 'package:anime_tv/features/catalog/presentation/franchise_screen.dart';
@@ -19,7 +20,13 @@ void main() {
   ) async {
     await _pump(
       tester,
-      overrides: [studioAnimeProvider(1).overrideWith((_) async => const [])],
+      overrides: [
+        catalogCreditsPageProvider((
+          id: 1,
+          studio: true,
+          page: 1,
+        )).overrideWith((_) async => const CatalogCreditsPage(items: [])),
+      ],
       child: const CatalogCollectionScreen(
         id: 1,
         name: 'Example studio',
@@ -90,7 +97,7 @@ void main() {
   });
 
   testWidgets(
-    'character cards without an English voice actor are not focusable',
+    'character cards without an English voice actor open their own profile',
     (tester) async {
       await _pump(
         tester,
@@ -112,7 +119,7 @@ void main() {
       );
 
       expect(find.text('Silent card'), findsOneWidget);
-      expect(find.byType(TvFocusable), findsOneWidget);
+      expect(find.byType(TvFocusable), findsNWidgets(2));
       _expectFirstControlFocused(tester);
     },
   );

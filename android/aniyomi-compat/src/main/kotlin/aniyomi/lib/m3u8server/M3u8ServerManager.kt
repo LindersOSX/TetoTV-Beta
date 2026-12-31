@@ -1,6 +1,5 @@
 package aniyomi.lib.m3u8server
 
-import java.util.concurrent.atomic.AtomicInteger
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 
@@ -21,6 +20,10 @@ class M3u8ServerManager(
     @Suppress("UNUSED_PARAMETER") client: OkHttpClient,
     @Suppress("UNUSED_PARAMETER") fallbackClient: OkHttpClient? = null,
 ) {
+    // Managers are constructed inside a disposable worker request. Capture its
+    // scope so late callbacks cannot add metadata to a subsequent request.
+    private val request = currentRequest
+
     @Volatile
     private var ready = false
 
@@ -56,8 +59,9 @@ class M3u8ServerManager(
             }
         }
         if (userAgent != null && (userAgent.length > 1024 || hasControls(userAgent))) return null
-        bridgedCount.incrementAndGet()
-        return target.toString()
+        val url = target.toString()
+        request.record(url, PlaybackHeaders(referer, userAgent))
+        return url
     }
 
     /** Segment transforms are never executed inside the untrusted worker. */
@@ -75,13 +79,55 @@ class M3u8ServerManager(
 
     private fun hasControls(value: String): Boolean = value.any { it < ' ' || it == '\u007f' }
 
-    companion object {
-        private val bridgedCount = AtomicInteger()
+    internal data class PlaybackHeaders(val referer: String?, val userAgent: String?)
 
-        internal fun resetBridgeDiagnostics() {
-            bridgedCount.set(0)
+    private class RequestScope {
+        private val headers = LinkedHashMap<String, PlaybackHeaders?>()
+        private var bridgedCount = 0
+        private var closed = false
+
+        @Synchronized
+        fun record(url: String, value: PlaybackHeaders) {
+            if (closed) return
+            if (bridgedCount < Int.MAX_VALUE) bridgedCount++
+            if (headers.containsKey(url)) {
+                // Different mirror variants can share a locator. In that case
+                // only explicitly supplied Video headers can identify it.
+                if (headers[url] != value) headers[url] = null
+            } else if (headers.size < MAX_TRACKED_PLAYLISTS) {
+                headers[url] = value
+            }
         }
 
-        internal fun consumeBridgeCount(): Int = bridgedCount.getAndSet(0).coerceAtLeast(0)
+        @Synchronized
+        fun headersFor(url: String): PlaybackHeaders? = headers[url]
+
+        @Synchronized
+        fun consumeCount(): Int = bridgedCount.also { bridgedCount = 0 }
+
+        @Synchronized
+        fun close() {
+            closed = true
+            headers.clear()
+            bridgedCount = 0
+        }
+    }
+
+    companion object {
+        private const val MAX_TRACKED_PLAYLISTS = 64
+        @Volatile private var currentRequest = RequestScope()
+
+        @Synchronized
+        internal fun resetBridgeDiagnostics() {
+            currentRequest.close()
+            currentRequest = RequestScope()
+        }
+
+        internal fun clearRequest() = currentRequest.close()
+
+        internal fun consumeBridgeCount(): Int = currentRequest.consumeCount()
+
+        internal fun playbackHeadersFor(url: String): PlaybackHeaders? =
+            url.toHttpUrlOrNull()?.toString()?.let(currentRequest::headersFor)
     }
 }

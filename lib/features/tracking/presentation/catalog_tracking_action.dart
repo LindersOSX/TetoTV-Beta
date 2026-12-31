@@ -6,6 +6,7 @@ import 'package:anime_tv/features/tracking/application/my_list_controller.dart';
 import 'package:anime_tv/features/tracking/application/tracking_home_provider.dart';
 import 'package:anime_tv/features/tracking/domain/tracking_repository.dart';
 import 'package:anime_tv/features/tracking/presentation/tracking_status_picker.dart';
+import 'package:anime_tv/features/tracking/presentation/anime_tracking_editor_dialog.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -65,6 +66,27 @@ TrackingListStatus? _matchingStatus(
 }
 
 Future<void> manageCatalogTrackingStatus({
+  required BuildContext context,
+  required WidgetRef ref,
+  required AnimeSummary anime,
+  bool scoreFirst = false,
+}) => showAnimeTrackingEditor(
+  context: context,
+  title: anime.displayTitle(ref.read(titleLanguagePreferenceProvider)),
+  ids: TrackingMediaIds(anilistId: anime.id, malId: anime.idMal),
+  scoreFirst: scoreFirst,
+  onAllStatuses: () {
+    if (context.mounted) {
+      manageCatalogTrackingStatusOnAll(
+        context: context,
+        ref: ref,
+        anime: anime,
+      );
+    }
+  },
+);
+
+Future<void> manageCatalogTrackingStatusOnAll({
   required BuildContext context,
   required WidgetRef ref,
   required AnimeSummary anime,

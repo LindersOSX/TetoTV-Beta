@@ -9,25 +9,37 @@ class SourcePairingSession {
     required this.verificationUriComplete,
     required this.expiresAt,
     required this.pollInterval,
+    this.sourceTypes = const [],
+    this.confirmationCode,
   });
 
   final String pairingId;
   final String deviceCode;
   final String userCode;
+  String get displayCode =>
+      userCode.replaceAll(RegExp(r'[\s-]'), '').toUpperCase();
   final Uri verificationUri;
   final Uri verificationUriComplete;
   final DateTime expiresAt;
   final Duration pollInterval;
+  final List<String> sourceTypes;
+  final String? confirmationCode;
 }
 
 class SourcePairingPayload {
   const SourcePairingPayload({
     this.repositoryUrls = const [],
     this.manifestUrls = const [],
+    this.aniyomiAnimeRepositoryUrls = const [],
+    this.aniyomiMangaRepositoryUrls = const [],
+    this.httpAddonUrls = const [],
   });
 
   final List<String> repositoryUrls;
   final List<String> manifestUrls;
+  final List<String> aniyomiAnimeRepositoryUrls;
+  final List<String> aniyomiMangaRepositoryUrls;
+  final List<String> httpAddonUrls;
 }
 
 class SourcePairingPollResult {
@@ -52,17 +64,30 @@ class SourceImportSummary {
   const SourceImportSummary({
     this.repositoriesAdded = 0,
     this.manifestsAdded = 0,
+    this.aniyomiRepositoriesAdded = 0,
+    this.httpAddonsAdded = 0,
     this.errors = const [],
   });
 
   final int repositoriesAdded;
   final int manifestsAdded;
+  final int aniyomiRepositoriesAdded;
+  final int httpAddonsAdded;
   final List<String> errors;
 
-  int get totalAdded => repositoriesAdded + manifestsAdded;
+  int get totalAdded =>
+      repositoriesAdded +
+      manifestsAdded +
+      aniyomiRepositoriesAdded +
+      httpAddonsAdded;
 
   String get message {
     final added = <String>[];
+    if (httpAddonsAdded > 0) {
+      added.add(
+        '$httpAddonsAdded HTTP ${httpAddonsAdded == 1 ? 'add-on' : 'add-ons'}',
+      );
+    }
     if (repositoriesAdded > 0) {
       added.add(
         '$repositoriesAdded ${repositoriesAdded == 1 ? 'repository' : 'repositories'}',
@@ -71,6 +96,11 @@ class SourceImportSummary {
     if (manifestsAdded > 0) {
       added.add(
         '$manifestsAdded torrent ${manifestsAdded == 1 ? 'manifest' : 'manifests'}',
+      );
+    }
+    if (aniyomiRepositoriesAdded > 0) {
+      added.add(
+        '$aniyomiRepositoriesAdded Aniyomi ${aniyomiRepositoriesAdded == 1 ? 'repository' : 'repositories'}',
       );
     }
     final success = added.isEmpty

@@ -1,11 +1,11 @@
 # TetoTV privacy disclosure
 
-Effective date: September 5, 2026 (local unreleased build)
+Effective date: November 17, 2026 (local source and companion update)
 
 The stable public copy is available without an account or authentication at
-<https://tetotv-bot.wisp.uno/privacy>.
+<https://tetotv.wisp.uno/privacy>.
 
-TetoTV is an independent Android application. It has no advertising SDK or
+TetoTV is an independent Android and Windows application. It has no advertising SDK or
 third-party analytics SDK. It has no TetoTV account system and does not sell personal data.
 This disclosure describes the data handled by the app, user-installed source
 extensions and manga catalogs, the optional TetoTV pairing and Watch Party
@@ -23,7 +23,53 @@ is disabled in Public and debug/test builds. Anonymous crash reporting starts
 enabled only on genuinely new installs, with an opt-out during setup and in
 Settings. Existing installs keep their stored choice; an upgrade never turns a
 missing legacy preference on. Manually sending diagnostics always requires a
-separate user action.
+separate user action. Whenever automatic crash reporting is enabled, it uses
+the advanced format. There is no separate format preference. Imports cannot
+change the device's overall crash-reporting choice.
+
+## Automatic installation notices (no opt-out)
+
+Release builds on Android and Windows automatically send a first-launch notice
+after installation, update or detected reinstallation. This is a separate,
+mandatory app-level signal, not the optional Beta live count or crash reporting.
+It sends the platform, app version/build, event type and previous app version/build
+when known. A fresh random event ID identifies retries of that event only; it is
+not reused across installations/events and is not a device or account ID. No
+viewing history, source links, account details, model, IP address field, local
+install timestamp/revision or filesystem path is included in the payload.
+
+The first-party companion and its host necessarily process the network address
+for HTTPS delivery and short-lived abuse limits. The bot posts the minimal notice
+in the operator's installation channel on Discord, which processes it under its
+own terms. Posts remain until the operator deletes them. Hashed event receipts
+use an eight-day deduplication window, capped at 100,000, to suppress retries.
+Expired receipts are pruned when events arrive or the receiver reloads; the
+disk copy is replaced on the next successful receipt write.
+The receiver also retains aggregate counts by app version, Android/Windows,
+installed Beta/Public channel and transition category, plus first/latest server
+receipt times and the latest reported build, until the operator deletes its
+private persistent store. Only administrators can run `/installs`, which publishes
+aggregate totals to everyone who can view the chosen Discord channel. Only the
+requesting administrator can navigate or refresh that shared report; any viewer
+can read a private Info explanation. The controls encode the administrator's
+already-public Discord user ID in the message, not in installation statistics
+storage. Counting begins when statistics support is first started; bot updates
+preserve existing counters. Older notices
+are not reconstructed from retry hashes. No long-lived installation identifier,
+account/device identity or individual viewing activity is kept by this receiver.
+
+The app keeps a local last-observed build/install revision and bounded queue,
+separate from settings/account exports. This local state is not transmitted.
+It retries while active with backoff and expires queued events after seven days.
+Offline/never-opened apps cannot report installation at installer completion.
+Resets/cleared app data may look like a first launch; existing installations that
+first adopt this feature are labeled first observed, not proven new installs.
+Portable same-build replacement is not guaranteed to be distinguishable from
+reopening the same build. These client-reported notices are not verified unique
+user counts, and delivery is best effort rather than lossless.
+
+Existing optional live-count/crash preferences are not enabled or changed by
+this feature. Debug/test runners do not send installation events.
 
 ## Data kept on the device
 
@@ -124,6 +170,107 @@ the document provider/location chosen by the user can have its own storage or
 cloud-sync behavior. Exported files remain outside app-private storage and must
 be deleted separately, even after TetoTV data is reset or the app is uninstalled.
 
+## Local settings backup and test APKs
+
+**Settings → System → Storage & reset → Backup & transfer** is separate from
+the manga-library backup described above. It exports portable app preferences,
+profiles, saved account/debrid/Discord/media-server tokens and source
+credentials, reader/cover preferences, source repositories and per-series
+settings in a local file, with optional password protection. No minimum password
+length is imposed; longer passwords provide better protection. Protected files
+use AES-256-GCM, and passwords are not stored or recoverable. Saving without a
+password requires a warning and explicit confirmation because the file contains
+readable login tokens: anyone with it may access your accounts. Keep the file
+private and delete it after moving it between your own devices.
+
+The Android document picker requests a local folder or USB destination with
+transient file access. TetoTV makes no network request for file backup/export/import,
+does not use the share sheet, and does not send backups to TetoTV or Discord.
+Do not select a syncing destination if you want the file to stay offline;
+Android document providers are separate applications with their own behavior.
+Exported files remain outside TetoTV storage and must be deleted separately.
+
+The separate **Transfer over Wi-Fi** option opens an explicitly requested,
+foreground-only connection on private IPv4 network interfaces. Android's nearby
+discovery advertises only a generic device label, random public session identifier,
+private address and temporary port. It never advertises login details or the
+six-digit code. Enter the receiving device's code on the sending device and
+choose **Send setup**; no camera, QR link, clipboard or password is needed.
+SRP-6a mutual authentication derives a fresh encryption key rather than using
+the short code as an encryption password. Three pairing attempts are allowed.
+Account data is authenticated and encrypted between the apps, without a cloud
+relay, subnet scan or browser page. Accounts are captured only after both apps
+authenticate, and the receiver reviews and confirms before importing.
+The session ends after one transfer, five minutes, cancellation, leaving its
+screen, or backgrounding TetoTV. Discovery stops when leaving the flow or
+backgrounding the app. Ephemeral transfer keys and payloads are not
+persisted as files or sent to diagnostics/Discord. The transfer protocol is
+native-app only, not a browser-based upload/download service.
+
+Settings backups exclude downloaded media, watch/read history, logs, caches,
+device calibration/identifiers, local-file permissions and in-flight pairing or
+tracker operations. New backups include installed TetoTV-managed extension
+programs, their enabled states and exact trust identities. Import lists these
+programs and warns that they contain executable code. Only import your own
+trusted backup. The destination verifies APK signatures, hashes and identities
+before restoring TetoTV approvals; full-backup restores reject signer changes and
+APK downgrades. Preset merges keep the already installed identity instead.
+Android permissions and external Android apps do not transfer. Older backups
+only carry repository/reinstallation hints. Executable artifacts stage separately
+in private app storage, not the secure account preference journal, and are not
+executed during import. Interrupted approval commits retry before startup. Saved
+tokens may expire or need reauthorization, and sharing rotating refresh tokens
+between devices can invalidate an earlier session. Discord import asks for a
+fresh minimum-age confirmation, without collecting a birth date.
+
+Encrypted imports authenticate/decrypt locally; unprotected files are schema
+validated but cannot be authenticated. Both preview before changing anything.
+After explicit confirmation, the pending setup is kept in Keystore-backed
+storage and applied at the next cold start before account/network providers.
+A secure recovery journal and SQLite commit marker support recovery after an
+interruption. Imported settings can enable optional anonymous reporting, direct
+peer streaming, HTTP media servers or an account-server override; the review
+flags these choices before import. Normal post-restart features resume according
+to those restored preferences; the backup operation itself remains local.
+
+Local files default to **Merge preset**, which never imports or replaces account
+credentials or profiles, even if the file contains them. Select **Restore backup**
+in review to import saved account links instead. Wi-Fi account transfers retain
+the full-restore default; downloaded public configs remain merge-only. Both
+modes still require review and confirmation.
+
+Merging applies the preset's included preferences by default and retains omitted
+preferences. **Preset preferences: Keep current** instead adds only missing
+preferences. Native-repository and torrent-manifest lists are combined without
+duplicates or removal of existing entries; existing source enabled states are
+kept. Source limits fail safely instead of silently truncating the combined list.
+Missing extensions are added after approval and verification. Same/newer installed
+versions and different existing signers/owners are kept. A strictly newer bundled
+version can replace an older one only within the same native signer or Seanime
+repository/manifest identity. Merge does not fetch the latest extension versions
+from the internet. Existing page bookmarks are combined, not erased.
+
+**Experimental options → Install test APK** is an optional, user-triggered
+network operation. Numeric Downloader codes request AFTVnews and the public
+file host selected by the code, including supported public Google Drive, Dropbox
+and AnonFiles links. Those services receive ordinary HTTPS connection/request data and can
+apply their own logging policies. TetoTV sends no saved account token or login
+header and executes no page scripts. Only public HTTPS targets are allowed,
+including every redirect. APKs remain in private update cache; package,
+installed signer, Android/ABI compatibility and a non-lower build code are
+checked before installation. Submitting a code starts download, verification
+and installation without a second TetoTV confirmation. Android 12+ devices use
+the supported self-update API to request installation without user action;
+Android can still require approval, and older devices open the system installer.
+Unknown-app installation permission is never bypassed. Only closed installation
+status and a temporary callback/session identifier are stored privately on the
+device; they are not sent to a server or included in settings transfers. This
+tool does not publish a release or change the normal GitHub update channel.
+
+All displayed QR codes copy their exact encoded link only after an explicit
+double click/tap or two remote OK presses. Pairing links can be sensitive; the
+system clipboard and applications permitted to read it are outside TetoTV.
+
 ## Data sent to services selected by the user
 
 TetoTV makes network requests only for app features the user uses:
@@ -144,6 +291,16 @@ TetoTV makes network requests only for app features the user uses:
   unavailable, Kitsu can receive bounded read-only title or identifier lookups
   for search/details and for mapping backup catalog results back to real
   AniList and MAL identifiers;
+- general anime language badges read two public English dub metadata files
+  from MyDubList's repository on raw.githubusercontent.com. These requests
+  send no account, source configuration, title, viewing history, or media ID.
+  GitHub receives ordinary connection information (including the public IP).
+  The metadata is cached locally for 24 hours, with a seven-day outage fallback;
+  failed checks are backed off for 30 minutes. Japanese cast evidence is part
+  of normal read-only AniList catalog queries. Continue Watching can also load
+  the current show's episode metadata through the existing public AniZip
+  integration to display an episode image; this sends the AniList media ID,
+  not your viewing position or credentials;
 - optional manga tracking uses AniList or MAL, not SIMKL. Searching sends the
   entered manga title query to the selected official service. Confirming an
   explicit manga match requests that record and the connected account identity;
@@ -382,6 +539,13 @@ TetoTV never asks for or stores the user's Discord password. Playback opened
 from USB, internal storage, Jellyfin, or Plex is excluded from Rich Presence so
 private filenames and media-library titles are not shared.
 
+For an explicitly selected unmatched Debrid account video, TetoTV may use a
+clean show title and explicit episode number derived locally from the selected
+filename. This is display-only metadata, not a catalog match or tracker update.
+Raw release filenames, file paths, pack names, playback URLs, and account
+credentials are not sent in that activity. Ambiguous or unknown files clear the
+previous activity instead of claiming an unrelated show or default Episode 1.
+
 While the optional manga reader is open, the same optional Discord Rich
 Presence connection can instead send a reading activity containing a title,
 chapter label, current page, total page count, and a public book-cover URL.
@@ -424,7 +588,7 @@ apply. TetoTV does not bundle or recommend a streaming-source repository.
 ## Pairing and phone-assisted setup broker
 
 TetoTV uses the Wispbyte-hosted HTTPS service at
-<https://tetotv-bot.wisp.uno> for limited-input tracker login, separate
+<https://tetotv.wisp.uno> for limited-input tracker login, separate
 phone-assisted source entry, and the unified **Set up on another device**
 flow. These are optional. The service has no permanent TetoTV account or
 credential database, but it necessarily handles the following transient data:
@@ -490,8 +654,12 @@ credential database, but it necessarily handles the following transient data:
   accounts with their selected providers, and writes accepted credentials to
   Android Keystore-backed storage. If an import fails, TetoTV attempts to
   restore the previous local accounts, sources, and preferences.
-- The older phone-assisted source-entry flow holds submitted repository and
-  manifest URLs in volatile memory for up to ten minutes. They are deleted
+- The separate phone-assisted source-entry flow holds submitted web repository,
+  torrent-manifest, and supported Aniyomi repository URLs in volatile memory
+  for up to ten minutes. Aniyomi fields appear only when the device advertises
+  support for that source type; older apps retain their existing fields.
+  The broker receives only aggregate saved/rejected counts, not provider
+  credentials or APK contents. The submitted URLs are deleted
   after the authenticated device confirms local processing or when the session
   expires. The broker does not fetch those URLs; the app independently
   validates a public HTTPS destination before saving or fetching it.
@@ -574,7 +742,7 @@ room history or TetoTV user profile database. TetoTV does not put room codes,
 participant names or identifiers, or avatar URLs in diagnostics, crash
 reports, persistence, or analytics.
 
-The public <https://tetotv-bot.wisp.uno/watch> page can join a room and play a
+The public <https://tetotv.wisp.uno/watch> page can join a room and play a
 video selected through the browser's local file picker. The selected file is
 represented by a browser-local `blob:` URL and is never uploaded to TetoTV.
 Every participant must independently choose a lawful source or local copy.
@@ -587,20 +755,49 @@ Anonymous crash reporting starts enabled only on genuinely new installs.
 First-time setup clearly offers an opt-out, and Settings can disable or
 re-enable it at any time. Existing installs preserve their current choice; a
 missing legacy preference and any unreadable preference both remain disabled.
-When enabled, an unexpected handled app error or unhandled Flutter error can be sent immediately; a JVM
+When enabled, captured handled errors (including recoverable service/network,
+download and recorded operation failures) or unhandled Flutter errors can be
+sent immediately. Errors and crashes have separate labels and rule-based
+Low/Medium/High/Critical impact severity. These are estimates, not diagnoses.
+Routine cancellations and empty results are excluded; repeated incidents are
+deduplicated and rate-limited. See [error/crash reporting](ERROR_CRASH_REPORTING.md)
+for capture and delivery limits. A JVM
 crash is kept locally and sent after the next launch because a terminated
 process cannot use the network. On
 Android versions that expose historical process-exit details, native crashes
-and ANRs can also be recovered on the next launch. TetoTV sends only the app
+and ANRs can also be recovered on the next launch. Crash details include the app
 version/build, crash category, Android
 version, CPU architecture, TV-or-phone class, time, bounded process-exit and
 memory-class metadata, a short allowlisted lifecycle timeline, and a bounded
 redacted technical error/stack trace. For native crashes, TetoTV can recover
 only the signal/cause and a limited number of relative program counters,
 library basenames, function names, and native build IDs from Android's
-tombstone format; it never sends the raw tombstone. It does not intentionally include the show,
-episode, account, device or installation identifier, source/provider, URL,
-credential, playback history, or full diagnostics database.
+tombstone format; it never sends the raw tombstone.
+
+Every automatic crash report uses the same bounded, redacted advanced format
+used for manual support: non-secret preferences,
+device/player capabilities, extension names/packages/versions and readiness,
+technical provider failures, manga storage counts, and the preceding 48 hours
+of retained technical history. It does not include accounts, credentials,
+private links, show/episode names, media files, searches, or screenshots.
+Only already-initialized services and local metadata are inspected; collection
+does not search sources, refresh catalogs, probe networks, or read account
+vaults. The receiver redacts it again and posts one combined advanced document
+containing crash details and diagnostics under the same incident, using the
+same current/legacy channel routing. There is no basic-versus-advanced switch.
+Older released clients remain compatible; their missing advanced context is
+labeled unavailable rather than invented.
+
+A fatal/native crash or ANR cannot collect a live Dart report while the process
+is dead or frozen. Recovery attaches persisted history on a later launch;
+current runtime state and collector app/build are explicitly distinguished
+from the crashing app/build and time. A newer installation never relabels an
+older crash. Collection is time- and size-bounded; a failed collection produces
+an advanced document with the crash details and an unavailable-context reason.
+Disabling crash reporting discards in-flight collection and clears queued
+unsent crashes. Updated apps do not silently fall back to basic-only reports
+if a receiver rejects them; delivery remains pending. Update the bot before
+distributing an app using this format.
 
 An opted-in Dart crash can also include a compact crash-time UI snapshot:
 allowlisted screen/control categories, remote navigation directions, temporary
@@ -617,8 +814,18 @@ null/near-null/non-null fault-address categories, process uptime, allowlisted
 memory-pressure events, and thread state/flags, not raw addresses or thread
 names.
 
+Android text ANR summaries may include bounded samples of the main thread,
+explicit lock owners and allowlisted Flutter, rendering, media and torrent
+worker categories. Counts distinguish selected and omitted threads. Arbitrary
+thread names and filesystem directories are removed; compiled native relative
+PCs, library basenames, validated symbols and build IDs may be retained. Fixed
+MPV/Media3 initialization, first-playback and cleanup markers are recorded in
+the existing bounded local lifecycle ring and Android process-exit snapshot.
+These markers contain no show, episode, source, room, account or credential.
+They do not enable uploads or add per-frame logging.
+
 The app sends reports over HTTPS to the dedicated TetoTV crash-report receiver
-at <https://tetotv-bot.wisp.uno>. That receiver validates and rate-limits each
+at <https://tetotv.wisp.uno>. That receiver validates and rate-limits each
 report, adds a random per-incident reference, and posts it through the TetoTV
 Discord bot to the designated crash report channel. Reports remain in Discord
 according to that channel's access and retention settings until a moderator
@@ -627,7 +834,8 @@ Discord process ordinary connection/request metadata under their own policies.
 Disabling reporting deletes any queued unsent report and prevents later crashes
 from being sent.
 
-Other bounded diagnostics stay on the device unless the user explicitly
+Apart from automatic reports controlled by the overall reporting choice, bounded
+diagnostics stay on the device unless the user explicitly
 copies, exports, or chooses **Send to support** and confirms the disclosure.
 The explicit report includes the preceding 48 hours of persisted redacted app
 events and locally retained crash/ANR summaries, ordered chronologically. Both
@@ -656,11 +864,11 @@ they do not include a manga search, title, chapter, page identity, source or
 repository URL, page/acquisition URL, request header, credential, archive
 filename, or local page path.
 
-These local crash summaries are kept even when anonymous crash reporting is disabled
-so a later user-requested report can explain a restart; they are never queued
-for automatic upload and expire from the local ring after 48 hours.
+These local crash summaries are kept even when automatic crash reporting is disabled
+so a later user-requested report can explain a restart. While reporting is off,
+they are not uploaded automatically; they expire from the local ring after 48 hours.
 That explicit send posts a maximum 480,000-character redacted JSON report over HTTPS to
-<https://tetotv-bot.wisp.uno>. The receiver validates and redacts it again,
+<https://tetotv.wisp.uno>. The receiver validates and redacts it again,
 posts it through the bot to the private diagnostic support channel, and returns
 an opaque per-report reference only after Discord accepts the message. A retry
 of the same button press is acknowledged without creating a duplicate post.
@@ -678,16 +886,48 @@ manually exported report before sharing it through another app.
 
 ## Security and user choices
 
-Developer Mode optionally enables an experimental Aniyomi-compatible Android
-extension runtime. No repository or provider is included. Repository URLs are
+On Windows, native crash capture follows the existing anonymous-reporting
+preference. A fixed, small record contains only app/build, OS major/minor/build,
+capture time and numeric exception code. No memory dump, native addresses,
+account data, media data or free-text stack is captured. At restart it is moved
+into Windows-protected storage (one pending report and at most eight summaries)
+and the app shows a recovery message. Opting out clears that queue/history and
+disables native capture. Automatic delivery uses the desktop report schema;
+the corresponding receiver deployment is required before live delivery works.
+
+Optional Windows episode/reminder notifications put a bounded public title and
+schedule into the Windows notification service. Windows notification settings
+remain authoritative. Reset/uninstall cancels this app's scheduled notices.
+Window placement is stored locally and is not included in settings transfers.
+The Windows torrent helper receives only its session request, never account
+credentials or extension code; it ends with the parent process and uses the
+same explicit peer-to-peer consent described above. Official trailer pages and
+selected external players receive their public page/compatible stream target
+only after the user chooses to open them.
+
+Windows embedded trailers use a separate WebView2 browser profile in the app's
+local cache. Selecting a trailer loads its public YouTube/Dailymotion embed;
+those providers receive normal web requests (including IP address and browser
+information) and may store browser data in that profile under their policies.
+TetoTV does not pass linked account tokens or private streaming URLs into it.
+Popups and requested device permissions are denied. The embedded browser runtime
+is optional; opening the provider in the user's browser is an explicit fallback.
+Desktop browse history is memory-only. File drops are local user actions and do
+not upload files; config drops require the normal review before applying.
+
+Manage Sources optionally supports an Aniyomi-compatible Android extension
+runtime without requiring Experimental options for anime or manga extensions.
+The Manga reader and manga extensions respect the Manga preference independently
+of Experimental options. No repository or provider is included. Repository URLs are
 stored locally in protected storage. Installing a provider downloads its APK
 from the user-selected repository, verifies its actual package/signature, and
 requires explicit trust before execution in a permissionless isolated process.
 The provider receives the searches and source-relative identifiers needed for
 its requested operation, but is not given TetoTV's account credentials or private
 files. Public HTTPS requests pass through a bounded broker; the destination still
-sees ordinary network information such as the request and IP address. Turning
-Developer Mode off revokes execution approval. Provider code is not automatically
+sees ordinary network information such as the request and IP address. Users can
+revoke execution approval in Manage Sources. Changing Experimental options does
+not revoke approved extensions. Provider code is not automatically
 uploaded to TetoTV, and signature checking is not a guarantee of safety.
 
 Network integrations require HTTPS except an explicitly approved Jellyfin or Plex
@@ -714,7 +954,7 @@ material changes.
 
 Privacy access, correction, deletion, and question requests can be sent through
 the account-free private form at
-<https://tetotv-bot.wisp.uno/privacy/request>. The form collects only the
+<https://tetotv.wisp.uno/privacy/request>. The form collects only the
 request type, the reply contact supplied by the requester, and bounded request
 details. It is rate-limited and delivers the request only to the configured
 private TetoTV staff channel through Discord. Discord processes that staff

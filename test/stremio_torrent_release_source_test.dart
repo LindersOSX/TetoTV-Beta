@@ -4,6 +4,87 @@ import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'known IMDb ID selects the exact season and rejects a conflicting video ID',
+    () async {
+      final addonPaths = <String>[];
+      final metadataPaths = <String>[];
+      var kitsuSearches = 0;
+      Dio fixture(Object Function(RequestOptions) body) =>
+          Dio()
+            ..interceptors.add(
+              InterceptorsWrapper(
+                onRequest: (options, handler) => handler.resolve(
+                  Response<dynamic>(
+                    requestOptions: options,
+                    statusCode: 200,
+                    data: body(options),
+                  ),
+                ),
+              ),
+            );
+      final source = StremioTorrentReleaseSource(
+        manifestUrl: 'https://addon.example/manifest.json',
+        targetValidator: (_) async {},
+        addonDio: fixture((options) {
+          addonPaths.add(options.uri.path);
+          if (options.uri.path.endsWith('manifest.json')) {
+            return const {
+              'resources': [
+                {
+                  'name': 'stream',
+                  'types': ['series'],
+                  'idPrefixes': ['tt', 'kitsu'],
+                },
+              ],
+            };
+          }
+          return const {
+            'streams': [
+              {
+                'title': 'Fixture S02E03',
+                'infoHash': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              },
+            ],
+          };
+        }),
+        kitsuDio: fixture((_) {
+          kitsuSearches++;
+          return const {'data': []};
+        }),
+        cinemetaDio: fixture((options) {
+          metadataPaths.add(options.uri.path);
+          return const {
+            'meta': {
+              'videos': [
+                {'id': 'tt1234567:1:3', 'season': 1, 'episode': 3},
+                {'id': 'tt9999999:2:3', 'season': 2, 'episode': 3},
+                {'id': 'tt1234567:2:3', 'season': 2, 'episode': 3},
+                {'id': 'tt1234567:2:9', 'season': 2, 'episode': 4},
+              ],
+            },
+          };
+        }),
+      );
+      addTearDown(source.close);
+      EpisodeReference episode(int number) => EpisodeReference(
+        anilistMediaId: 42,
+        title: 'Fixture Season 2',
+        episode: number,
+        publicProviderIds: const {'imdb': 'tt1234567'},
+      );
+      expect(await source.search(episode(3)), hasLength(1));
+      expect(addonPaths.last, '/stream/series/tt1234567%3A2%3A3.json');
+      expect(kitsuSearches, 0);
+      await expectLater(() => source.search(episode(4)), throwsStateError);
+      expect(metadataPaths, [
+        '/meta/series/tt1234567.json',
+        '/meta/series/tt1234567.json',
+      ]);
+      expect(addonPaths, hasLength(2)); // No guess for episode four.
+    },
+  );
+
   test('parses generic Stremio torrent metadata and dub/sub labels', () {
     final releases = StremioTorrentReleaseSource.parseStreams({
       'streams': [
@@ -345,7 +426,7 @@ void main() {
     },
   );
 
-  test('falls back from Kitsu to year-matched IMDb series episode', () async {
+  test('falls back from wrong Kitsu episodes to year-matched IMDb', () async {
     final addonRequests = <Uri>[];
     final addonDio = Dio()
       ..interceptors.add(
@@ -374,8 +455,15 @@ void main() {
               handler.resolve(
                 Response<dynamic>(
                   requestOptions: options,
-                  statusCode: 502,
-                  data: 'upstream unavailable',
+                  statusCode: 200,
+                  data: const {
+                    'streams': [
+                      {
+                        'title': 'Lucky Star Episode 2',
+                        'infoHash': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                      },
+                    ],
+                  },
                 ),
               );
               return;
@@ -490,6 +578,10 @@ void main() {
     );
 
     expect(releases, hasLength(1));
+    expect(
+      releases.single.infoHash,
+      'f03841b6b24585b1571df6b0c930d9946047058f',
+    );
     expect(
       addonRequests.last.path,
       '/user-path/stream/series/tt1086236%3A2%3A1.json',

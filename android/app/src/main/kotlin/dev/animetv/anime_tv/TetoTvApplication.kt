@@ -5,13 +5,16 @@ import android.os.Build
 import io.flutter.app.FlutterApplication
 
 class TetoTvApplication : FlutterApplication() {
-    // The extension process must not initialize Flutter, account stores, or
-    // crash-report storage. Its UID cannot access those resources anyway.
+    // Auxiliary processes must not initialize Flutter, accounts or crash storage.
+    // APK bytecode has an isolated UID. The browser process loads only app-owned
+    // code and exposes a bounded chapter recipe, never those stores, to site JS.
     private val isExtensionWorker: Boolean
         get() = if (Process.myUid() % 100_000 in 90_000..99_999) {
             true
         } else if (Build.VERSION.SDK_INT >= 28) {
-            android.app.Application.getProcessName().endsWith(":aniyomi_worker")
+            android.app.Application.getProcessName().let {
+                it.endsWith(":aniyomi_worker") || it.endsWith(":manga_browser")
+            }
         } else {
             runCatching {
                 java.io.File("/proc/self/cmdline").readText()

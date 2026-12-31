@@ -4,6 +4,266 @@ import 'package:anime_tv/features/streaming/domain/stream_resolver.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  group('metadata-first episode identity', () {
+    const episode = EpisodeReference(
+      anilistMediaId: 42,
+      malMediaId: 500,
+      publicProviderIds: {'imdb': 'tt1234567'},
+      title: 'Fixture Season 2',
+      episode: 3,
+    );
+    const identity = ProviderEpisodeIdentity(
+      episodeNumber: 3,
+      seasonNumber: 2,
+      seriesTitle: 'An alternate translation',
+      seriesIds: {'anilist': '42', 'mal': '500'},
+    );
+
+    test('uses a matching public ID instead of display text', () {
+      expect(
+        assessEpisodeCandidate(
+          episode: episode,
+          label: 'Server - 1',
+          identity: identity,
+        ).isExactMatch,
+        isTrue,
+      );
+    });
+
+    test('a conflicting ID vetoes a matching episode and title', () {
+      expect(
+        assessEpisodeCandidate(
+          episode: episode,
+          label: 'Fixture S02E03',
+          identity: const ProviderEpisodeIdentity(
+            seriesTitle: 'Fixture Season 2',
+            episodeNumber: 3,
+            seasonNumber: 2,
+            seriesIds: {'anilist': '42', 'mal': '501'},
+          ),
+        ).reasonCode,
+        'explicit_series_id_mismatch',
+      );
+    });
+
+    test('a concrete filename can veto matching metadata', () {
+      expect(
+        assessEpisodeCandidate(
+          episode: episode,
+          label: 'Server - 1',
+          identity: identity,
+          fileNameHint: 'Fixture S02E04.mkv',
+        ).isMismatch,
+        isTrue,
+      );
+    });
+
+    test('noncomparable IDs leave filename fallback in control', () {
+      expect(
+        assessEpisodeCandidate(
+          episode: episode,
+          label: 'Fixture S02E04',
+          identity: const ProviderEpisodeIdentity(
+            episodeNumber: 3,
+            seriesIds: {'kitsu': '42'},
+          ),
+        ).isMismatch,
+        isTrue,
+      );
+    });
+
+    test('exact release metadata cannot authorize an opaque torrent file', () {
+      const release = ReleaseCandidate(
+        infoHash: 'fixture',
+        magnetUri: '',
+        releaseName: 'Fixture complete collection',
+        seeders: 10,
+        sourceId: 'fixture',
+        providerEpisodeIdentity: identity,
+        preferredFileIndex: 0,
+      );
+      expect(
+        assessReleaseCandidateEpisodeIdentity(episode, release).isExactMatch,
+        isTrue,
+      );
+      expect(
+        () => selectEpisodeFileIndex(
+          labels: const ['opaque.mkv'],
+          playable: const [true],
+          sizes: const [1000],
+          requestedEpisode: episode.episode,
+          requestedSeason: torrentCandidateRequestedSeason(episode, release),
+          preferredFileIndex: release.preferredFileIndex,
+        ),
+        throwsA(isA<EpisodeIdentityAmbiguousException>()),
+      );
+    });
+  });
+
+  group('compact torrent chapter numbering', () {
+    const episode = EpisodeReference(
+      anilistMediaId: 2,
+      title: 'Cyberpunk: Edgerunners 2',
+      episode: 1,
+      format: 'ONA',
+      episodeCount: 10,
+    );
+    const release = 'Cyberpunk Edgerunners [HDTV1080p][Cap.201]';
+
+    test('recognizes the screenshot label in both picker and playback', () {
+      expect(torrentRequestedSeason(episode, release), 2);
+      expect(
+        assessReleaseEpisodeIdentity(episode, release).isExactMatch,
+        isTrue,
+      );
+      expect(
+        assessPlaybackEpisodeIdentity(
+          episode: episode,
+          stream: StreamReady(
+            uri: Uri.parse('https://example.invalid/play'),
+            displayName: '$release.mkv',
+            debridService: DebridService.torBox,
+          ),
+          release: _release(release),
+        ).isExactMatch,
+        isTrue,
+      );
+    });
+
+    test('only trusts compact numbering when the season is corroborated', () {
+      expect(torrentRequestedSeason(episode, 'Other Series [Cap.201]'), isNull);
+      expect(
+        _label('Other Series [Cap.201]', episode: 1).isExactMatch,
+        isFalse,
+      );
+      expect(
+        _label('Show [Cap.201]', episode: 1, season: 1).isMismatch,
+        isTrue,
+      );
+      expect(
+        _label('Show [Cap.202]', episode: 1, season: 2).isMismatch,
+        isTrue,
+      );
+      expect(
+        _label('Show EP 201', episode: 1, season: 2).isExactMatch,
+        isFalse,
+      );
+      expect(
+        _label('Show [Cap.201.5]', episode: 1, season: 2).isExactMatch,
+        isFalse,
+      );
+      expect(
+        _label('Show [Cap.201-203]', episode: 1, season: 2).isExactMatch,
+        isFalse,
+      );
+      expect(
+        _label('Show S01E01 [Cap.201]', episode: 1, season: 2).isExactMatch,
+        isFalse,
+      );
+    });
+
+    test('selects the proven file instead of a wrong provider index', () {
+      expect(
+        selectEpisodeFileIndex(
+          labels: const ['Show [Cap.101].mkv', 'Show [Cap.201].mkv'],
+          playable: const [true, true],
+          sizes: const [5000, 4000],
+          requestedEpisode: 1,
+          requestedSeason: torrentRequestedSeason(episode, release),
+          preferredFileIndex: 0,
+        ),
+        1,
+      );
+      expect(
+        () => selectEpisodeFileIndex(
+          labels: const ['video.mkv'],
+          playable: const [true],
+          sizes: const [4000],
+          requestedEpisode: 1,
+          requestedSeason: torrentRequestedSeason(episode, release),
+          containerLabel: release,
+          preferredFileIndex: 0,
+        ),
+        throwsA(isA<EpisodeIdentityAmbiguousException>()),
+      );
+    });
+  });
+
+  group('movie file identity', () {
+    test('selects a sole playable movie despite year and part numbers', () {
+      expect(
+        selectEpisodeFileIndex(
+          labels: const ['Movie Part 2 (2025) 1080p.mkv', 'poster.jpg'],
+          playable: const [true, false],
+          sizes: const [4000, 1],
+          requestedEpisode: 1,
+          requestedMovie: true,
+        ),
+        0,
+      );
+    });
+
+    test('does not guess between multiple movie videos', () {
+      expect(
+        () => selectEpisodeFileIndex(
+          labels: const ['movie.mkv', 'alternate-cut.mkv'],
+          playable: const [true, true],
+          sizes: const [4000, 3500],
+          requestedEpisode: 1,
+          requestedMovie: true,
+          preferredFileIndex: 0,
+        ),
+        throwsA(
+          isA<EpisodeIdentityAmbiguousException>().having(
+            (error) => error.reasonCode,
+            'reasonCode',
+            'movie_file_identity_ambiguous',
+          ),
+        ),
+      );
+    });
+
+    test('does not parse movie filename numbers as episode mismatches', () {
+      final assessment = assessPlaybackEpisodeIdentity(
+        episode: const EpisodeReference(
+          anilistMediaId: 1,
+          title: 'Movie Part 2',
+          episode: 1,
+          format: 'MOVIE',
+        ),
+        stream: StreamReady(
+          uri: Uri.parse('https://example.invalid/play'),
+          displayName: 'Movie Part 2 (2025).mkv',
+          debridService: DebridService.torBox,
+        ),
+        release: _release('Movie Part 2 (2025)'),
+      );
+      expect(assessment.verdict, EpisodeIdentityVerdict.match);
+      expect(assessment.reasonCode, 'movie_file_selected');
+    });
+
+    test('explicit provider mismatch still rejects a movie stream', () {
+      final assessment = assessPlaybackEpisodeIdentity(
+        episode: const EpisodeReference(
+          anilistMediaId: 1,
+          title: 'Movie Part 2',
+          episode: 1,
+          format: 'MOVIE',
+        ),
+        stream: StreamReady(
+          uri: Uri.parse('https://example.invalid/play'),
+          displayName: 'Movie Part 2',
+          providerEpisodeIdentity: const ProviderEpisodeIdentity(
+            episodeNumber: 2,
+            seriesTitle: 'Movie Part 2',
+          ),
+        ),
+        release: _release('Movie Part 2'),
+      );
+      expect(assessment.verdict, EpisodeIdentityVerdict.mismatch);
+    });
+  });
+
   group('free-form episode identity', () {
     test('uses numeric boundaries instead of substring matching', () {
       expect(

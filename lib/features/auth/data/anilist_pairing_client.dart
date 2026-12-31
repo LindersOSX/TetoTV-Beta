@@ -19,6 +19,21 @@ class TrackingPairingServiceException extends StateError {
   final String reasonCode;
   final int? httpStatus;
   final Duration? retryAfter;
+
+  bool get isTransientNetworkFailure =>
+      const {
+        'dns_lookup_failed',
+        'network_timeout',
+        'network_failure',
+      }.contains(reasonCode) &&
+      (httpStatus == null || httpStatus! >= 500);
+
+  bool get isExpectedServiceFailure =>
+      isTransientNetworkFailure ||
+      const {'rate_limited', 'service_unavailable'}.contains(reasonCode);
+
+  @override
+  String toString() => message;
 }
 
 class TrackingPairingClient {
@@ -123,10 +138,12 @@ class TrackingPairingClient {
   Future<PairingPollResult> poll(PairingSession session) async {
     late final Response<Map<String, dynamic>> response;
     try {
-      response = await _dio.get<Map<String, dynamic>>(
-        'v1/${_provider.slug}/pairings/${session.pairingId}',
-        options: Options(
-          headers: {'Authorization': 'Pairing ${session.deviceCode}'},
+      response = await _withDnsRetry(
+        () => _dio.get<Map<String, dynamic>>(
+          'v1/${_provider.slug}/pairings/${session.pairingId}',
+          options: Options(
+            headers: {'Authorization': 'Pairing ${session.deviceCode}'},
+          ),
         ),
       );
     } on DioException catch (error) {

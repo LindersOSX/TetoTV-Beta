@@ -4,6 +4,7 @@ List<String> customerReleaseHighlights(
   String notes, {
   int maximumItems = 6,
   int maximumItemLength = 180,
+  bool truncateItems = true,
 }) {
   final itemLimit = maximumItems.clamp(0, 6);
   final characterLimit = maximumItemLength.clamp(40, 180);
@@ -159,7 +160,7 @@ List<String> customerReleaseHighlights(
   // Known customer limitations must not be crowded out by a long feature list.
   for (final item in [...warnings, ...(hasPreferred ? preferred : fallback)]) {
     if (!seen.add(item.toLowerCase())) continue;
-    result.add(_shortReleaseItem(item, characterLimit));
+    result.add(truncateItems ? _shortReleaseItem(item, characterLimit) : item);
     if (result.length >= itemLimit) break;
   }
   return List.unmodifiable(result);

@@ -14,6 +14,8 @@ void main() {
     const storage = FlutterSecureStorage();
     final controller = MangaReaderPreferencesController(storage);
 
+    await controller.setRotation(MangaReaderRotation.landscape);
+    await controller.setTrimBorders(true);
     await controller.setMode(MangaReadingMode.webtoon);
     await controller.setDirection(MangaReadingDirection.leftToRight);
     await controller.setSpreadMode(MangaSpreadMode.double);
@@ -42,6 +44,8 @@ void main() {
     await restored.load();
 
     expect(restored.state.loaded, isTrue);
+    expect(restored.state.rotation, MangaReaderRotation.landscape);
+    expect(restored.state.trimBorders, isTrue);
     expect(restored.state.mode, MangaReadingMode.webtoon);
     expect(restored.state.direction, MangaReadingDirection.leftToRight);
     expect(restored.state.spreadMode, MangaSpreadMode.double);

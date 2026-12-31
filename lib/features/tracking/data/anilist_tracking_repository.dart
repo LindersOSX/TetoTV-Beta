@@ -1,25 +1,119 @@
+import 'package:anime_tv/core/network/anilist_request_gate.dart';
 import 'package:anime_tv/features/tracking/domain/tracking_repository.dart';
+import 'package:anime_tv/features/tracking/domain/anime_tracking_editor.dart';
 import 'package:dio/dio.dart';
 
-class AniListTrackingRepository implements TrackingRepository {
-  AniListTrackingRepository({required String accessToken, Dio? dio})
-    : _dio =
-          dio ??
-          Dio(
-            BaseOptions(
-              baseUrl: 'https://graphql.anilist.co',
-              headers: {
-                'Accept': 'application/json',
-                'Content-Type': 'application/json',
-                'Authorization': 'Bearer $accessToken',
-              },
-              connectTimeout: const Duration(seconds: 12),
-              receiveTimeout: const Duration(seconds: 20),
-            ),
-          );
+class AniListTrackingRepository
+    implements
+        TrackingRepository,
+        AutomaticCompletionTrackingRepository,
+        AnimeTrackingEditorRepository {
+  AniListTrackingRepository({
+    required String accessToken,
+    Dio? dio,
+    AniListRequestGate? requestGate,
+  }) : _dio = withAniListRequestGate(
+         dio ??
+             Dio(
+               BaseOptions(
+                 baseUrl: 'https://graphql.anilist.co',
+                 headers: {
+                   'Accept': 'application/json',
+                   'Content-Type': 'application/json',
+                   'Authorization': 'Bearer $accessToken',
+                 },
+                 connectTimeout: const Duration(seconds: 12),
+                 receiveTimeout: const Duration(seconds: 20),
+               ),
+             ),
+         gate:
+             requestGate ??
+             (dio == null ? AniListRequestGate.shared : AniListRequestGate()),
+       );
 
   final Dio _dio;
   int? _cachedViewerId;
+  Future<int>? _viewerInFlight;
+
+  Future<({int userId, String format})> _editorAccount() async {
+    final data = await _graphQl(
+      'query { Viewer { id mediaListOptions { scoreFormat } } }',
+      const {},
+    );
+    final viewer = data['Viewer'] as Map<String, dynamic>;
+    final options = viewer['mediaListOptions'] as Map<String, dynamic>;
+    return (
+      userId: viewer['id'] as int,
+      format: options['scoreFormat'] as String,
+    );
+  }
+
+  int _editorId(TrackingMediaIds ids) {
+    final id = ids.anilistId;
+    if (id == null || id <= 0) {
+      throw StateError('This show has no AniList catalog ID.');
+    }
+    return id;
+  }
+
+  @override
+  Future<AnimeTrackingEditorState> readAnimeEditor(TrackingMediaIds ids) async {
+    final id = _editorId(ids);
+    final account = await _editorAccount();
+    final scale = AnimeScoreScale.anilist(account.format);
+    // Page returns an empty list for an absent entry, not a GraphQL 404.
+    final data = await _graphQl(
+      r'''
+query ($mediaId: Int!, $userId: Int!, $format: ScoreFormat!) {
+  Page(perPage: 1) {
+    mediaList(mediaId: $mediaId, userId: $userId, type: ANIME) {
+      status score(format: $format)
+    }
+  }
+}
+''',
+      {'mediaId': id, 'userId': account.userId, 'format': account.format},
+    );
+    final entries = (data['Page'] as Map<String, dynamic>)['mediaList'] as List;
+    final entry = entries.isEmpty ? null : entries.single as Map;
+    final rawScore = (entry?['score'] as num?)?.toDouble();
+    return AnimeTrackingEditorState(
+      scale: scale,
+      score: rawScore == null || rawScore == 0 ? null : rawScore,
+      status: parseEditorStatus(entry?['status'], const {
+        'CURRENT': TrackingListStatus.watching,
+        'REPEATING': TrackingListStatus.watching,
+        'PLANNING': TrackingListStatus.planToWatch,
+        'COMPLETED': TrackingListStatus.completed,
+        'DROPPED': TrackingListStatus.dropped,
+        'PAUSED': TrackingListStatus.onHold,
+      }),
+    );
+  }
+
+  @override
+  Future<void> updateAnimeScore({
+    required TrackingMediaIds ids,
+    required double? score,
+    required AnimeScoreScale expectedScale,
+  }) async {
+    final account = await _editorAccount();
+    final scale = AnimeScoreScale.anilist(account.format);
+    if (scale.label != expectedScale.label) {
+      throw StateError(
+        'Your AniList score format changed. Reopen this editor.',
+      );
+    }
+    scale.validate(score);
+    await _graphQl(
+      r'''
+mutation ($mediaId: Int!, $score: Float!) {
+  SaveMediaListEntry(mediaId: $mediaId, score: $score) { id }
+}
+''',
+      {'mediaId': _editorId(ids), 'score': score ?? 0},
+    );
+  }
 
   @override
   Future<List<TrackedAnime>> list(TrackingListStatus status) async {
@@ -137,6 +231,47 @@ mutation ($mediaId: Int!, $progress: Int!) {
   }
 
   @override
+  Future<void> updateProgressAndCompletion({
+    required TrackingMediaIds ids,
+    required int completedEpisodes,
+  }) async {
+    final mediaId = ids.anilistId;
+    if (mediaId == null || mediaId <= 0 || completedEpisodes <= 0) {
+      throw ArgumentError(
+        'Automatic AniList progress needs a valid catalog ID.',
+      );
+    }
+    final data = await _graphQl(
+      r'''
+query ($mediaId: Int!) {
+  Media(id: $mediaId, type: ANIME) { id episodes status }
+}
+''',
+      {'mediaId': mediaId},
+    );
+    final media = data['Media'];
+    if (media is! Map || media['id'] != mediaId) {
+      throw const FormatException('AniList completion metadata did not match.');
+    }
+    await updateProgress(
+      mediaId: mediaId,
+      completedEpisodes: completedEpisodes,
+    );
+    if (trackingSeriesIsComplete(
+      completedEpisodes: completedEpisodes,
+      totalEpisodes: media['episodes'] is int ? media['episodes'] as int : null,
+      finishedAiring: media['status'] == 'FINISHED',
+    )) {
+      // A failed status write leaves the whole operation queued. On retry,
+      // progress may already match; Completed must still be sent explicitly.
+      await updateStatus(
+        mediaId: mediaId,
+        status: TrackingListStatus.completed,
+      );
+    }
+  }
+
+  @override
   Future<void> updateStatus({
     required int mediaId,
     required TrackingListStatus status,
@@ -180,9 +315,19 @@ mutation ($id: Int!) {
 
   Future<int> _viewerId() async {
     if (_cachedViewerId case final id?) return id;
-    final data = await _graphQl('query { Viewer { id } }', const {});
-    final viewer = data['Viewer'] as Map<String, dynamic>;
-    return _cachedViewerId = viewer['id'] as int;
+    final pending = _viewerInFlight;
+    if (pending != null) return pending;
+    final request = () async {
+      final data = await _graphQl('query { Viewer { id } }', const {});
+      final viewer = data['Viewer'] as Map<String, dynamic>;
+      return _cachedViewerId = viewer['id'] as int;
+    }();
+    _viewerInFlight = request;
+    try {
+      return await request;
+    } finally {
+      if (identical(_viewerInFlight, request)) _viewerInFlight = null;
+    }
   }
 
   Future<Map<String, dynamic>> _graphQl(

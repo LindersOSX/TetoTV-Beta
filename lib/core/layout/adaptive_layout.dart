@@ -1,4 +1,5 @@
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
+import 'package:anime_tv/core/platform/platform_capabilities.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -15,6 +16,9 @@ final startupTelevisionFallbackProvider = Provider<bool>((_) => true);
 /// Production derives it from the reactive native category so a result which
 /// arrives after the first frame can repair a temporary viewport fallback.
 final isTelevisionProvider = Provider<bool>((ref) {
+  if (PlatformCapabilities.windows) {
+    return true;
+  }
   final category = ref.watch(startupDeviceCategoryProvider);
   return switch (category) {
     AndroidDeviceCategory.television => true,

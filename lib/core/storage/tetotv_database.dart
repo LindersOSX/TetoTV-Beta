@@ -1,16 +1,20 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:anime_tv/core/diagnostics/aniyomi_failure_details.dart';
 
 import 'package:anime_tv/core/diagnostics/playback_performance_diagnostics.dart';
 import 'package:anime_tv/core/diagnostics/playback_session_diagnostics.dart';
+import 'package:anime_tv/core/diagnostics/diagnostic_incident_bus.dart';
+import 'package:anime_tv/core/preferences/saved_caption_settings.dart';
+import 'package:anime_tv/core/preferences/caption_track_preference.dart';
 import 'package:path/path.dart' as path;
 import 'package:sqflite/sqflite.dart';
 
 /// Explicit diagnostic exports retain only this rolling, on-device window.
-/// The SQLite table survives process death; it is never uploaded unless the
-/// user presses the diagnostic-report share button.
+/// The SQLite table survives process death. Redacted history is included in
+/// opted-in automatic error/crash reports and user-reviewed support exports.
 const diagnosticHistoryWindow = Duration(hours: 48);
-const tetoTvDatabaseSchemaVersion = 15;
+const tetoTvDatabaseSchemaVersion = 17;
 const maximumPersistedPlaybackPerformanceAttempts = 24;
 // Provider searches and playback startup can each emit a burst of events.
 // Retain enough history for a complete search plus the playback which follows
@@ -99,6 +103,9 @@ class SeriesPlaybackPreferences {
     this.subtitleLanguage = 'eng',
     this.subtitleEnabled = true,
     this.subtitlePreferenceSet = false,
+    this.subtitleTrackPreference = CaptionTrackPreference.automatic,
+    this.captionScope = CaptionPreferenceScope.series,
+    this.captionSettings,
     this.subtitleSize = 34,
     this.subtitlePosition = 100,
     this.subtitleDelayMs = 0,
@@ -123,6 +130,9 @@ class SeriesPlaybackPreferences {
   final String subtitleLanguage;
   final bool subtitleEnabled;
   final bool subtitlePreferenceSet;
+  final CaptionTrackPreference subtitleTrackPreference;
+  final CaptionPreferenceScope captionScope;
+  final SavedCaptionSettings? captionSettings;
   final double subtitleSize;
   final int subtitlePosition;
   final int subtitleDelayMs;
@@ -147,6 +157,9 @@ class SeriesPlaybackPreferences {
     String? subtitleLanguage,
     bool? subtitleEnabled,
     bool? subtitlePreferenceSet,
+    CaptionTrackPreference? subtitleTrackPreference,
+    CaptionPreferenceScope? captionScope,
+    SavedCaptionSettings? captionSettings,
     double? subtitleSize,
     int? subtitlePosition,
     int? subtitleDelayMs,
@@ -172,6 +185,10 @@ class SeriesPlaybackPreferences {
     subtitleLanguage: subtitleLanguage ?? this.subtitleLanguage,
     subtitleEnabled: subtitleEnabled ?? this.subtitleEnabled,
     subtitlePreferenceSet: subtitlePreferenceSet ?? this.subtitlePreferenceSet,
+    subtitleTrackPreference:
+        subtitleTrackPreference ?? this.subtitleTrackPreference,
+    captionScope: captionScope ?? this.captionScope,
+    captionSettings: captionSettings ?? this.captionSettings,
     subtitleSize: subtitleSize ?? this.subtitleSize,
     subtitlePosition: subtitlePosition ?? this.subtitlePosition,
     subtitleDelayMs: subtitleDelayMs ?? this.subtitleDelayMs,
@@ -202,6 +219,9 @@ class SeriesPlaybackPreferences {
     'subtitleLanguage': subtitleLanguage,
     'subtitleEnabled': subtitleEnabled,
     'subtitlePreferenceSet': subtitlePreferenceSet,
+    'subtitleTrackPreference': subtitleTrackPreference.name,
+    'captionScope': captionScope.name,
+    if (captionSettings != null) 'captionSettings': captionSettings!.toJson(),
     // v2.0.52 could persist subtitlePreferenceSet from transient player state.
     // This independent marker proves that the value came from the corrected
     // explicit-intent serializer instead of that legacy behavior.
@@ -242,6 +262,13 @@ class SeriesPlaybackPreferences {
       // the global Preferred CC default. New manual choices serialize both
       // fields, so their On/Off/language intent remains authoritative.
       subtitlePreferenceSet: hasExplicitSubtitlePreference,
+      subtitleTrackPreference: decodeCaptionTrackPreference(
+        json['subtitleTrackPreference'],
+      ),
+      captionScope: json['captionScope'] == 'global'
+          ? CaptionPreferenceScope.global
+          : CaptionPreferenceScope.series,
+      captionSettings: SavedCaptionSettings.fromJson(json['captionSettings']),
       subtitleSize: (json['subtitleSize'] as num?)?.toDouble() ?? 34,
       subtitlePosition: json['subtitlePosition'] as int? ?? 100,
       subtitleDelayMs: json['subtitleDelayMs'] as int? ?? 0,
@@ -547,7 +574,10 @@ class TetoTvDatabase {
         await _createReliabilityTables(db);
         await createOfflineDownloadTables(db);
         await createMangaTables(db);
-        await createAppNotificationsTable(db);
+        await createAppNotificationsTable(
+          db,
+          announcementsNotBeforeUtc: DateTime.now().toUtc(),
+        );
         await createPlaybackPerformanceTable(db);
       },
       onUpgrade: upgradeTetoTvDatabaseSchema,
@@ -662,10 +692,20 @@ class TetoTvDatabase {
     required String deviceKey,
     required String infoHash,
     required String reason,
+    bool reportIncident = true,
   }) async {
     final db = await database;
     final normalizedHash = infoHash.toLowerCase();
     final safeReason = redactDiagnosticValue(reason);
+    if (reportIncident) {
+      publishDiagnosticIncident(
+        DiagnosticIncident(
+          component: 'stream-failure',
+          severity: 'error',
+          message: safeReason,
+        ),
+      );
+    }
     final failedAt = DateTime.now().millisecondsSinceEpoch;
     // Android 7 / SDK 25 ships SQLite older than 3.24, so it cannot parse the
     // modern UPSERT clause. Keep the increment atomic while using
@@ -808,7 +848,22 @@ class TetoTvDatabase {
     Duration? quarantineFor,
     String? stage,
     String? reason,
+    bool reportIncident = true,
   }) async {
+    if (reportIncident) {
+      publishDiagnosticIncident(
+        DiagnosticIncident(
+          component: 'provider-failure',
+          severity: 'warning',
+          message:
+              'Provider failed: ${redactDiagnosticValue(error.toString(), maximum: 300)}',
+          context: {
+            'stage': _providerFailureStage(stage) ?? 'unknown',
+            'reason_code': _providerFailureReason(reason) ?? 'unknown',
+          },
+        ),
+      );
+    }
     final db = await database;
     return db.transaction((txn) async {
       final rows = await txn.query(
@@ -1052,6 +1107,7 @@ class TetoTvDatabase {
     Object? details,
     String? severity,
     DateTime? occurredAt,
+    bool reportIncident = true,
   }) async {
     try {
       final db = await database;
@@ -1063,6 +1119,7 @@ class TetoTvDatabase {
           message: message,
           context: details,
           occurredAt: occurredAt,
+          reportIncident: reportIncident,
         ),
       );
     } catch (_) {
@@ -1131,12 +1188,13 @@ class TetoTvDatabase {
       db,
       now: snapshotEnd,
     );
-    final playbackSessionDiagnostics = derivePlaybackSessionDiagnostics(
-      diagnosticHistory['diagnosticEvents'],
-    );
     final playbackPerformance = await loadPlaybackPerformanceHistory(
       db,
       now: snapshotEnd,
+    );
+    final playbackSessionDiagnostics = derivePlaybackSessionDiagnostics(
+      diagnosticHistory['diagnosticEvents'],
+      performanceSnapshots: playbackPerformance['playbackPerformance'],
     );
     final providers = await db.rawQuery('''
       SELECT provider_id, consecutive_failures, total_failures,
@@ -1191,6 +1249,40 @@ class TetoTvDatabase {
     _database = null;
     _opening = null;
   }
+}
+
+/// Read-only, fixed SQL aggregates. Never query credentials, raw metadata,
+/// owner identities, titles, media bytes, URLs, manifests or local paths.
+Future<Map<String, Object?>> loadAdvancedMangaDiagnostics(
+  DatabaseExecutor db,
+) async {
+  Future<int> count(String table) async =>
+      Sqflite.firstIntValue(await db.rawQuery('SELECT COUNT(*) FROM $table')) ??
+      0;
+  return {
+    'schema': 'tetotv-manga-storage-health-v1',
+    'scope': 'aggregate-all-local-profiles',
+    'sourceCount': await count('manga_sources'),
+    'cachedCatalogCount': await count('manga_source_cache'),
+    'libraryEntryCount': await count('manga_library_entries'),
+    'chapterHistoryCount': await count('manga_chapter_progress'),
+    'readerPreferenceScopeCount': await count('manga_reader_preferences'),
+    'storedPageCount': await count('manga_download_pages'),
+    'libraryStatusCounts': await db.rawQuery('''
+      SELECT reading_status AS status, COUNT(*) AS count
+      FROM manga_library_entries GROUP BY reading_status
+    '''),
+    'downloadStatusCounts': await db.rawQuery('''
+      SELECT status, COUNT(*) AS count, SUM(completed_pages) AS completed_pages,
+             SUM(received_bytes) AS received_bytes, SUM(retry_count) AS retries
+      FROM manga_download_jobs GROUP BY status
+    '''),
+    'recentDownloadHealth': await db.rawQuery('''
+      SELECT status, error_code, page_count, completed_pages, received_bytes,
+             retry_count, updated_at
+      FROM manga_download_jobs ORDER BY updated_at DESC LIMIT 48
+    '''),
+  };
 }
 
 /// Produces a troubleshooting-only queue summary without media identity,
@@ -1316,6 +1408,14 @@ Future<void> upgradeTetoTvDatabaseSchema(
   }
   if (oldVersion >= 3 && oldVersion < 15 && newVersion >= 15) {
     await _upgradeMarketplaceCacheToV15(db);
+  }
+  if (oldVersion < 16 && newVersion >= 16) {
+    // Upgraded databases keep their inbox behavior. Only a genuinely new
+    // database gets a first-launch announcement cutoff.
+    await createAppAnnouncementDeliveryTable(db);
+  }
+  if (oldVersion >= 11 && oldVersion < 17 && newVersion >= 17) {
+    await _upgradeAppNotificationsToV17(db);
   }
 }
 
@@ -1517,7 +1617,10 @@ Future<Map<String, Object?>> loadPlaybackPerformanceHistory(
 ///
 /// Actions are an allowlisted enum rather than arbitrary URLs so a corrupted
 /// database row cannot turn a notification into an unsafe deep link.
-Future<void> createAppNotificationsTable(DatabaseExecutor db) async {
+Future<void> createAppNotificationsTable(
+  DatabaseExecutor db, {
+  DateTime? announcementsNotBeforeUtc,
+}) async {
   await db.execute('''
     CREATE TABLE IF NOT EXISTS app_notifications (
       id TEXT PRIMARY KEY,
@@ -1531,7 +1634,7 @@ Future<void> createAppNotificationsTable(DatabaseExecutor db) async {
       created_at INTEGER NOT NULL,
       read_at INTEGER,
       CHECK(length(id) BETWEEN 1 AND 192),
-      CHECK(kind IN ('app_update', 'announcement')),
+      CHECK(kind IN ('app_update', 'announcement', 'service_status')),
       CHECK(length(title) BETWEEN 1 AND 256),
       CHECK(length(body) BETWEEN 1 AND 1000),
       CHECK(action IN ('open_app_updates', 'none')),
@@ -1546,6 +1649,29 @@ Future<void> createAppNotificationsTable(DatabaseExecutor db) async {
     CREATE INDEX IF NOT EXISTS app_notifications_unread_created
     ON app_notifications(read_at, created_at DESC)
   ''');
+  await createAppAnnouncementDeliveryTable(
+    db,
+    announcementsNotBeforeUtc: announcementsNotBeforeUtc,
+  );
+}
+
+/// One local cutoff, never sent to a service. NULL means an existing install:
+/// preserve its announcements instead of treating an upgrade as first launch.
+Future<void> createAppAnnouncementDeliveryTable(
+  DatabaseExecutor db, {
+  DateTime? announcementsNotBeforeUtc,
+}) async {
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS app_announcement_delivery (
+      id INTEGER PRIMARY KEY CHECK(id = 1),
+      not_before INTEGER,
+      CHECK(not_before IS NULL OR not_before >= 0)
+    )
+  ''');
+  await db.rawInsert(
+    'INSERT OR IGNORE INTO app_announcement_delivery (id, not_before) VALUES (1, ?)',
+    [announcementsNotBeforeUtc?.toUtc().millisecondsSinceEpoch],
+  );
 }
 
 Future<void> _upgradeAppNotificationsToV12(DatabaseExecutor db) async {
@@ -1564,6 +1690,35 @@ Future<void> _upgradeAppNotificationsToV12(DatabaseExecutor db) async {
     FROM app_notifications_v11
   ''');
   await db.execute('DROP TABLE app_notifications_v11');
+}
+
+/// Widen the kind constraint without losing read/dismissal tombstones, update
+/// metadata, or the existing installation's announcement delivery cutoff.
+Future<void> _upgradeAppNotificationsToV17(DatabaseExecutor db) async {
+  // Some early/private installs and partial historical schemas did not create
+  // an inbox. Create it without trying to rename a table that does not exist.
+  final existing = await db.rawQuery(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'app_notifications'",
+  );
+  if (existing.isEmpty) {
+    await createAppNotificationsTable(db);
+    return;
+  }
+  await db.execute('DROP INDEX IF EXISTS app_notifications_unread_created');
+  await db.execute(
+    'ALTER TABLE app_notifications RENAME TO app_notifications_v16',
+  );
+  await createAppNotificationsTable(db);
+  await db.execute('''
+    INSERT INTO app_notifications (
+      id, kind, title, body, action, target_version, target_version_code,
+      target_channel, created_at, read_at
+    )
+    SELECT id, kind, title, body, action, target_version, target_version_code,
+      target_channel, created_at, read_at
+    FROM app_notifications_v16
+  ''');
+  await db.execute('DROP TABLE app_notifications_v16');
 }
 
 /// Creates the optional manga catalog, reading-progress, and offline
@@ -2073,8 +2228,9 @@ Future<void> _createAddonTables(Database db) async {
   ''');
 }
 
-/// Reads a catalog cache entry with an optional hard age limit for stale
-/// outage fallback. Exposed separately so the SQL boundary can be covered by
+/// Reads a catalog cache entry with an optional hard age limit. Fresh reads
+/// respect both expiry and age; stale outage fallback respects age alone.
+/// Exposed separately so the SQL boundary can be covered by
 /// deterministic tests without opening an Android database.
 Future<Map<String, dynamic>?> loadCachedJson(
   DatabaseExecutor database,
@@ -2090,12 +2246,16 @@ Future<Map<String, dynamic>?> loadCachedJson(
       : referenceTime.subtract(maxStaleAge).millisecondsSinceEpoch;
   final rows = await database.query(
     'catalog_cache',
-    where: !allowExpired
+    where: !allowExpired && staleCutoff != null
+        ? 'cache_key = ? AND expires_at > ? AND updated_at >= ?'
+        : !allowExpired
         ? 'cache_key = ? AND expires_at > ?'
         : staleCutoff == null
         ? 'cache_key = ?'
         : 'cache_key = ? AND updated_at >= ?',
-    whereArgs: !allowExpired
+    whereArgs: !allowExpired && staleCutoff != null
+        ? [key, referenceTime.millisecondsSinceEpoch, staleCutoff]
+        : !allowExpired
         ? [key, referenceTime.millisecondsSinceEpoch]
         : staleCutoff == null
         ? [key]
@@ -2188,20 +2348,32 @@ Future<void> persistDiagnosticEvent(
   Object? context,
   String? severity,
   DateTime? occurredAt,
+  bool reportIncident = true,
 }) async {
   final now = (occurredAt ?? DateTime.now()).toUtc();
   final safeComponent = redactDiagnosticValue(component, maximum: 48);
+  final safeSeverity = _safeDiagnosticSeverity(
+    severity ?? _defaultDiagnosticSeverity(component),
+  );
+  final safeMessage = redactDiagnosticValue(message.toString(), maximum: 500);
+  final safeContext = context == null
+      ? null
+      : sanitizeDiagnosticContext(context, component: safeComponent);
+  if (reportIncident) {
+    publishDiagnosticIncident(
+      DiagnosticIncident(
+        component: safeComponent,
+        severity: safeSeverity,
+        message: safeMessage,
+        context: safeContext,
+      ),
+    );
+  }
   await database.insert('diagnostic_events', {
     'category': safeComponent,
-    'severity': _safeDiagnosticSeverity(
-      severity ?? _defaultDiagnosticSeverity(component),
-    ),
-    'message': redactDiagnosticValue(message.toString(), maximum: 500),
-    'details_json': context == null
-        ? null
-        : jsonEncode(
-            sanitizeDiagnosticContext(context, component: safeComponent),
-          ),
+    'severity': safeSeverity,
+    'message': safeMessage,
+    'details_json': safeContext == null ? null : jsonEncode(safeContext),
     'created_at': now.millisecondsSinceEpoch,
   });
   await pruneDiagnosticEventHistory(database, now: now);
@@ -2520,6 +2692,7 @@ const _aniyomiCountMaximums = <String, int>{
   'count': 100000,
   'title_alias_count': 100000,
   'search_query_count': 100000,
+  'transient_retry_count': 1,
   'search_result_count': 100000,
   'exact_title_match_count': 100000,
   'episode_count': 100000,
@@ -2636,7 +2809,15 @@ Object? _sanitizeAniyomiDiagnosticField(String key, Object? value) {
     return _omitAniyomiDiagnosticValue;
   }
   if (key == 'api_version') {
-    return const {'14', '16', '1.4', '1.5', 'unknown'}.contains(value)
+    return const {
+          '14',
+          '16',
+          '17',
+          '1.4',
+          '1.5',
+          '1.6',
+          'unknown',
+        }.contains(value)
         ? value
         : _omitAniyomiDiagnosticValue;
   }
@@ -2687,6 +2868,21 @@ Object? _sanitizeAniyomiDiagnosticField(String key, Object? value) {
         ? value
         : _omitAniyomiDiagnosticValue;
   }
+  if (key == 'broker_reason') {
+    return aniyomiBrokerDiagnosticReasons.contains(value)
+        ? value
+        : _omitAniyomiDiagnosticValue;
+  }
+  if (key == 'capability_code') {
+    return aniyomiDiagnosticCapabilityCodes.contains(value)
+        ? value
+        : _omitAniyomiDiagnosticValue;
+  }
+  if (key == 'broker_status_code') {
+    return value is int && value >= 100 && value <= 599
+        ? value
+        : _omitAniyomiDiagnosticValue;
+  }
   if (const {
     'search_http_last_failure',
     'episode_http_last_failure',
@@ -2729,8 +2925,8 @@ Object? _sanitizeAniyomiDiagnosticField(String key, Object? value) {
   if (key == 'anime_api_versions' || key == 'manga_api_versions') {
     if (value is! List || value.length > 8) return _omitAniyomiDiagnosticValue;
     final allowed = key == 'anime_api_versions'
-        ? const {'14', '16'}
-        : const {'1.4', '1.5'};
+        ? const {'14', '16', '17'}
+        : const {'1.4', '1.5', '1.6'};
     if (value.any((item) => item is! String || !allowed.contains(item))) {
       return _omitAniyomiDiagnosticValue;
     }
@@ -2836,6 +3032,8 @@ bool _isSafeDiagnosticContextKey(String key) {
     'duration_ms',
     'duration_us',
     'elapsed_ms',
+    'queue_ms',
+    'http_status',
     'position_ms',
     'timeout_ms',
     'service',
@@ -2936,6 +3134,16 @@ bool _isSensitiveDiagnosticContextKey(String key) {
         'password',
         'passcode',
         'apikey',
+        'encryptionkey',
+        'privatekey',
+        'signingkey',
+        'sessionkey',
+        'accesskey',
+        'sharedkey',
+        'cryptokey',
+        'keymaterial',
+        'seedphrase',
+        'mnemonic',
         'clientsecret',
         'roomcode',
         'capability',
@@ -3100,7 +3308,7 @@ String redactDiagnosticValue(String value, {int maximum = 500}) {
       )
       .replaceAll(
         RegExp(
-          r'''(["']?(?:authorization|access[_ -]?token|refresh[_ -]?token|auth[_ -]?token|token|api[_ -]?key|client[_ -]?secret|password|session|x-plex-token|x-emby-token|x-mediabrowser-token|x-auth-token|x-amz-signature|x-amz-credential|x-amz-security-token|signature|sig)["']?\s*[:=]\s*["']?)[^\s,;&"']+''',
+          r'''(["']?(?:authorization|access[_ -]?token|refresh[_ -]?token|auth[_ -]?token|token|(?:api|encryption|private|signing|session|access|shared|crypto)[_ -]?key|key[_ -]?material|seed[_ -]?phrase|mnemonic|client[_ -]?secret|password|session|x-plex-token|x-emby-token|x-mediabrowser-token|x-auth-token|x-amz-signature|x-amz-credential|x-amz-security-token|signature|sig)["']?\s*[:=]\s*["']?)[^\s,;&"']+''',
           caseSensitive: false,
         ),
         '[REDACTED]',
@@ -3119,7 +3327,7 @@ String redactDiagnosticValue(String value, {int maximum = 500}) {
         ),
         '[PRIVATE CONTEXT REDACTED]',
       )
-      .replaceAll(RegExp(r'(?<!\d)[2-9]{8}(?!\d)'), '[ROOM CODE]')
+      .replaceAll(RegExp(r'(?<!\d)[0-9]{8}(?!\d)'), '[ROOM CODE]')
       .replaceAll(RegExp(r'\b[a-fA-F0-9]{32,}\b'), '[INFO_HASH]')
       .replaceAll(
         RegExp(r'\b[A-Z2-7]{32,52}\b', caseSensitive: false),

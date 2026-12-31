@@ -7,6 +7,24 @@ import 'package:anime_tv/features/watch_together/domain/watch_party_timeline.dar
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'a verified paused stream is ready before duration metadata arrives',
+    () {
+      expect(
+        watchPartyPlaybackIsReady(persistenceReady: true, streamOpened: true),
+        isTrue,
+      );
+      expect(
+        watchPartyPlaybackIsReady(persistenceReady: false, streamOpened: true),
+        isFalse,
+      );
+      expect(
+        watchPartyPlaybackIsReady(persistenceReady: true, streamOpened: false),
+        isFalse,
+      );
+    },
+  );
+
   const episode = EpisodeReference(
     anilistMediaId: 154587,
     title: 'Frieren',

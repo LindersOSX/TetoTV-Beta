@@ -3,6 +3,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:anime_tv/features/downloads/application/offline_download_keep_alive.dart';
 import 'package:anime_tv/features/manga/data/manga_archive_service.dart';
@@ -99,6 +101,8 @@ class MangaReadingOrderPage {
     this.pixelHeight,
     this.isCover = false,
   }) : headers = _validatedEphemeralPageHeaders(headers),
+       opaqueResource = null,
+       _opaqueFingerprint = null,
        uri = requireMangaPublicHttpsUri(
          uri.toString(),
          field: 'Manga page URL',
@@ -110,7 +114,29 @@ class MangaReadingOrderPage {
     }
   }
 
-  final Uri uri;
+  /// Opaque pages never expose a transport URL or provider headers.
+  MangaReadingOrderPage.opaque({
+    required MangaOpaquePageResource resource,
+    this.pixelWidth,
+    this.pixelHeight,
+    this.isCover = false,
+  }) : uri = null,
+       headers = const {},
+       opaqueResource = resource,
+       _opaqueFingerprint = List.generate(
+         16,
+         (_) => Random.secure().nextInt(256),
+       ).map((byte) => byte.toRadixString(16).padLeft(2, '0')).join() {
+    if ((pixelWidth == null) != (pixelHeight == null) ||
+        (pixelWidth != null && (pixelWidth! <= 0 || pixelWidth! > 100000)) ||
+        (pixelHeight != null && (pixelHeight! <= 0 || pixelHeight! > 100000))) {
+      throw ArgumentError('Manga page dimensions are invalid.');
+    }
+  }
+
+  final Uri? uri;
+  final MangaOpaquePageResource? opaqueResource;
+  final String? _opaqueFingerprint;
   final Map<String, String> headers;
   final int? pixelWidth;
   final int? pixelHeight;
@@ -1447,17 +1473,52 @@ class MangaAcquisitionService {
       final maximum = quotaRemaining < pageMaximum
           ? quotaRemaining
           : pageMaximum;
-      final response = await _openResponse(
-        sourcePage.uri,
-        sourcePage.headers.isEmpty
-            ? credentials
-            : _CredentialCapability(
-                origin: sourcePage.uri,
-                headers: sourcePage.headers,
-                stripHeadersOnCrossOriginRedirect: true,
-              ),
-        operation._cancellation,
-      );
+      final opaque = sourcePage.opaqueResource;
+      final MangaAcquisitionHttpResponse response;
+      if (opaque != null) {
+        // Native owns authentication/network policy; use the same byte, image,
+        // cancellation and storage validation as a normal downloaded page.
+        final stopped = Completer<Uint8List>();
+        final removeCancellation = operation._cancellation.onCancel(() {
+          if (!stopped.isCompleted) {
+            stopped.completeError(_stoppedError(operation));
+          }
+        });
+        final Uint8List bytes;
+        try {
+          bytes = await Future.any([
+            opaque.loadImage(),
+            stopped.future,
+          ]).timeout(receiveTimeout);
+        } finally {
+          removeCancellation();
+        }
+        operation._cancellation.throwIfCancelled();
+        if (bytes.length > maximum) {
+          if (quotaRemaining < pageMaximum) throw _storageQuotaError;
+          throw const MangaAcquisitionException(
+            MangaAcquisitionFailureCode.responseTooLarge,
+            'A manga page exceeds the per-page size limit.',
+          );
+        }
+        response = MangaAcquisitionHttpResponse(
+          statusCode: 200,
+          headers: {'content-length': '${bytes.length}'},
+          body: Stream.value(bytes),
+        );
+      } else {
+        response = await _openResponse(
+          sourcePage.uri!,
+          sourcePage.headers.isEmpty
+              ? credentials
+              : _CredentialCapability(
+                  origin: sourcePage.uri!,
+                  headers: sourcePage.headers,
+                  stripHeadersOnCrossOriginRedirect: true,
+                ),
+          operation._cancellation,
+        );
+      }
       var bodyStarted = false;
       try {
         final declaredLength = _contentLength(response);
@@ -1984,31 +2045,52 @@ class MangaAcquisitionService {
     ],
   );
 
-  MangaReaderRequest _readerRequestFromStored(
+  Future<MangaReaderRequest> _readerRequestFromStored(
     MangaDownloadJob job,
     List<MangaDownloadPage> pages,
-  ) => MangaReaderRequest(
-    sourceId: job.sourceId,
-    publicationId: job.entryId,
-    chapterId: job.chapterId,
-    seriesTitle: job.seriesTitle,
-    chapterTitle: job.chapterLabel,
-    pages: <MangaReaderPage>[
-      for (final page in pages)
-        MangaReaderPage(
-          id: sha256
-              .convert('${job.id}:${page.pageIndex}'.codeUnits)
-              .toString()
-              .substring(0, 32),
-          index: page.pageIndex,
-          resource: MangaTrustedLocalPageResource(
-            area: MangaLocalStorageArea.downloadedPages,
-            relativePath: page.relativePath,
+  ) async {
+    final completed = (await _persistence.listJobs())
+        .where(
+          (other) =>
+              other.status == MangaDownloadJobStatus.completed &&
+              other.sourceId == job.sourceId &&
+              other.entryId == job.entryId,
+        )
+        .toList();
+    completed.sort((a, b) => a.chapterLabel.compareTo(b.chapterLabel));
+    return MangaReaderRequest(
+      chapters: [
+        for (final c in completed)
+          MangaReaderChapter(id: c.chapterId, title: c.chapterLabel),
+      ],
+      resolveChapter: (id) async {
+        final selected = completed.firstWhere((c) => c.chapterId == id);
+        final result = await openCompleted(selected.id);
+        if (result == null) throw StateError('Downloaded chapter unavailable.');
+        return result;
+      },
+      sourceId: job.sourceId,
+      publicationId: job.entryId,
+      chapterId: job.chapterId,
+      seriesTitle: job.seriesTitle,
+      chapterTitle: job.chapterLabel,
+      pages: <MangaReaderPage>[
+        for (final page in pages)
+          MangaReaderPage(
+            id: sha256
+                .convert('${job.id}:${page.pageIndex}'.codeUnits)
+                .toString()
+                .substring(0, 32),
+            index: page.pageIndex,
+            resource: MangaTrustedLocalPageResource(
+              area: MangaLocalStorageArea.downloadedPages,
+              relativePath: page.relativePath,
+            ),
+            isCover: page.pageIndex == 0,
           ),
-          isCover: page.pageIndex == 0,
-        ),
-    ],
-  );
+      ],
+    );
+  }
 
   Future<void> _resetPartialDownload(
     String jobId,
@@ -2098,7 +2180,9 @@ String _pageCapabilityFingerprint(MangaReadingOrderPage page) => sha256
     .convert(
       utf8.encode(
         jsonEncode([
-          page.uri.toString(),
+          page.opaqueResource != null
+              ? page._opaqueFingerprint
+              : page.uri.toString(),
           _orderedHeaders(page.headers),
           page.pixelWidth,
           page.pixelHeight,

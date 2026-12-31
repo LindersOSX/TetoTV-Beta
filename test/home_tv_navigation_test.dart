@@ -1,12 +1,20 @@
+import 'dart:ui' as ui;
+import 'dart:io';
+
 import 'package:anime_tv/core/localization/app_language.dart';
 import 'package:anime_tv/core/localization/teto_localizations.dart';
 import 'package:anime_tv/core/storage/storage_providers.dart';
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
+import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/widgets/network_artwork.dart';
+import 'package:anime_tv/core/widgets/icon_label_alignment.dart';
 import 'package:anime_tv/core/preferences/title_language_preference.dart';
 import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/features/catalog/application/anime_title_logo_provider.dart';
 import 'package:anime_tv/features/catalog/application/catalog_providers.dart';
+import 'package:anime_tv/features/catalog/application/latest_releases_provider.dart';
+import 'package:anime_tv/features/catalog/domain/latest_release.dart';
 import 'package:anime_tv/features/catalog/data/anilist_catalog_client.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
 import 'package:anime_tv/features/catalog/presentation/discover_screen.dart';
@@ -16,6 +24,8 @@ import 'package:anime_tv/features/auth/domain/tracking_provider.dart';
 import 'package:anime_tv/features/home/presentation/home_screen.dart';
 import 'package:anime_tv/features/home/presentation/main_navigation_bar.dart';
 import 'package:anime_tv/features/settings/application/display_preferences_controller.dart';
+import 'package:anime_tv/features/settings/application/home_shelf_preferences_controller.dart';
+import 'package:anime_tv/features/settings/application/home_release_preferences_controller.dart';
 import 'package:anime_tv/features/settings/application/local_profiles_controller.dart';
 import 'package:anime_tv/features/settings/application/settings_preferences_controller.dart';
 import 'package:anime_tv/features/settings/application/setup_progress_controller.dart';
@@ -25,6 +35,7 @@ import 'package:anime_tv/features/tracking/application/my_list_controller.dart';
 import 'package:anime_tv/features/tracking/domain/tracking_repository.dart';
 import 'package:anime_tv/features/tracking/presentation/my_list_screen.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -32,7 +43,319 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+LatestReleasePage _latestFixture(List<AnimeSummary> titles) {
+  final now = DateTime.now();
+  return LatestReleasePage(
+    items: [
+      for (final anime in titles)
+        LatestRelease(
+          anime: anime,
+          releasedAt: now.subtract(const Duration(hours: 1)),
+          kind: LatestReleaseKind.episodes,
+          episode: 1,
+        ),
+    ],
+    hasNextPage: false,
+    asOf: now,
+  );
+}
+
 void main() {
+  for (final size in [
+    const Size(360, 740),
+    const Size(844, 390),
+    const Size(1280, 720),
+  ]) {
+    testWidgets('release selector and header fit at $size with large text', (
+      tester,
+    ) async {
+      await _pumpFeaturedHomeHero(
+        tester,
+        viewport: size,
+        isTelevision: size.width > 900,
+        textScale: 1.5,
+        preferences: const SettingsPreferences(
+          showHero: false,
+          loaded: true,
+          interfaceLanguage: AppLanguage.german,
+        ),
+        hero: const AnimeSummary(
+          id: 501,
+          title: 'Featured',
+          description: '',
+          episodes: 12,
+          score: 8,
+        ),
+        seasonal: const [
+          AnimeSummary(
+            id: 502,
+            title: 'Fresh release',
+            description: '',
+            episodes: 12,
+            score: 8,
+          ),
+        ],
+      );
+      final mode = find.byKey(const ValueKey('home-latest-mode'));
+      await tester.ensureVisible(mode);
+      await tester.pumpAndSettle();
+      expect(mode, findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.tap(mode);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('home-release-mode-suggestions')),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    });
+  }
+  testWidgets(
+    'Home release mode remains usable when My lists is disconnected',
+    (tester) async {
+      await _pumpFeaturedHomeHero(
+        tester,
+        viewport: const Size(960, 540),
+        isTelevision: true,
+        preferences: const SettingsPreferences(showHero: false, loaded: true),
+        hero: const AnimeSummary(
+          id: 501,
+          title: 'Featured',
+          description: '',
+          episodes: 12,
+          score: 8,
+        ),
+        seasonal: const [
+          AnimeSummary(
+            id: 502,
+            title: 'Fresh release',
+            description: '',
+            episodes: 12,
+            score: 8,
+          ),
+        ],
+      );
+      await tester.pumpAndSettle();
+      final mode = find.byKey(const ValueKey('home-latest-mode'));
+      await tester.ensureVisible(mode);
+      await tester.tap(mode);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('home-release-mode-myLists')));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Link an anime tracker to see releases from your lists.'),
+        findsOneWidget,
+      );
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(HomeScreen)),
+      );
+      expect(container.read(homeReleaseModeProvider), HomeReleaseMode.myLists);
+      await tester.ensureVisible(mode);
+      await tester.tap(mode);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('home-release-mode-all')));
+      await tester.pumpAndSettle();
+      expect(find.text('Fresh release'), findsOneWidget);
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'home.latest-releases.mode',
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        contains('home.shelf.'),
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pumpAndSettle();
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'home.latest-releases.mode',
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+  const capture = bool.fromEnvironment('TETOTV_HOME_CONTROL_VISUAL_QA');
+  setUpAll(() async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const qaFont = String.fromEnvironment('TETOTV_HOME_QA_FONT_FILE');
+    await (FontLoader('TetoHomeControlsQA')..addFont(
+          qaFont.isEmpty
+              ? rootBundle.load('assets/fonts/NotoSans-Regular.ttf')
+              : File(qaFont).readAsBytes().then(ByteData.sublistView),
+        ))
+        .load();
+    await (FontLoader(
+      'MaterialIcons',
+    )..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load();
+  });
+  for (final size in const [
+    Size(960, 540),
+    Size(1280, 720),
+    Size(1920, 1080),
+  ]) {
+    testWidgets(
+      'Featured aligns with the bell and hero copy moves up at $size',
+      (tester) async {
+        await _pumpFeaturedHomeHero(
+          tester,
+          viewport: size,
+          isTelevision: true,
+          textScale: 1,
+          theme: AppTheme.dark.copyWith(
+            textTheme: AppTheme.dark.textTheme.apply(
+              fontFamily: 'TetoHomeControlsQA',
+            ),
+          ),
+          preferences: const SettingsPreferences(
+            interfaceMode: InterfaceMode.television,
+            showHero: true,
+            loaded: true,
+          ),
+          hero: const AnimeSummary(
+            id: 880,
+            title: 'Featured layout',
+            description: '',
+            episodes: 12,
+            score: 8,
+            format: 'TV',
+            status: 'RELEASING',
+            seasonYear: 2026,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final hero = tester.getRect(find.byKey(const ValueKey('home-hero')));
+        final bell = tester.getRect(
+          find.byKey(const ValueKey('home-notification-bell')),
+        );
+        final featured = tester.getRect(
+          find.byKey(const ValueKey('home-hero-featured-label')),
+        );
+        final title = tester.getRect(
+          find.byKey(const ValueKey('hero-title-880')),
+        );
+        final watch = tester.getRect(
+          find.byKey(const ValueKey('home-hero-watch-now')),
+        );
+        final myList = tester.getRect(
+          find.byKey(const ValueKey('home-hero-my-list')),
+        );
+        expect(featured.center.dy, closeTo(bell.center.dy, .01));
+        expect(title.top, hero.top + 56);
+        expect(featured.bottom, lessThan(title.top));
+        expect(
+          watch.bottom,
+          closeTo(hero.bottom - (hero.height < 380 ? 18 : 28), .01),
+        );
+        expect(myList.height, watch.height);
+        expect(myList.center.dy, watch.center.dy);
+        expect(find.byKey(const ValueKey('home-header-search')), findsNothing);
+        expect(tester.takeException(), isNull);
+        if (capture) {
+          await expectLater(
+            find.byType(Scaffold).first,
+            matchesGoldenFile(
+              '../build/qa/home-header-hero-${size.width.toInt()}.png',
+            ),
+          );
+        }
+      },
+    );
+  }
+
+  for (final size in const [Size(960, 540), Size(1920, 1080)]) {
+    for (final scale in const [1.0, 1.5]) {
+      for (final builtInKeyboard in const [true, false]) {
+        testWidgets(
+          'Home hero labels stay centered without header Search at $size, scale=$scale, Teto keyboard=$builtInKeyboard',
+          (tester) async {
+            await _pumpFeaturedHomeHero(
+              tester,
+              viewport: size,
+              isTelevision: true,
+              textScale: scale,
+              theme: AppTheme.dark.copyWith(
+                textTheme: AppTheme.dark.textTheme.apply(
+                  fontFamily: 'TetoHomeControlsQA',
+                ),
+              ),
+              preferences: SettingsPreferences(
+                interfaceMode: InterfaceMode.television,
+                showHero: true,
+                useBuiltInKeyboard: builtInKeyboard,
+                loaded: true,
+              ),
+              hero: const AnimeSummary(
+                id: 88,
+                title: 'Black Clover Season 2',
+                description: '',
+                episodes: 12,
+                score: 8,
+              ),
+            );
+            await tester.pumpAndSettle();
+            for (final control in const [
+              (key: 'home-hero-watch-now', label: 'Watch now'),
+              (key: 'home-hero-my-list', label: 'My List'),
+            ]) {
+              final button = find.byKey(ValueKey(control.key));
+              final label = find.descendant(
+                of: button,
+                matching: find.text(control.label),
+              );
+              final icon = find.descendant(
+                of: button,
+                matching: find.byType(Icon),
+              );
+              expect(
+                tester.getRect(label).center.dy,
+                closeTo(
+                  tester.getRect(button).center.dy +
+                      iconLabelVerticalOffset(
+                        tester.element(label),
+                        tester.widget<Text>(label).style!,
+                      ),
+                  .01,
+                ),
+              );
+              expect(
+                tester.getRect(icon).center.dy,
+                closeTo(tester.getRect(button).center.dy, .01),
+              );
+              expect(
+                await _visibleInkCenter(tester, label),
+                closeTo(await _visibleInkCenter(tester, icon), 1.2),
+                reason:
+                    'Visible letters must align with the icon, not just '
+                    'the paragraph box.',
+              );
+              expect(tester.widget<Text>(label).style?.height, 1);
+              expect(
+                tester.widget<Text>(label).style?.leadingDistribution,
+                TextLeadingDistribution.even,
+              );
+            }
+            expect(
+              find.byKey(const ValueKey('home-header-search')),
+              findsNothing,
+            );
+            expect(tester.takeException(), isNull);
+            if (capture && scale == 1) {
+              await expectLater(
+                find.byType(Scaffold).first,
+                matchesGoldenFile(
+                  '../build/qa/home-control-optical-${size.width.toInt()}-'
+                  '${builtInKeyboard ? 'teto' : 'device'}.png',
+                ),
+              );
+            }
+          },
+        );
+      }
+    }
+  }
+
   testWidgets(
     'Spanish hero measures the Title Language result without translating it',
     (tester) async {
@@ -137,7 +460,7 @@ void main() {
       findsOneWidget,
     );
     expect(
-      find.descendant(of: poster, matching: find.text('4 episodios')),
+      find.descendant(of: poster, matching: find.text('Episodio 1')),
       findsOneWidget,
     );
     expect(
@@ -149,6 +472,108 @@ void main() {
     );
     expect(find.text('Título de temporada'), findsNothing);
     expect(find.text('Título del historial'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('failed Home shelf exposes a reachable remote Retry', (
+    tester,
+  ) async {
+    FlutterSecureStorage.setMockInitialValues({
+      initialSetupCompletedStorageKey: 'true',
+      'home_shelves_v2': 'recentlyReleased',
+      'home_shelf_order_v1': 'recentlyReleased',
+      homeResumeShelvesManualStorageKey: 'true',
+    });
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    var attempts = 0;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          settingsPreferencesProvider.overrideWith(
+            (_) => _RailSettingsController(
+              const SettingsPreferences(
+                interfaceMode: InterfaceMode.television,
+                showHero: true,
+                loaded: true,
+              ),
+            ),
+          ),
+          trendingAnimeProvider.overrideWith(
+            (_) async => const [
+              AnimeSummary(
+                id: 77,
+                title: 'Featured',
+                description: '',
+                episodes: 1,
+                score: null,
+              ),
+            ],
+          ),
+          seasonalAnimeProvider.overrideWith((_) async => const []),
+          latestReleasesProvider.overrideWith((_) async {
+            attempts++;
+            if (attempts == 1) throw StateError('Offline');
+            return _latestFixture(const []);
+          }),
+          trackingHomeProvider.overrideWith(
+            (_) async => const TrackingHomeData(
+              watching: [],
+              planToWatch: [],
+              completed: [],
+            ),
+          ),
+          recentPlaybackProvider.overrideWith((_) async => const []),
+          dismissedContinueWatchingProvider.overrideWith(
+            (_) async => const <int>{},
+          ),
+        ],
+        child: const MaterialApp(home: HomeScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Retry'), findsOneWidget);
+    final notices = tester.widgetList<Container>(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is Container &&
+            widget.key.toString().contains('home-shelf-notice-'),
+      ),
+    );
+    expect(notices, isNotEmpty);
+    expect(notices.every((notice) => notice.decoration == null), isTrue);
+    final hero = tester.widget<TvFocusable>(
+      find.descendant(
+        of: find.byKey(const ValueKey('home-hero-watch-now')),
+        matching: find.byType(TvFocusable),
+      ),
+    );
+    hero.focusNode!.requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'home.recently-released.retry',
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'home.recently-released.retry',
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+    expect(attempts, 2);
+    expect(find.text('Retry'), findsNothing);
+    expect(
+      find.text('View all'),
+      findsOneWidget,
+      reason:
+          'An empty first page must still allow opening the full release filters.',
+    );
     expect(tester.takeException(), isNull);
   });
 
@@ -257,7 +682,14 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
 
-      final settings = _RailSettingsController();
+      final settings = _RailSettingsController(
+        const SettingsPreferences(
+          interfaceMode: InterfaceMode.television,
+          showHero: false,
+          expandNavigationLabelsOnFocus: false,
+          loaded: true,
+        ),
+      );
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
@@ -282,7 +714,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 120));
 
-      expect(find.byKey(const ValueKey('home-header-search')), findsOneWidget);
+      expect(find.byKey(const ValueKey('home-header-search')), findsNothing);
       expect(
         find.byKey(const ValueKey('home-notification-bell')),
         findsOneWidget,
@@ -293,10 +725,11 @@ void main() {
       for (final size in NavigationChromeSize.values) {
         await settings.setNavigationChromeSize(size);
         await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
 
         final expected = homeNavigationRailMetrics(size);
         final railFinder = find.byKey(const ValueKey('main-navigation'));
-        final rail = tester.widget<Container>(railFinder);
+        final rail = tester.widget<AnimatedContainer>(railFinder);
         final decoration = rail.decoration! as BoxDecoration;
         final border = decoration.border! as Border;
         final contentRegion = tester.widget<Positioned>(
@@ -456,6 +889,7 @@ void main() {
                   interfaceMode: InterfaceMode.television,
                   showHero: true,
                   showTitleStyle: ShowTitleStyle.englishLogo,
+                  expandNavigationLabelsOnFocus: false,
                   loaded: true,
                 ),
               ),
@@ -558,7 +992,7 @@ void main() {
       );
       expect(
         FocusManager.instance.primaryFocus?.debugLabel,
-        'home.header-search',
+        'home.notifications',
       );
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
       await tester.pump();
@@ -591,7 +1025,7 @@ void main() {
       await tester.pump();
       expect(
         FocusManager.instance.primaryFocus?.debugLabel,
-        'home.header-search',
+        'home.notifications',
       );
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
       await tester.pump();
@@ -941,7 +1375,7 @@ void main() {
   );
 
   testWidgets(
-    'automatic tablet Home keeps mobile navigation and title bounds',
+    'landscape tablet Home uses the TV hero with touch-sized rail actions',
     (tester) async {
       const tabletTitle = 'The Apothecary Diaries';
       await _pumpFeaturedHomeHero(
@@ -978,8 +1412,8 @@ void main() {
         findsNothing,
       );
       final textWidget = tester.widget<Text>(titleText);
-      expect(textWidget.maxLines, 2);
-      expect(textWidget.overflow, TextOverflow.ellipsis);
+      expect(textWidget.maxLines, isNull);
+      expect(textWidget.overflow, TextOverflow.visible);
       expect(
         tester.renderObject<RenderParagraph>(titleText).didExceedMaxLines,
         isFalse,
@@ -989,7 +1423,11 @@ void main() {
         find.byKey(const ValueKey('phone-bottom-navigation')),
         findsNothing,
       );
-      expect(tester.getSize(titleSlot), const Size(570, 68));
+      expect(tester.getSize(titleSlot), const Size(600, 102));
+      expect(
+        tester.getSize(find.byKey(const ValueKey('main-nav-home'))).height,
+        greaterThanOrEqualTo(44),
+      );
       expect(tester.takeException(), isNull);
     },
   );
@@ -1060,7 +1498,7 @@ void main() {
 
       expect(
         FocusManager.instance.primaryFocus?.debugLabel,
-        'home.header-search',
+        'home.notifications',
       );
 
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
@@ -1172,7 +1610,7 @@ void main() {
 
     expect(
       FocusManager.instance.primaryFocus?.debugLabel,
-      'home.header-search',
+      'home.notifications',
     );
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.pumpAndSettle();
@@ -1195,11 +1633,38 @@ void main() {
       'home.shelf.Watch history.item.12',
     );
     expect(FocusManager.instance.primaryFocus?.context, isNotNull);
+
+    final homeScrollView = tester.widget<SingleChildScrollView>(
+      find.byKey(const ValueKey('home-scroll-content')),
+    );
+    final offsetBeforeRailReturn = homeScrollView.controller!.offset;
+    expect(offsetBeforeRailReturn, greaterThan(0));
+
+    // Move back to the left edge, then leave the shelf for the rail. Returning
+    // to navigation must not restore the featured hero or reset the Home
+    // viewport when focus came from a lower shelf.
+    for (var index = 0; index < 12; index++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pumpAndSettle();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 80)),
+      );
+    }
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'home.navigation.home',
+    );
+    expect(
+      homeScrollView.controller!.offset,
+      closeTo(offsetBeforeRailReturn, .5),
+    );
     expect(tester.takeException(), isNull);
   });
 
   testWidgets(
-    'Modern search and profile header stays at the top with predictable focus',
+    'Modern bell and profile header stays at the top with predictable focus',
     (tester) async {
       FlutterSecureStorage.setMockInitialValues({
         initialSetupCompletedStorageKey: 'true',
@@ -1287,13 +1752,9 @@ void main() {
       final notificationFinder = find.byKey(
         const ValueKey('home-notification-bell'),
       );
-      expect(searchFinder, findsOneWidget);
+      expect(searchFinder, findsNothing);
       expect(notificationFinder, findsOneWidget);
       expect(switcherFinder, findsOneWidget);
-      expect(
-        find.descendant(of: searchFinder, matching: find.text('Search')),
-        findsOneWidget,
-      );
       final profileName = find.descendant(
         of: switcherFinder,
         matching: find.text('Fixed profile'),
@@ -1306,47 +1767,12 @@ void main() {
       expect(profileChevron, findsNothing);
       expect(find.byKey(const ValueKey('teto-profile-username')), findsNothing);
       expect(find.byKey(const ValueKey('teto-profile-chevron')), findsNothing);
-      final searchRect = tester.getRect(searchFinder);
       final switcherRect = tester.getRect(switcherFinder);
       final notificationRect = tester.getRect(notificationFinder);
-      final searchIconRect = tester.getRect(
-        find.byKey(const ValueKey('home-header-search-icon')),
-      );
-      expect(searchRect.size, const Size(340, 42));
-      // The focused search surface scales by 1%; measure the widgets in local
-      // coordinates so the asserted icon geometry remains exact.
-      final localIconFrameSize = tester.getSize(
-        find.byKey(const ValueKey('home-header-search-icon-frame')),
-      );
-      final localIconSize = tester.getSize(
-        find.byKey(const ValueKey('home-header-search-icon')),
-      );
-      expect(localIconFrameSize.width, closeTo(32, .5));
-      expect(localIconFrameSize.height, closeTo(32, .5));
-      expect(localIconSize.width, closeTo(26, .5));
-      expect(localIconSize.height, closeTo(26, .5));
-      expect(
-        (searchIconRect.center.dy - searchRect.center.dy).abs(),
-        lessThan(.5),
-      );
-      expect(searchIconRect.top - searchRect.top, greaterThanOrEqualTo(7));
-      expect(
-        searchRect.bottom - searchIconRect.bottom,
-        greaterThanOrEqualTo(7),
-      );
-      final searchSurface = tester.widget<Container>(
-        find.byKey(const ValueKey('tv-text-input-header-search')),
-      );
-      final searchDecoration = searchSurface.decoration! as BoxDecoration;
-      expect(searchDecoration.borderRadius, BorderRadius.circular(12));
-      expect(searchRect.right, lessThan(notificationRect.left));
       expect(notificationRect.right, lessThan(switcherRect.left));
       expect(notificationRect.size, const Size.square(52));
       expect(switcherRect.size, const Size(52, 52));
-      expect(
-        (searchRect.center.dy - switcherRect.center.dy).abs(),
-        lessThan(.5),
-      );
+      expect(switcherRect.right, 1280 - 22);
       expect(
         (notificationRect.center.dy - switcherRect.center.dy).abs(),
         lessThan(.5),
@@ -1361,12 +1787,29 @@ void main() {
       expect(avatarDecoration.borderRadius, BorderRadius.circular(10));
       expect(avatarDecoration.border, isNull);
       expect(avatarForeground.borderRadius, BorderRadius.circular(10));
-      expect(avatarForeground.border, isNotNull);
+      final bellDecoration =
+          tester
+                  .widget<Container>(
+                    find.byKey(const ValueKey('notification-bell-surface')),
+                  )
+                  .decoration!
+              as BoxDecoration;
+      expect(avatarForeground.border, bellDecoration.border);
+      expect(avatarForeground.borderRadius, bellDecoration.borderRadius);
       expect(
         tester.getSize(
           find.byKey(const ValueKey('main-nav-profile-avatar-anilist')),
         ),
-        const Size.square(40),
+        const Size.square(44),
+      );
+      expect(
+        tester.getSize(
+          find.descendant(
+            of: find.byKey(const ValueKey('notification-bell-surface')),
+            matching: find.byType(DecoratedBox),
+          ),
+        ),
+        const Size.square(44),
       );
       final avatarRect = tester.getRect(
         find.byKey(const ValueKey('main-nav-profile-avatar-anilist')),
@@ -1379,31 +1822,52 @@ void main() {
         (avatarRect.center.dy - switcherRect.center.dy).abs(),
         lessThan(.5),
       );
+      void expectFlushProfileOutline() {
+        final outline = find.descendant(
+          of: switcherFinder,
+          matching: find.byType(AnimatedContainer),
+        );
+        final surface = tester.widget<AnimatedContainer>(outline);
+        final decoration = surface.foregroundDecoration! as BoxDecoration;
+        expect(decoration.borderRadius, BorderRadius.circular(10));
+        expect(
+          tester.getRect(outline),
+          tester.getRect(
+            find.byKey(const ValueKey('main-nav-profile-avatar-anilist')),
+          ),
+        );
+        expect(tester.getSize(outline), const Size.square(44));
+      }
 
-      final searchControl = tester.widget<TvFocusable>(
-        find.descendant(of: searchFinder, matching: find.byType(TvFocusable)),
+      expectFlushProfileOutline();
+
+      final pointer = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await pointer.addPointer(location: Offset.zero);
+      await pointer.moveTo(avatarRect.center);
+      await tester.pump(const Duration(milliseconds: 150));
+      expectFlushProfileOutline();
+      await pointer.removePointer();
+
+      final notificationControl = tester.widget<TvFocusable>(
+        find.descendant(
+          of: notificationFinder,
+          matching: find.byType(TvFocusable),
+        ),
       );
-      searchControl.focusNode!.requestFocus();
+      notificationControl.focusNode!.requestFocus();
       await tester.pump();
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-      await tester.pump();
-      expect(
-        FocusManager.instance.primaryFocus?.debugLabel,
-        'home.notifications',
-      );
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
       await tester.pump();
       expect(
         FocusManager.instance.primaryFocus?.debugLabel,
         'home.profile-switcher',
       );
+      await tester.pump(const Duration(milliseconds: 150));
+      expectFlushProfileOutline();
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
       await tester.pump();
       expect(FocusManager.instance.primaryFocus?.debugLabel, 'home.watch-now');
-
-      searchControl.focusNode!.requestFocus();
-      await tester.pump();
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
       await tester.pump();
       expect(
         FocusManager.instance.primaryFocus?.debugLabel,
@@ -1411,10 +1875,6 @@ void main() {
       );
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
       await tester.pump();
-      expect(
-        FocusManager.instance.primaryFocus?.debugLabel,
-        'home.profile-switcher',
-      );
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
       await tester.pump();
       expect(
@@ -1425,9 +1885,9 @@ void main() {
       await tester.pump();
       expect(
         FocusManager.instance.primaryFocus?.debugLabel,
-        'home.header-search',
+        'home.navigation.home',
       );
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
       await tester.pump();
       expect(FocusManager.instance.primaryFocus?.debugLabel, 'home.watch-now');
 
@@ -1540,6 +2000,9 @@ void main() {
           ),
           trendingAnimeProvider.overrideWith((_) async => const []),
           seasonalAnimeProvider.overrideWith((_) async => const [anime]),
+          latestReleasesProvider.overrideWith(
+            (_) async => _latestFixture(const [anime]),
+          ),
           trackingHomeProvider.overrideWith(
             (_) async => const TrackingHomeData(
               watching: [],
@@ -1559,6 +2022,9 @@ void main() {
     await tester.pump(const Duration(milliseconds: 150));
     final homeSize = tester.getSize(
       find.byKey(const ValueKey('home-poster-card-404')),
+    );
+    final homeArtworkSize = tester.getSize(
+      find.byKey(const ValueKey('home-artwork-404')),
     );
 
     await tester.pumpWidget(const SizedBox());
@@ -1586,6 +2052,9 @@ void main() {
         )
         .first;
     final searchSize = tester.getSize(searchCard);
+    final searchArtworkSize = tester.getSize(
+      find.descendant(of: searchCard, matching: find.byType(NetworkArtwork)),
+    );
 
     await tester.pumpWidget(const SizedBox());
     await tester.pump();
@@ -1610,6 +2079,9 @@ void main() {
         )
         .first;
     final discoverSize = tester.getSize(discoverCard);
+    final discoverArtworkSize = tester.getSize(
+      find.descendant(of: discoverCard, matching: find.byType(NetworkArtwork)),
+    );
 
     await tester.pumpWidget(const SizedBox());
     await tester.pump();
@@ -1650,6 +2122,10 @@ void main() {
     expect(homeSize.height, closeTo(searchSize.height, .01));
     expect(homeSize.width, closeTo(discoverSize.width, .01));
     expect(homeSize.height, closeTo(discoverSize.height, .01));
+    expect(homeArtworkSize.width, closeTo(searchArtworkSize.width, .01));
+    expect(homeArtworkSize.height, closeTo(searchArtworkSize.height, .01));
+    expect(homeArtworkSize.width, closeTo(discoverArtworkSize.width, .01));
+    expect(homeArtworkSize.height, closeTo(discoverArtworkSize.height, .01));
     expect(homeSize.width, closeTo(myListSize.width, .01));
     expect(homeSize.height, closeTo(myListSize.height, .01));
     expect(tester.takeException(), isNull);
@@ -1705,7 +2181,7 @@ void main() {
       expect(find.byKey(const ValueKey('main-nav-home')), findsNothing);
       expect(
         FocusManager.instance.primaryFocus?.debugLabel,
-        'home.header-search',
+        'home.notifications',
       );
       expect(FocusManager.instance.primaryFocus?.context, isNotNull);
 
@@ -1824,8 +2300,38 @@ void main() {
         expect(find.byKey(ValueKey(key)), findsNothing);
       }
       expect(
+        tester.getSize(
+          find.byKey(const ValueKey('main-nav-profile-avatar-local')),
+        ),
+        const Size.square(44),
+      );
+      final localOutline = find.descendant(
+        of: find.byKey(const ValueKey('main-nav-profile-summary')),
+        matching: find.byType(AnimatedContainer),
+      );
+      expect(
+        tester.getRect(localOutline),
+        tester.getRect(
+          find.byKey(const ValueKey('main-nav-profile-avatar-local')),
+        ),
+      );
+      final localAvatar = tester.widget<Container>(
+        find.byKey(const ValueKey('main-nav-profile-avatar-local')),
+      );
+      final localForeground =
+          localAvatar.foregroundDecoration! as BoxDecoration;
+      final bellDecoration =
+          tester
+                  .widget<Container>(
+                    find.byKey(const ValueKey('notification-bell-surface')),
+                  )
+                  .decoration!
+              as BoxDecoration;
+      expect(localForeground.border, bellDecoration.border);
+      expect(localForeground.borderRadius, bellDecoration.borderRadius);
+      expect(
         FocusManager.instance.primaryFocus?.debugLabel,
-        'home.header-search',
+        'home.notifications',
       );
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
       await tester.pump();
@@ -1838,12 +2344,97 @@ void main() {
       await tester.pump();
       expect(
         FocusManager.instance.primaryFocus?.debugLabel,
-        'home.header-search',
+        'home.notifications',
       );
       expect(FocusManager.instance.primaryFocus?.context, isNotNull);
       expect(tester.takeException(), isNull);
     },
   );
+}
+
+/// Rasterize the real font rather than asserting only its line-box geometry.
+Future<double> _visibleInkCenter(WidgetTester tester, Finder widget) async {
+  final richText = find.descendant(of: widget, matching: find.byType(RichText));
+  final editableText = find.descendant(
+    of: widget,
+    matching: find.byElementPredicate(
+      (element) =>
+          element is RenderObjectElement &&
+          element.renderObject is RenderEditable,
+    ),
+  );
+  final render = tester.renderObject(
+    richText.evaluate().isNotEmpty
+        ? richText.first
+        : editableText.evaluate().isNotEmpty
+        ? editableText.first
+        : widget,
+  );
+  final TextPainter painter;
+  if (render is RenderParagraph) {
+    painter = TextPainter(
+      text: render.text,
+      textDirection: render.textDirection,
+      textScaler: render.textScaler,
+      textHeightBehavior: render.textHeightBehavior,
+      strutStyle: render.strutStyle,
+      locale: render.locale,
+      maxLines: render.maxLines,
+    );
+  } else if (render is RenderEditable) {
+    painter = TextPainter(
+      text: render.text,
+      textDirection: render.textDirection,
+      textScaler: render.textScaler,
+      strutStyle: render.strutStyle,
+      locale: render.locale,
+      maxLines: 1,
+    );
+  } else {
+    throw StateError('Expected a label or editable text, got $render');
+  }
+  painter.layout(maxWidth: (render as RenderBox).size.width);
+  const pixelScale = 4.0;
+  const margin = 16.0;
+  // Compare the letter body to the icon. A y/g descender should not move the
+  // whole label's baseline up relative to another label without descenders.
+  final isIcon = tester.widget(widget) is Icon;
+  final baseline = painter.computeLineMetrics().first.baseline;
+  final recorder = ui.PictureRecorder();
+  final canvas = Canvas(recorder)..scale(pixelScale);
+  painter.paint(canvas, const Offset(margin, margin));
+  final picture = recorder.endRecording();
+  final image = (await tester.runAsync(
+    () => picture.toImage(
+      ((painter.width + margin * 2) * pixelScale).ceil(),
+      ((painter.height + margin * 2) * pixelScale).ceil(),
+    ),
+  ))!;
+  final bytes = (await tester.runAsync(
+    () => image.toByteData(format: ui.ImageByteFormat.rawRgba),
+  ))!;
+  var first = image.height;
+  var last = -1;
+  for (var y = 0; y < image.height; y++) {
+    if (!isIcon && y >= (baseline + margin) * pixelScale) continue;
+    for (var x = 0; x < image.width; x++) {
+      if (bytes.getUint8((y * image.width + x) * 4 + 3) > 64) {
+        if (y < first) first = y;
+        if (y > last) last = y;
+      }
+    }
+  }
+  image.dispose();
+  picture.dispose();
+  painter.dispose();
+  expect(
+    last,
+    greaterThanOrEqualTo(first),
+    reason: 'Font must render real ink',
+  );
+  return render
+      .localToGlobal(Offset(0, (first + last + 1) / (2 * pixelScale) - margin))
+      .dy;
 }
 
 Future<void> _pumpFeaturedHomeHero(
@@ -1860,6 +2451,8 @@ Future<void> _pumpFeaturedHomeHero(
     completed: [],
   ),
   TitleLanguagePreference titlePreference = TitleLanguagePreference.english,
+  double textScale = 1,
+  ThemeData? theme,
 }) async {
   FlutterSecureStorage.setMockInitialValues({
     initialSetupCompletedStorageKey: 'true',
@@ -1881,6 +2474,9 @@ Future<void> _pumpFeaturedHomeHero(
         ),
         trendingAnimeProvider.overrideWith((_) async => [hero]),
         seasonalAnimeProvider.overrideWith((_) async => seasonal),
+        latestReleasesProvider.overrideWith(
+          (_) async => _latestFixture(seasonal),
+        ),
         animeTitleLogoProvider.overrideWith((_, _) async => null),
         trackingHomeProvider.overrideWith((_) async => tracking),
         recentPlaybackProvider.overrideWith((_) async => recent),
@@ -1889,6 +2485,13 @@ Future<void> _pumpFeaturedHomeHero(
         ),
       ],
       child: MaterialApp(
+        theme: theme,
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(
+            context,
+          ).copyWith(textScaler: TextScaler.linear(textScale)),
+          child: child!,
+        ),
         locale: preferences.interfaceLanguage.locale,
         supportedLocales: TetoLocalizations.supportedLocales,
         localizationsDelegates: const [

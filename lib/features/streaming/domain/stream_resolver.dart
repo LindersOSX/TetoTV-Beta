@@ -93,8 +93,11 @@ class ReleaseCandidate {
     this.provider,
     this.isDubbed = false,
     this.audioIntent = ReleaseAudioIntent.unknown,
+    this.audioLanguages = const [],
     this.hasSubtitles = false,
     this.isHdr = false,
+    this.providerEpisodeIdentity,
+    this.episodeFileNameHint,
   });
 
   final String infoHash;
@@ -110,8 +113,13 @@ class ReleaseCandidate {
   final String? provider;
   final bool isDubbed;
   final ReleaseAudioIntent audioIntent;
+
+  /// Explicit audio metadata, not subtitle languages or a dual-audio guess.
+  final List<String> audioLanguages;
   final bool hasSubtitles;
   final bool isHdr;
+  final ProviderEpisodeIdentity? providerEpisodeIdentity;
+  final String? episodeFileNameHint;
 }
 
 /// Returns a stable release-group key for conventional torrent names such as
@@ -165,20 +173,24 @@ class ProviderEpisodeIdentity {
     this.episodeNumber,
     this.seasonNumber,
     this.seriesTitle,
+    this.seriesIds = const {},
   });
 
   final int? episodeNumber;
   final int? seasonNumber;
   final String? seriesTitle;
+  final Map<String, String> seriesIds;
 
   static ProviderEpisodeIdentity? fromFields({
     int? episodeNumber,
     int? seasonNumber,
     String? seriesTitle,
+    Map<String, String> seriesIds = const {},
   }) {
     final normalizedTitle = seriesTitle?.trim();
     if (episodeNumber == null &&
         seasonNumber == null &&
+        seriesIds.isEmpty &&
         (normalizedTitle == null || normalizedTitle.isEmpty)) {
       return null;
     }
@@ -188,6 +200,7 @@ class ProviderEpisodeIdentity {
       seriesTitle: normalizedTitle == null || normalizedTitle.isEmpty
           ? null
           : normalizedTitle,
+      seriesIds: seriesIds,
     );
   }
 }
@@ -210,6 +223,7 @@ class StreamReady extends StreamResolution {
     this.providerId,
     this.providerName,
     this.providerEpisodeIdentity,
+    this.episodeFileNameHint,
     this.isDirectTorrent = false,
     this.isDownloaded = false,
   });
@@ -230,6 +244,7 @@ class StreamReady extends StreamResolution {
   final String? providerId;
   final String? providerName;
   final ProviderEpisodeIdentity? providerEpisodeIdentity;
+  final String? episodeFileNameHint;
   final bool isDirectTorrent;
   final bool isDownloaded;
 

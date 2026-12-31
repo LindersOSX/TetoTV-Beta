@@ -1,7 +1,9 @@
 import 'package:anime_tv/core/storage/tetotv_database.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
+import 'package:anime_tv/features/catalog/domain/catalog_freshness_policy.dart';
 import 'package:anime_tv/features/catalog/domain/anime_trailer.dart';
 import 'package:dio/dio.dart';
+import 'package:anime_tv/core/network/service_health_interceptor.dart';
 
 /// Read-only catalog fallback used when AniList temporarily suspends its API.
 ///
@@ -22,7 +24,9 @@ class KitsuCatalogFallback {
               receiveTimeout: const Duration(seconds: 8),
               headers: const {'Accept': 'application/vnd.api+json'},
             ),
-          );
+          ) {
+    withServiceHealthMonitoring(_dio, MonitoredService.kitsu);
+  }
 
   static const _pageSize = 20;
   static const _blockedCategoryTerms = <String>{
@@ -207,7 +211,10 @@ class KitsuCatalogFallback {
     final cacheKey =
         'kitsu:${Uri(path: path, queryParameters: query.map((key, value) => MapEntry(key, '$value')))}';
     try {
-      final cached = await TetoTvDatabase.instance.cachedJson(cacheKey);
+      final cached = await TetoTvDatabase.instance.cachedJson(
+        cacheKey,
+        maxStaleAge: catalogRefreshInterval,
+      );
       if (cached != null) return cached;
     } catch (_) {
       // Tests and unsupported platforms may not provide sqflite.
@@ -220,7 +227,11 @@ class KitsuCatalogFallback {
       );
       final body = response.data ?? const <String, dynamic>{};
       try {
-        await TetoTvDatabase.instance.cacheJson(cacheKey, body);
+        await TetoTvDatabase.instance.cacheJson(
+          cacheKey,
+          body,
+          maxAge: catalogRefreshInterval,
+        );
       } catch (_) {
         // Catalog caching is a best-effort performance optimization.
       }

@@ -1,4 +1,7 @@
+import 'package:anime_tv/features/catalog/application/latest_releases_provider.dart';
+import 'package:anime_tv/features/catalog/domain/latest_release.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/theme/teto_ui_tokens.dart';
 import 'package:anime_tv/features/catalog/application/catalog_providers.dart';
 import 'package:anime_tv/features/catalog/data/anilist_catalog_client.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
@@ -29,9 +32,18 @@ void main() {
     });
     await _setTvSize(tester);
 
+    final reduceMotion = ValueNotifier(false);
+    addTearDown(reduceMotion.dispose);
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          latestReleasesProvider.overrideWith(
+            (_) async => LatestReleasePage(
+              items: const [],
+              hasNextPage: false,
+              asOf: DateTime.utc(2026, 10, 20),
+            ),
+          ),
           trendingAnimeProvider.overrideWith((_) async => const []),
           seasonalAnimeProvider.overrideWith((_) async => const []),
           trackingHomeProvider.overrideWith(
@@ -44,6 +56,13 @@ void main() {
         ],
         child: MaterialApp(
           theme: AppTheme.darkFor(palette),
+          builder: (context, child) => ValueListenableBuilder<bool>(
+            valueListenable: reduceMotion,
+            builder: (context, reduced, _) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(disableAnimations: reduced),
+              child: child!,
+            ),
+          ),
           home: const HomeScreen(),
         ),
       ),
@@ -58,6 +77,23 @@ void main() {
       find.byKey(const ValueKey('home-hero')),
     );
     expect((hero.decoration! as BoxDecoration).color, palette.surface);
+
+    List<Duration> heroFadeDurations() => tester
+        .widgetList<AnimatedSwitcher>(
+          find.descendant(
+            of: find.byKey(const ValueKey('home-hero')),
+            matching: find.byType(AnimatedSwitcher),
+          ),
+        )
+        .map((switcher) => switcher.duration)
+        .toList();
+    expect(heroFadeDurations(), [
+      TetoUiMotion.heroArtwork,
+      TetoUiMotion.heroTitle,
+    ]);
+    reduceMotion.value = true;
+    await tester.pump();
+    expect(heroFadeDurations(), [Duration.zero, Duration.zero]);
 
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -80,7 +116,7 @@ void main() {
       palette.background,
     );
     final emptyMessage = tester.widget<Text>(
-      find.text('No anime matched these filters.'),
+      find.text('Adjust the filters or reset them to browse again.'),
     );
     expect(emptyMessage.style?.color, palette.mutedText);
   });

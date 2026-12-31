@@ -1,5 +1,7 @@
 import 'package:anime_tv/core/localization/teto_localizations.dart';
+import 'catalog_episode_count_label.dart';
 import 'dart:async';
+import 'package:anime_tv/core/desktop/desktop_shortcuts.dart';
 
 import 'package:anime_tv/core/diagnostics/anonymous_crash_reporter.dart';
 
@@ -7,15 +9,19 @@ import 'package:anime_tv/core/preferences/title_language_preference.dart';
 import 'package:anime_tv/core/layout/adaptive_layout.dart';
 import 'package:anime_tv/core/platform/android_tv_bridge.dart';
 import 'package:anime_tv/core/theme/app_theme.dart';
+import 'package:anime_tv/core/widgets/teto_back_button.dart';
 import 'package:anime_tv/core/tv/tv_focusable.dart';
+import 'package:anime_tv/core/tv/tv_navigation.dart';
 import 'package:anime_tv/core/tv/tv_shelf_focus.dart';
 import 'package:anime_tv/core/widgets/network_artwork.dart';
+import 'package:anime_tv/core/widgets/teto_browse_status.dart';
 import 'package:anime_tv/core/widgets/poster_metadata_overlay.dart';
 import 'package:anime_tv/core/widgets/teto_top_level_shell.dart';
 import 'package:anime_tv/core/widgets/tv_text_input.dart';
 import 'package:anime_tv/features/catalog/application/catalog_providers.dart';
 import 'package:anime_tv/features/catalog/domain/anime_summary.dart';
 import 'package:anime_tv/features/catalog/presentation/catalog_grid.dart';
+import 'package:anime_tv/features/catalog/presentation/poster_audio_badge.dart';
 import 'package:anime_tv/features/settings/application/display_preferences_controller.dart';
 import 'package:anime_tv/features/settings/application/settings_preferences_controller.dart';
 import 'package:anime_tv/features/tracking/presentation/catalog_tracking_action.dart';
@@ -54,10 +60,15 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   var _hasSearched = false;
   var _voiceSearching = false;
   var _searchEditing = false;
+  ModalRoute<dynamic>? _focusRoute;
+  Animation<double>? _focusRouteAnimation;
+  bool _focusRecoveryScheduled = false;
+  int _focusIntent = 0;
 
   @override
   void initState() {
     super.initState();
+    FocusManager.instance.addListener(_scheduleSearchFocusRecovery);
     final initial = widget.initialQuery?.trim() ?? '';
     if (initial.length >= 2) {
       _queryController.text = initial;
@@ -66,7 +77,59 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _focusRoute = ModalRoute.of(context);
+    final animation = _focusRoute?.animation;
+    if (!identical(animation, _focusRouteAnimation)) {
+      _focusRouteAnimation?.removeStatusListener(_handleFocusRouteStatus);
+      _focusRouteAnimation = animation;
+      animation?.addStatusListener(_handleFocusRouteStatus);
+    }
+    _scheduleSearchFocusRecovery();
+  }
+
+  void _handleFocusRouteStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed) _scheduleSearchFocusRecovery();
+  }
+
+  void _scheduleSearchFocusRecovery() {
+    if (!mounted || _focusRecoveryScheduled) return;
+    _focusRecoveryScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _focusRecoveryScheduled = false;
+      if (!mounted ||
+          _focusRoute?.isCurrent == false ||
+          widget.autofocusNavigation ||
+          _searchEditing ||
+          _searchFocusNode.context == null ||
+          !_searchFocusNode.canRequestFocus) {
+        return;
+      }
+      final primary = FocusManager.instance.primaryFocus;
+      // Route transitions or a rebuilt input can leave only a page scope
+      // focused. Restore a visible target, but never interrupt a real control,
+      // keyboard, dialog, or a different page that covers Search.
+      if (primary == null ||
+          primary is FocusScopeNode ||
+          !FocusScope.of(context).hasFocus) {
+        requestTvFocusAndReveal(_searchFocusNode);
+      }
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  void _focusSearchFromNavigation() {
+    // A later result from a previously submitted query must not undo this
+    // explicit navigation choice. Keep the results, cancel only their focus.
+    _focusIntent++;
+    requestTvFocusAndReveal(_searchFocusNode);
+  }
+
+  @override
   void dispose() {
+    FocusManager.instance.removeListener(_scheduleSearchFocusRecovery);
+    _focusRouteAnimation?.removeStatusListener(_handleFocusRouteStatus);
     _debounce?.cancel();
     _headerRepeatGate.reset();
     _queryController.dispose();
@@ -107,6 +170,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     final normalized = query.trim();
     if (normalized.length < 2) return;
     final generation = ++_searchGeneration;
+    final focusIntent = _focusIntent;
     setState(() {
       _hasSearched = true;
       _results = const AsyncLoading();
@@ -117,7 +181,10 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
         setState(() => _results = AsyncData(results));
         if (focusFirstResult && results.isNotEmpty) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted && _firstResultFocusNode.context != null) {
+            if (mounted &&
+                _focusRoute?.isCurrent != false &&
+                focusIntent == _focusIntent &&
+                _firstResultFocusNode.context != null) {
               _firstResultFocusNode.requestFocus();
             }
           });
@@ -235,6 +302,11 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(windowsSearchFocusRequestProvider, (_, _) {
+      if (_focusRoute?.isCurrent == true && _searchFocusNode.canRequestFocus) {
+        _focusSearchFromNavigation();
+      }
+    });
     final titlePreference = ref.watch(titleLanguagePreferenceProvider);
     final preferences = ref.watch(settingsPreferencesProvider);
     return TetoTopLevelShell(
@@ -242,7 +314,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       activeDestination: TopNavigationDestination.search,
       firstContentFocusNode: _searchFocusNode,
       autofocusRail: widget.autofocusNavigation,
-      onActiveDestinationPressed: _searchFocusNode.requestFocus,
+      onActiveDestinationPressed: _focusSearchFromNavigation,
       resizeToAvoidBottomInset: true,
       builder: (context, layout) {
         final responsivePadding = context.responsiveScreenPadding;
@@ -263,27 +335,9 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                   builder: (context, constraints) {
                     final back =
                         preferences.interfaceMode == InterfaceMode.phone
-                        ? TvFocusable(
+                        ? TetoBackButton(
                             focusNode: _backFocusNode,
                             onPressed: () => _returnToPreviousOrHome(context),
-                            borderRadius: BorderRadius.circular(10),
-                            focusScale: 1.02,
-                            child: Container(
-                              decoration: BoxDecoration(
-                                color: context.appPalette.surface.withValues(
-                                  alpha: .92,
-                                ),
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(
-                                  color: context.appPalette.primaryText
-                                      .withValues(alpha: .11),
-                                ),
-                              ),
-                              child: const Padding(
-                                padding: EdgeInsets.all(10),
-                                child: Icon(Icons.arrow_back_rounded, size: 20),
-                              ),
-                            ),
                           )
                         : null;
                     final input = TvTextInput(
@@ -292,7 +346,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                       labelText: context.tr("Search"),
                       hintText: context.tr("Title, synonym, or Japanese name"),
                       keyboardTitle: context.tr("Search anime"),
-                      autofocus: true,
+                      autofocus: !widget.autofocusNavigation,
                       onChanged: _queueSearch,
                       onSubmitted: _submitSearch,
                       onEditingChanged: (editing) => _searchEditing = editing,
@@ -392,17 +446,16 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     TetoTopLevelLayout layout,
   ) {
     return _results.when(
-      loading: () => Center(
-        child: CircularProgressIndicator(
-          color: context.appPalette.secondaryAccent,
-        ),
-      ),
+      loading: () => const TetoBrowseLoading(),
       error: (error, _) => _SearchMessage(
         icon: Icons.cloud_off_rounded,
         title: 'Search failed',
         body: error is StateError
             ? error.message.toString()
             : 'The catalog could not be reached. Please try again.',
+        actions: TetoRetryButton(
+          onPressed: () => _submitSearch(_queryController.text),
+        ),
       ),
       data: (items) {
         if (items.isEmpty) {
@@ -503,25 +556,28 @@ class _SearchCard extends StatelessWidget {
                     fit: StackFit.expand,
                     children: [
                       NetworkArtwork(url: anime.coverImageUrl, cacheWidth: 210),
-                      if (animeAiringStatusLabel(anime.status) != null)
-                        Positioned(
-                          left: 5,
-                          top: 5,
+                      Positioned(
+                        left: 5,
+                        right: 5,
+                        top: 5,
+                        child: Align(
+                          alignment: AlignmentDirectional.topStart,
                           child: PosterAiringStatusBadge(status: anime.status),
                         ),
-                      if (anime.score != null ||
-                          anime.seasonYear != null ||
-                          anime.durationMinutes != null)
-                        Positioned(
-                          left: 5,
-                          right: 5,
-                          bottom: 5,
-                          child: PosterMetadataOverlay(
-                            score: anime.score,
-                            releaseYear: anime.seasonYear,
-                            durationMinutes: anime.durationMinutes,
-                          ),
+                      ),
+                      Positioned(
+                        left: 5,
+                        right: 5,
+                        bottom: 5,
+                        child: PosterAnimeMetadataOverlay(
+                          score: anime.score,
+                          releaseYear: anime.seasonYear,
+                          status: anime.status,
+                          malId: anime.idMal,
+                          hasJapaneseVoiceCast: anime.hasJapaneseVoiceCast,
+                          countryOfOrigin: anime.countryOfOrigin,
                         ),
+                      ),
                     ],
                   ),
                 ),
@@ -545,7 +601,11 @@ class _SearchCard extends StatelessWidget {
                       if (anime.episodes case final episodes?) ...[
                         const SizedBox(height: 4),
                         Text(
-                          context.tr("{value1} episodes", {'value1': episodes}),
+                          catalogEpisodeCountLabel(
+                            context,
+                            episodes: episodes,
+                            durationMinutes: anime.durationMinutes,
+                          ),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
@@ -571,25 +631,19 @@ class _SearchMessage extends StatelessWidget {
     required this.icon,
     required this.title,
     required this.body,
+    this.actions,
   });
 
   final IconData icon;
   final String title;
   final String body;
+  final Widget? actions;
 
   @override
-  Widget build(BuildContext context) {
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 60, color: context.appPalette.mutedText),
-          const SizedBox(height: 14),
-          LocalizedText(title, style: Theme.of(context).textTheme.titleLarge),
-          const SizedBox(height: 6),
-          LocalizedText(body, style: Theme.of(context).textTheme.bodyMedium),
-        ],
-      ),
-    );
-  }
+  Widget build(BuildContext context) => TetoBrowseStatus(
+    icon: icon,
+    title: title,
+    message: body,
+    actions: actions,
+  );
 }

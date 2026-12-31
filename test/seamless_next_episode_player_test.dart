@@ -796,7 +796,7 @@ void main() {
       final source = _read(playerPath);
       final direct = _member(
         source,
-        'List<PlaybackStreamOption> _remainingDirectFailoverCandidates()',
+        'List<PlaybackStreamOption> _remainingDirectFailoverCandidates(',
       );
       _expectInOrder(direct, const [
         'rankAutomaticPlayerFailoverCandidates(',
@@ -810,7 +810,7 @@ void main() {
 
       final releases = _member(
         source,
-        'List<ReleaseCandidate> _remainingReleaseFailoverCandidates()',
+        'List<ReleaseCandidate> _remainingReleaseFailoverCandidates(',
       );
       _expectInOrder(releases, const [
         'rankAutomaticPlayerFailoverCandidates(',

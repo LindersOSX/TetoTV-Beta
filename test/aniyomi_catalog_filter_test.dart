@@ -1,8 +1,119 @@
 import 'package:anime_tv/features/aniyomi/domain/aniyomi_catalog_filter.dart';
 import 'package:anime_tv/features/aniyomi/domain/aniyomi_repository_models.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:anime_tv/core/preferences/source_audio_support.dart';
 
 void main() {
+  test(
+    'inspected source capabilities drive the same browse badge and audio filter',
+    () {
+      final extension = _extension('en', name: 'Unreported generic provider');
+      final hints = {extension.identityKey: SourceAudioSupport.both};
+      expect(extension.audioSupport, SourceAudioSupport.notReported);
+      expect(
+        aniyomiCatalogAudioSupport(extension, hints),
+        SourceAudioSupport.both,
+      );
+      for (final filter in [
+        SourceAudioFilter.sub,
+        SourceAudioFilter.dub,
+        SourceAudioFilter.both,
+      ]) {
+        expect(
+          filterAniyomiCatalog(
+            [extension],
+            mangaEnabled: false,
+            audioFilter: filter,
+            inspectedAudioSupport: hints,
+          ),
+          [extension],
+        );
+      }
+      expect(
+        filterAniyomiCatalog(
+          [extension],
+          mangaEnabled: false,
+          audioFilter: SourceAudioFilter.dub,
+        ),
+        isEmpty,
+      );
+    },
+  );
+  test(
+    'current manga API 1.6 is installable but unknown generations stay unavailable',
+    () {
+      for (final api in ['1.4', '1.5', '1.6']) {
+        expect(
+          aniyomiCatalogEntryAvailable(
+            _extension('en', kind: AniyomiMediaKind.manga, api: api),
+          ),
+          isTrue,
+        );
+      }
+      expect(
+        aniyomiCatalogEntryAvailable(
+          _extension('en', kind: AniyomiMediaKind.manga, api: '1.7'),
+        ),
+        isFalse,
+      );
+    },
+  );
+  test('combined filters are local and never alter installed approvals', () {
+    final installed = _extension('en', name: 'Stream One', packageName: 'one');
+    final adult = _extension('en', packageName: 'adult', isAdult: true);
+    final torrent = _extension('en', packageName: 'torrent', isTorrent: true);
+    final unsupported = _extension('es', packageName: 'new.api', api: '18');
+    final catalog = [installed, adult, torrent, unsupported];
+    final approvals = {installed.identityKey};
+    expect(
+      filterAniyomiCatalog(
+        catalog,
+        mangaEnabled: false,
+        installedIds: approvals,
+        filters: const AniyomiCatalogFilters(
+          installState: AniyomiCatalogInstallFilter.installed,
+        ),
+      ),
+      [installed],
+    );
+    expect(
+      filterAniyomiCatalog(
+        catalog,
+        mangaEnabled: false,
+        installedIds: approvals,
+        filters: const AniyomiCatalogFilters(
+          installState: AniyomiCatalogInstallFilter.notInstalled,
+          hideAdult: true,
+          hideUnavailable: true,
+        ),
+      ),
+      isEmpty,
+    );
+    expect(
+      filterAniyomiCatalog(
+        catalog,
+        mangaEnabled: false,
+        filters: const AniyomiCatalogFilters(
+          hideAdult: true,
+          hideUnavailable: true,
+        ),
+        query: 'one stream',
+        language: 'en',
+      ),
+      [installed],
+    );
+    expect(approvals, {installed.identityKey});
+    expect(catalog.length, 4);
+    expect(const AniyomiCatalogFilters().activeCount, 0);
+    expect(
+      const AniyomiCatalogFilters(
+        installState: AniyomiCatalogInstallFilter.installed,
+        hideAdult: true,
+        hideUnavailable: true,
+      ).activeCount,
+      3,
+    );
+  });
   test('regional language groups do not alter catalog metadata', () {
     final brazilian = _extension('pt-BR');
     final portugal = _extension('pt_PT');
@@ -116,18 +227,22 @@ AniyomiRepositoryExtension _extension(
   String name = 'Fixture',
   AniyomiMediaKind kind = AniyomiMediaKind.anime,
   List<String> sourceLanguages = const [],
+  String packageName = 'test.fixture.extension',
+  bool isAdult = false,
+  bool isTorrent = false,
+  String api = '14',
 }) => AniyomiRepositoryExtension(
   kind: kind,
-  packageName: 'test.fixture.extension',
+  packageName: packageName,
   name: name,
   versionName: '1.0',
   versionCode: 1,
-  extensionLib: '14',
+  extensionLib: api,
   apkUri: Uri.parse('https://catalog.example.test/fixture.apk'),
   iconUri: Uri.parse('https://catalog.example.test/icon.png'),
   language: language,
-  isNsfw: false,
-  isTorrent: false,
+  isNsfw: isAdult,
+  isTorrent: isTorrent,
   sources: [
     for (var i = 0; i < sourceLanguages.length; i++)
       AniyomiRepositorySource(

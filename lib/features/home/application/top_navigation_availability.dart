@@ -2,8 +2,8 @@ import 'package:anime_tv/features/settings/application/settings_preferences_cont
 
 /// Returns whether [destination] is available in the current runtime.
 ///
-/// Persisted viewer visibility owns destinations. Manga fails closed until its
-/// saved enable/disable preference has loaded, independently of Developer Mode.
+/// Persisted viewer visibility owns destinations. Manga waits for its saved
+/// preference, but does not depend on Experimental options.
 /// Keeping the policy here prevents the TV rail, phone bar, and classic header
 /// from drifting apart.
 bool isRuntimeTopNavigationDestinationVisible(

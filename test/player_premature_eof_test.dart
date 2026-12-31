@@ -135,9 +135,13 @@ void main() {
     expect(
       source,
       contains(
-        'if (!resumeSeekNeedsRetry(resume, _player.state.position)) {\n'
-        '        _recordCommittedSeek(resume);',
+        'if (restored && isCurrent()) {\n'
+        '      _recordCommittedSeek(resume);',
       ),
+    );
+    expect(
+      source,
+      contains('final restored = await restorePlayerResumePosition('),
     );
   });
 }

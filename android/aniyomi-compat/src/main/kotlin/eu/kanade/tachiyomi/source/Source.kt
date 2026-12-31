@@ -1,10 +1,14 @@
 // Modified from Aniyomi 39e9a749590b89b432f04b83725aaa12591371b2; Apache-2.0.
 // TetoTV: retain the historical manga Source JVM name for 1.4/1.5 APKs.
+// API 1.6 contracts: Keiyoushi extensions-lib 42255ee5fa96d9425697b7c143587483207308d1.
 package eu.kanade.tachiyomi.source
 
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
+import eu.kanade.tachiyomi.source.model.SMangaUpdate
+import eu.kanade.tachiyomi.source.model.FilterList
+import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.util.awaitSingle
 import rx.Observable
 
@@ -25,6 +29,26 @@ interface Source {
 
     val lang: String
         get() = ""
+
+    // API 1.6 moves the catalogue and combined-update contracts to Source.
+    // Legacy CatalogueSource retains its Rx bridges below this interface.
+    val supportsLatest: Boolean get() = false
+    fun getFilterList(): FilterList = FilterList()
+    suspend fun getPopularManga(page: Int): MangasPage =
+        throw UnsupportedOperationException("Popular manga is unavailable")
+    suspend fun getLatestUpdates(page: Int): MangasPage =
+        throw UnsupportedOperationException("Latest manga is unavailable")
+    suspend fun getSearchManga(page: Int, query: String, filters: FilterList): MangasPage =
+        throw UnsupportedOperationException("Manga search is unavailable")
+    suspend fun getMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate = SMangaUpdate(
+        if (fetchDetails) getMangaDetails(manga) else manga,
+        if (fetchChapters) getChapterList(manga) else chapters,
+    )
 
     /**
      * Get the updated details for a manga.

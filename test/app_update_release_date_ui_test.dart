@@ -2,6 +2,8 @@ import 'dart:io';
 
 import 'package:anime_tv/core/tv/tv_focusable.dart';
 import 'package:anime_tv/features/settings/application/app_update_controller.dart';
+import 'package:anime_tv/features/settings/presentation/app_release_reinstall_guide.dart';
+import 'package:anime_tv/features/settings/presentation/settings_backup_screen.dart';
 import 'package:anime_tv/features/settings/presentation/accounts_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -11,6 +13,53 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   tearDown(() => FlutterSecureStorage.setMockInitialValues({}));
+
+  for (final version in ['2.0.80+410060', '1.0.81+410061']) {
+    testWidgets('Updates explains temporary migration on $version', (
+      tester,
+    ) async {
+      await _pumpSystemUpdates(
+        tester,
+        AppUpdateState(
+          currentVersion: version,
+          updateChannel: AppUpdateChannel.beta,
+        ),
+      );
+      expect(
+        find.byKey(const ValueKey('app-version-numbering-notice')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('1.x.x Beta'), findsOneWidget);
+      expect(
+        find.textContaining('accounts and settings are kept'),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final version in ['2.0.79+410056', '1.0.80+410057']) {
+    testWidgets('Updates explains the numbering transition on $version', (
+      tester,
+    ) async {
+      await _pumpSystemUpdates(
+        tester,
+        AppUpdateState(
+          currentVersion: version,
+          updateChannel: AppUpdateChannel.beta,
+        ),
+      );
+      expect(
+        find.byKey(const ValueKey('app-version-numbering-notice')),
+        findsOneWidget,
+      );
+      expect(find.text('New version numbering'), findsOneWidget);
+      expect(find.textContaining('1.0.80 Beta'), findsOneWidget);
+      expect(find.textContaining('1.0.78 Beta'), findsNothing);
+      expect(find.textContaining('not an older release'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets('Public Updates shows its release date beside the version', (
     tester,
@@ -34,6 +83,107 @@ void main() {
     expect(find.textContaining('Latest 1.0.2 • Aug 16, 2026'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('an available renumbered Beta offers a focused Download action', (
+    tester,
+  ) async {
+    final release = _release('1.0.80');
+    final controller = await _pumpSystemUpdates(
+      tester,
+      AppUpdateState(
+        phase: AppUpdatePhase.available,
+        currentVersion: '2.0.79+410056',
+        latestVersion: release.version,
+        release: release,
+        automaticUpdates: false,
+        updateChannel: AppUpdateChannel.beta,
+      ),
+    );
+    expect(find.text('Download update'), findsOneWidget);
+    expect(find.text('Check for updates'), findsNothing);
+    await tester.ensureVisible(find.text('Download update'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Download update'));
+    await tester.pumpAndSettle();
+    expect(controller.downloadRequests, 1);
+    expect(controller.checkRequests, 0);
+    expect(controller.launchInstallerRequested, isTrue);
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final code in <int?>[null, 410056]) {
+    testWidgets('1.0.80 does not advertise older 2.0.79 (build=$code)', (
+      tester,
+    ) async {
+      final release = _release(
+        '2.0.79',
+        androidVersionCode: code,
+        notes: 'Obsolete transition release notes.',
+      );
+      await _pumpSystemUpdates(
+        tester,
+        AppUpdateState(
+          phase: AppUpdatePhase.upToDate,
+          currentVersion: '1.0.80+410057',
+          latestVersion: release.version,
+          release: release,
+          updateChannel: AppUpdateChannel.beta,
+          message: code == null
+              ? null
+              : 'Your installed build is newer than the latest published Beta release.',
+        ),
+      );
+      expect(
+        find.byKey(const ValueKey('app-update-latest-version-and-date')),
+        findsNothing,
+      );
+      expect(find.text('WHAT’S NEW'), findsNothing);
+      expect(find.text('Obsolete transition release notes.'), findsNothing);
+      expect(find.textContaining('Latest 2.0.79'), findsNothing);
+      if (code != null) {
+        expect(find.textContaining('installed build is newer'), findsOneWidget);
+      }
+      expect(find.text('Install update'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final target in ['1.0.80', '2.0.79']) {
+    testWidgets(
+      'history calls $target with a higher Android code a newer release',
+      (tester) async {
+        final next = _release(target, androidVersionCode: 410057);
+        await _pumpSystemUpdates(
+          tester,
+          AppUpdateState(
+            currentVersion: '2.0.79+410056',
+            release: next,
+            latestVersion: target,
+            releaseHistory: [next],
+            updateChannel: AppUpdateChannel.beta,
+            developerMode: true,
+          ),
+        );
+        final row = find.text('$target Beta');
+        await tester.ensureVisible(row);
+        await tester.pumpAndSettle();
+        await tester.tap(row);
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(
+            of: find.byType(Dialog),
+            matching: find.text(
+              'Newer release • package and signature checked before install',
+            ),
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('Currently installed'), findsNothing);
+        expect(find.textContaining('Older release •'), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 
   testWidgets('Beta Updates and release history show release dates', (
     tester,
@@ -100,7 +250,11 @@ void main() {
       releaseHistoryOnRefresh: [latest, previous],
     );
 
-    for (var index = 0; index < 9; index++) {
+    for (var index = 0; index < 16; index++) {
+      if (FocusManager.instance.primaryFocus?.debugLabel ==
+          'accounts.updates.release-history') {
+        break;
+      }
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
       await tester.pumpAndSettle();
     }
@@ -143,49 +297,49 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('lower Android builds stay visible but cannot be selected', (
-    tester,
-  ) async {
-    final installed = _release('2.0.10', androidVersionCode: 410010);
-    final blocked = _release('2.0.9', androidVersionCode: 410009);
-    await _pumpSystemUpdates(
-      tester,
-      AppUpdateState(
-        phase: AppUpdatePhase.upToDate,
-        currentVersion: '2.0.10+410010',
-        latestVersion: installed.version,
-        release: installed,
-        updateChannel: AppUpdateChannel.beta,
-        developerMode: true,
-        releaseHistory: [installed, blocked],
-      ),
-    );
+  testWidgets(
+    'lower Android builds open a reinstall guide without requesting installation',
+    (tester) async {
+      final installed = _release('2.0.10', androidVersionCode: 410010);
+      final blocked = _release('2.0.9', androidVersionCode: 410009);
+      final controller = await _pumpSystemUpdates(
+        tester,
+        AppUpdateState(
+          phase: AppUpdatePhase.upToDate,
+          currentVersion: '2.0.10+410010',
+          latestVersion: installed.version,
+          release: installed,
+          updateChannel: AppUpdateChannel.beta,
+          developerMode: true,
+          releaseHistory: [installed, blocked],
+        ),
+      );
 
-    final installedRelease = find.text('2.0.10 Beta');
-    await tester.ensureVisible(installedRelease);
-    await tester.pumpAndSettle();
-    await tester.tap(installedRelease);
-    await tester.pumpAndSettle();
-    expect(find.text('2.0.9 Beta'), findsOneWidget);
-    expect(
-      find.text(
-        'Blocked by Android • build 410009 is lower than installed build 410010',
-      ),
-      findsOneWidget,
-    );
+      final installedRelease = find.text('2.0.10 Beta');
+      await tester.ensureVisible(installedRelease);
+      await tester.pumpAndSettle();
+      await tester.tap(installedRelease);
+      await tester.pumpAndSettle();
+      expect(find.text('2.0.9 Beta'), findsOneWidget);
+      expect(
+        find.text('Older Android build • backup and reinstall required'),
+        findsOneWidget,
+      );
 
-    await tester.tap(find.text('2.0.9 Beta'), warnIfMissed: false);
-    await tester.pumpAndSettle();
-    expect(
-      find.text('Choose a compatible signed release'),
-      findsWidgets,
-      reason: 'A blocked downgrade must not close the release picker.',
-    );
-    expect(tester.takeException(), isNull);
-  });
+      await tester.tap(find.text('2.0.9 Beta'), warnIfMissed: false);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('app-release-reinstall-guide')),
+        findsOneWidget,
+        reason: 'Older builds should explain the supported reinstall path.',
+      );
+      expect(controller.downloadRequests, 0);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets(
-    'release history D-pad focus scrolls through blocked older releases',
+    'release history D-pad focus scrolls through older releases and opens their guide',
     (tester) async {
       final releases = List.generate(
         15,
@@ -237,7 +391,7 @@ void main() {
       final blockedReleaseControl = tester.widget<TvFocusable>(
         find.ancestor(of: lastRelease, matching: find.byType(TvFocusable)),
       );
-      expect(blockedReleaseControl.enabled, isFalse);
+      expect(blockedReleaseControl.enabled, isTrue);
       final releaseRect = tester.getRect(lastRelease);
       final scrollRect = tester.getRect(dialogScrollable);
       expect(releaseRect.top, greaterThanOrEqualTo(scrollRect.top));
@@ -246,19 +400,73 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
       expect(
-        find.text('Choose a compatible signed release'),
-        findsWidgets,
-        reason: 'A focused blocked downgrade must remain non-selectable.',
+        find.byKey(const ValueKey('app-release-reinstall-guide')),
+        findsOneWidget,
       );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'reinstall guide offers backup and the selected official release page',
+    (tester) async {
+      Uri? opened;
+      final older = _release('1.0.85', androidVersionCode: 410085);
+      final controller = await _pumpSystemUpdates(
+        tester,
+        AppUpdateState(
+          currentVersion: '1.0.86+410086',
+          updateChannel: AppUpdateChannel.beta,
+          developerMode: true,
+          releaseHistory: [older],
+        ),
+        releaseLauncher: (uri) async {
+          opened = uri;
+          return true;
+        },
+      );
+      await tester.ensureVisible(find.text('1.0.85 Beta'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('1.0.85 Beta'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(Dialog),
+          matching: find.text('1.0.85 Beta'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('Uninstalling removes local app data'),
+        findsOneWidget,
+      );
+      expect(controller.downloadRequests, 0);
+      await tester.tap(find.text('Back up settings'));
+      await tester.pumpAndSettle();
+      expect(find.byType(SettingsBackupScreen), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('local-tools-back')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('app-release-reinstall-guide')),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('Open release page'));
+      await tester.pumpAndSettle();
+      expect(
+        opened.toString(),
+        'https://github.com/LindersOSX/TetoTV-Beta/releases/tag/v1.0.85',
+      );
+      expect(controller.downloadRequests, 0);
       expect(tester.takeException(), isNull);
     },
   );
 }
 
-Future<void> _pumpSystemUpdates(
+Future<_FixedAppUpdateController> _pumpSystemUpdates(
   WidgetTester tester,
   AppUpdateState state, {
   List<AppReleaseInfo>? releaseHistoryOnRefresh,
+  Future<bool> Function(Uri)? releaseLauncher,
 }) async {
   FlutterSecureStorage.setMockInitialValues({});
   tester.view.physicalSize = const Size(1280, 720);
@@ -272,25 +480,32 @@ Future<void> _pumpSystemUpdates(
 
   await tester.pumpWidget(
     ProviderScope(
-      overrides: [appUpdateControllerProvider.overrideWith((_) => controller)],
+      overrides: [
+        appUpdateControllerProvider.overrideWith((_) => controller),
+        if (releaseLauncher != null)
+          releaseReinstallLauncherProvider.overrideWithValue(releaseLauncher),
+      ],
       child: const MaterialApp(home: AccountsScreen()),
     ),
   );
   await tester.pumpAndSettle();
   await tester.tap(find.text('System'));
   await tester.pumpAndSettle();
+  return controller;
 }
 
 AppReleaseInfo _release(
   String version, {
   DateTime? releasedAtUtc,
   int? androidVersionCode,
+  String notes = '',
 }) => AppReleaseInfo(
   tagName: 'v$version',
   version: version,
   name: 'TetoTV $version',
   releasedAtUtc: releasedAtUtc,
   androidVersionCode: androidVersionCode,
+  notes: notes,
   asset: AppReleaseAsset(
     name: 'TetoTV-v$version-universal.apk',
     apiUrl:
@@ -318,6 +533,28 @@ class _FixedAppUpdateController extends AppUpdateController {
   }
 
   final List<AppReleaseInfo>? releaseHistoryOnRefresh;
+  int downloadRequests = 0;
+  int checkRequests = 0;
+  bool launchInstallerRequested = false;
+
+  @override
+  Future<void> downloadUpdate({
+    AppReleaseInfo? release,
+    AppReleaseSource? releaseSource,
+    bool launchInstaller = false,
+  }) async {
+    downloadRequests++;
+    launchInstallerRequested = launchInstaller;
+  }
+
+  @override
+  Future<void> checkForUpdates({
+    bool automatic = false,
+    bool launchInstaller = false,
+    bool downloadAvailable = true,
+  }) async {
+    checkRequests++;
+  }
 
   @override
   Future<void> refreshReleaseHistory() async {

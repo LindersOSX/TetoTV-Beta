@@ -78,10 +78,12 @@ AniyomiRepositoryDocument _parse(
   Object? document, {
   AniyomiMediaKind kind = AniyomiMediaKind.anime,
   Uri? uri,
+  bool detectMediaKind = false,
 }) => parseAniyomiRepository(
   jsonEncode(document),
   repositoryUri: uri ?? _indexUri,
   kind: kind,
+  detectMediaKind: detectMediaKind,
 );
 
 Matcher _error(AniyomiRepositoryParseError code) => throwsA(
@@ -93,6 +95,35 @@ Matcher _error(AniyomiRepositoryParseError code) => throwsA(
 );
 
 void main() {
+  test('detects anime catalogs accidentally added as manga', () {
+    final result = _parse(
+      [_extension()],
+      kind: AniyomiMediaKind.manga,
+      detectMediaKind: true,
+    );
+    expect(result.kind, AniyomiMediaKind.anime);
+    expect(result.extensions.single.kind, AniyomiMediaKind.anime);
+    expect(
+      result.extensions.single.sources.single.kind,
+      AniyomiMediaKind.anime,
+    );
+    expect(result.extensions.single.extensionLib, '14');
+  });
+
+  test('detects a real manga catalog and keeps its manga API', () {
+    final entry = _extension(
+      packageName: 'eu.kanade.tachiyomi.extension.en.example',
+    )..['version'] = '1.4.7';
+    final result = _parse(
+      [entry],
+      kind: AniyomiMediaKind.anime,
+      detectMediaKind: true,
+    );
+    expect(result.kind, AniyomiMediaKind.manga);
+    expect(result.extensions.single.kind, AniyomiMediaKind.manga);
+    expect(result.extensions.single.extensionLib, '1.4');
+  });
+
   test('legacy index resolves only sibling APK/icon resources', () {
     final result = _parse([_extension()]);
     expect(result.format, AniyomiRepositoryFormat.legacyIndex);
@@ -208,17 +239,52 @@ void main() {
     }
   });
 
-  test('rejects duplicate source identities within and across extensions', () {
-    final one = _extension()..['sources'] = [_source(id: '1'), _source(id: 1)];
+  test(
+    'rejects duplicate source IDs within an APK or in an all-conflict catalog',
+    () {
+      final one = _extension()
+        ..['sources'] = [_source(id: '1'), _source(id: 1)];
+      expect(
+        () => _parse([one]),
+        _error(AniyomiRepositoryParseError.invalidDocument),
+      );
+      expect(
+        () => _parse([
+          _extension(id: '1'),
+          _extension(packageName: 'com.example.other', id: 1),
+        ]),
+        _error(AniyomiRepositoryParseError.invalidDocument),
+      );
+    },
+  );
+
+  test(
+    'legacy anime indexes omit both conflicting APKs, regardless of order',
+    () {
+      final first = _extension(id: '1');
+      final second = _extension(
+        packageName: 'eu.kanade.tachiyomi.animeextension.en.conflict',
+        id: 1,
+      )..['sources'] = [_source(id: 1), _source(id: 2)];
+      final healthy = _extension(
+        packageName: 'eu.kanade.tachiyomi.animeextension.en.healthy',
+        id: 3,
+      );
+      final entries = [first, healthy, second];
+      for (final order in [entries, entries.reversed.toList()]) {
+        final result = _parse(order);
+        expect(result.extensions.single.packageName, healthy['pkg']);
+        expect(result.extensions.single.sources.single.id, '3');
+      }
+    },
+  );
+
+  test('modern stores still reject duplicate source IDs across APKs', () {
+    final first = _storeExtension();
+    final second = _storeExtension()
+      ..['packageName'] = 'eu.kanade.tachiyomi.animeextension.en.conflict';
     expect(
-      () => _parse([one]),
-      _error(AniyomiRepositoryParseError.invalidDocument),
-    );
-    expect(
-      () => _parse([
-        _extension(id: '1'),
-        _extension(packageName: 'com.example.other', id: 1),
-      ]),
+      () => _parse(_store(extensions: [first, second])),
       _error(AniyomiRepositoryParseError.invalidDocument),
     );
   });
@@ -549,14 +615,14 @@ void main() {
     );
   });
 
-  test('rejects protobuf and gzip explicitly without decoding or fetching', () {
+  test('JSON parsing is content based, binary data uses the byte decoder', () {
     for (final extension in ['pb', 'pb.gz', 'json.gz']) {
       expect(
-        () => _parse(
+        _parse(
           [],
           uri: Uri.parse('https://catalog.example/index.$extension'),
-        ),
-        _error(AniyomiRepositoryParseError.unsupportedFormat),
+        ).extensions,
+        isEmpty,
       );
     }
     for (final payload in [
@@ -648,13 +714,50 @@ void main() {
     );
   });
 
-  test('validates source home/mirror and repository website URLs', () {
-    final entry = _extension();
-    (entry['sources'] as List).single['baseUrl'] = 'http://source.example';
+  test('drops unsafe legacy homepage metadata without dropping entries', () {
+    final homepageCases = [
+      'http://source.example',
+      'https://192.168.1.1',
+      'https://source.example/path#fragment',
+      'https://source.example',
+    ];
+    final entries = [
+      for (final (index, home) in homepageCases.indexed)
+        _extension(
+          packageName: 'eu.kanade.tachiyomi.animeextension.en.example$index',
+          id: index + 1,
+        )..['sources'] = [_source(id: index + 1)..['baseUrl'] = home],
+    ];
+    final result = _parse(entries);
+    expect(result.extensions, hasLength(homepageCases.length));
+    expect(result.extensions.map((entry) => entry.sources.single.homeUri), [
+      null,
+      null,
+      null,
+      Uri.parse('https://source.example'),
+    ]);
     expect(
-      () => _parse([entry]),
-      _error(AniyomiRepositoryParseError.unsafeResource),
+      result.extensions.map((entry) => entry.apkUri.host),
+      everyElement(_indexUri.host),
     );
+  });
+
+  test('drops unsafe store homepage metadata, not malformed metadata', () {
+    final entry = _storeExtension();
+    final source = (entry['sources'] as List).single as Map;
+    source['homeUrl'] = 'http://source.example';
+    expect(
+      _parse(_store(extension: entry)).extensions.single.sources.single.homeUri,
+      isNull,
+    );
+    source['homeUrl'] = 10;
+    expect(
+      () => _parse(_store(extension: entry)),
+      _error(AniyomiRepositoryParseError.invalidDocument),
+    );
+  });
+
+  test('validates source mirrors and repository website URLs', () {
     final storeEntry = _storeExtension();
     (storeEntry['sources'] as List).single['mirrorUrls'] = [
       'https://192.168.1.1',

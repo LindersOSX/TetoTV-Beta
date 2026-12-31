@@ -2,9 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:anime_tv/core/network/anilist_request_gate.dart';
 import 'package:anime_tv/features/auth/domain/tracking_provider.dart';
 import 'package:anime_tv/features/manga/domain/manga_tracking_models.dart';
+import 'package:anime_tv/features/manga/data/manga_uri_policy.dart';
 import 'package:dio/dio.dart';
+import 'package:anime_tv/core/network/service_health_interceptor.dart';
 
 abstract interface class MangaTrackingClient {
   Future<String> accountId();
@@ -17,6 +20,13 @@ abstract interface class MangaTrackingClient {
 
 typedef MangaTrackingClientFactory =
     MangaTrackingClient Function(TrackingProvider provider, String accessToken);
+
+abstract interface class MangaReadingListClient {
+  Future<MangaReadingListPage> readingPage({
+    required int page,
+    required String accountId,
+  });
+}
 
 /// A shared lane prevents fresh token-bound clients from bypassing pacing.
 class MangaTrackingRequestLane {
@@ -73,16 +83,25 @@ class MangaTrackingRequestLane {
 /// https://docs.anilist.co/guide/graphql/queries/media
 /// https://docs.anilist.co/reference/mutation
 /// https://docs.anilist.co/guide/rate-limiting
-class OfficialMangaTrackingClient implements MangaTrackingClient {
+class OfficialMangaTrackingClient
+    implements MangaTrackingClient, MangaReadingListClient {
   OfficialMangaTrackingClient({
     required this.provider,
     required String accessToken,
     Dio? dio,
     MangaTrackingRequestLane? lane,
+    AniListRequestGate? requestGate,
   }) : _token = accessToken,
-       _dio =
-           dio ?? Dio(BaseOptions(connectTimeout: const Duration(seconds: 12))),
+       _dio = withAniListRequestGate(
+         dio ?? Dio(BaseOptions(connectTimeout: const Duration(seconds: 12))),
+         gate:
+             requestGate ??
+             (dio == null ? AniListRequestGate.shared : AniListRequestGate()),
+       ),
        _lane = lane ?? MangaTrackingRequestLane() {
+    if (provider == TrackingProvider.myAnimeList) {
+      withServiceHealthMonitoring(_dio, MonitoredService.myAnimeList);
+    }
     if (!supportsMangaTracking(provider) ||
         accessToken.isEmpty ||
         accessToken.length > 16384 ||
@@ -106,6 +125,122 @@ class OfficialMangaTrackingClient implements MangaTrackingClient {
         : await _request('GET', '/users/@me');
     final raw = _anilist ? _map(body['Viewer'])['id'] : body['id'];
     return mangaTrackingInt(raw, 1, 2147483647).toString();
+  }
+
+  /// Official Reading status only. Pagination never follows upstream URLs.
+  @override
+  Future<MangaReadingListPage> readingPage({
+    required int page,
+    required String accountId,
+  }) async {
+    if (page < 1 || page > 20) throw _invalidResponse;
+    final body = _anilist
+        ? await _graphql(
+            r'''
+query ($userId: Int!, $page: Int!) {
+  Page(page: $page, perPage: 50) {
+    pageInfo { hasNextPage }
+    mediaList(userId: $userId, type: MANGA, status: CURRENT, sort: UPDATED_TIME_DESC) {
+      progress status media {
+        id type format chapters title { userPreferred english romaji native }
+        coverImage { extraLarge large }
+      }
+    }
+  }
+}
+''',
+            {
+              'userId': mangaTrackingInt(
+                int.tryParse(accountId),
+                1,
+                2147483647,
+              ),
+              'page': page,
+            },
+          )
+        : await _request(
+            'GET',
+            '/users/@me/mangalist',
+            query: {
+              'status': 'reading',
+              'sort': 'list_updated_at',
+              'limit': 50,
+              'offset': (page - 1) * 50,
+              'fields': 'list_status,media_type,num_chapters',
+            },
+          );
+    final resultPage = _anilist ? _map(body['Page']) : body;
+    final rows = resultPage[_anilist ? 'mediaList' : 'data'];
+    if (rows is! List || rows.length > 50) throw _invalidResponse;
+    final items = <MangaTrackerReadingItem>[];
+    for (final raw in rows) {
+      try {
+        final row = _map(raw);
+        final status = _anilist ? row : _map(row['list_status']);
+        if (status['status'] != (_anilist ? 'CURRENT' : 'reading')) continue;
+        final media = _map(row[_anilist ? 'media' : 'node']);
+        final record = _record(media);
+        final allowedFormats = _anilist
+            ? const {'manga', 'one_shot'}
+            : const {
+                'manga',
+                'one_shot',
+                'manhwa',
+                'manhua',
+                'doujinshi',
+                'oel',
+                'unknown',
+              };
+        if (record.format != null &&
+            !allowedFormats.contains(record.format!.toLowerCase())) {
+          continue;
+        }
+        final picture = media[_anilist ? 'coverImage' : 'main_picture'];
+        Uri? cover;
+        if (picture is Map) {
+          final value =
+              picture[_anilist ? 'extraLarge' : 'large'] ??
+              picture[_anilist ? 'large' : 'medium'];
+          try {
+            final uri = requireMangaPersistablePublicHttpsUri(
+              value,
+              field: 'Tracker manga cover',
+            );
+            if (uri.host ==
+                    (_anilist ? 's4.anilist.co' : 'cdn.myanimelist.net') &&
+                uri.port == 443) {
+              cover = uri;
+            }
+          } on FormatException {
+            /* A bad cover never hides a valid Reading row. */
+          }
+        }
+        items.add(
+          MangaTrackerReadingItem(
+            record: record,
+            completedChapters: mangaTrackingInt(
+              status[_anilist ? 'progress' : 'num_chapters_read'],
+              0,
+              100000,
+            ),
+            cover: cover,
+          ),
+        );
+      } on FormatException {
+        continue;
+      } on MangaTrackingException {
+        continue;
+      } on TypeError {
+        continue;
+      }
+    }
+    final info = resultPage[_anilist ? 'pageInfo' : 'paging'];
+    final hasMore =
+        info is Map &&
+        (_anilist
+            ? info['hasNextPage'] == true
+            : info['next'] is String && (info['next'] as String).isNotEmpty);
+    return MangaReadingListPage(items, hasMore: hasMore);
   }
 
   @override
@@ -365,6 +500,15 @@ mutation ($id: Int!, $progress: Int!) {
         return _map(jsonDecode(utf8.decode(bytes)));
       }().timeout(const Duration(seconds: 30));
     } on DioException catch (error) {
+      if (error.response?.statusCode == 429) {
+        final retry = AniListRequestGate.retryDelay(error.response?.headers);
+        _lane.deferFor(retry);
+        throw MangaTrackingException(
+          'Manga tracking is rate limited. It will retry later.',
+          retryable: true,
+          retryAfter: retry,
+        );
+      }
       if (error.response?.statusCode == 401 ||
           error.response?.statusCode == 403) {
         throw _authorizationError;

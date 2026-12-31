@@ -1,6 +1,8 @@
 import 'dart:io';
+import 'package:anime_tv/core/widgets/teto_confirmation_dialog.dart';
 
 import 'package:anime_tv/core/storage/tetotv_database.dart';
+import 'package:anime_tv/features/aniyomi/application/aniyomi_controller.dart';
 import 'package:anime_tv/features/marketplace/application/marketplace_controller.dart';
 import 'package:anime_tv/features/marketplace/data/addon_store.dart';
 import 'package:anime_tv/features/marketplace/data/marketplace_client.dart';
@@ -16,7 +18,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   testWidgets(
-    'installed provider shows score, timestamp, and all five stages',
+    'installed provider shows a health bar and keeps full details on the back',
     (tester) async {
       tester.view.physicalSize = const Size(1920, 1080);
       tester.view.devicePixelRatio = 1;
@@ -26,6 +28,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
+            aniyomiEnabledProvider.overrideWithValue(false),
             marketplaceControllerProvider.overrideWith(
               (_) => _ProviderHealthController(),
             ),
@@ -45,6 +48,21 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Test all'), findsOneWidget);
+      expect(find.text('100/100'), findsOneWidget);
+      expect(find.textContaining('Last tested 2026-08-23'), findsNothing);
+      expect(find.text('Uninstall'), findsNothing);
+      expect(
+        tester
+            .widget<LinearProgressIndicator>(
+              find.byKey(const ValueKey('source-health-fixture-provider')),
+            )
+            .value,
+        1,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('source-flip-fixture-provider')),
+      );
+      await tester.pumpAndSettle();
       expect(find.text('HEALTH 100/100'), findsOneWidget);
       expect(find.textContaining('Last tested 2026-08-23'), findsOneWidget);
       expect(
@@ -66,6 +84,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          aniyomiEnabledProvider.overrideWithValue(false),
           marketplaceControllerProvider.overrideWith(
             (_) => _InconclusiveProviderHealthController(),
           ),
@@ -84,6 +103,11 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    expect(find.text('Not tested'), findsOneWidget);
+    await tester.tap(
+      find.byKey(const ValueKey('source-flip-inconclusive-provider')),
+    );
+    await tester.pumpAndSettle();
     expect(find.text('TEST INCONCLUSIVE'), findsOneWidget);
     expect(
       find.text('Search — • Title ? • Episode — • Server — • Stream —'),
@@ -107,6 +131,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          aniyomiEnabledProvider.overrideWithValue(false),
           marketplaceControllerProvider.overrideWith(
             (_) => _RuntimeIncompatibleProviderHealthController(),
           ),
@@ -125,6 +150,10 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    await tester.tap(
+      find.byKey(const ValueKey('source-flip-runtime-provider')),
+    );
+    await tester.pumpAndSettle();
     expect(find.text('INCOMPATIBLE RUNTIME'), findsOneWidget);
     expect(find.text('PAUSED AFTER FAILURES'), findsNothing);
     expect(tester.takeException(), isNull);
@@ -141,6 +170,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          aniyomiEnabledProvider.overrideWithValue(false),
           marketplaceControllerProvider.overrideWith(
             (_) => _RuntimeTransientProviderHealthController(),
           ),
@@ -160,7 +190,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('INCOMPATIBLE RUNTIME'), findsNothing);
-    expect(find.text('NOT TESTED'), findsOneWidget);
+    expect(find.text('Not tested'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -175,6 +205,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
+            aniyomiEnabledProvider.overrideWithValue(false),
             settingsPreferencesProvider.overrideWith(
               (_) => _FixedSettingsPreferencesController(
                 const SettingsPreferences(
@@ -214,7 +245,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Installed manga providers'), findsOneWidget);
-      expect(find.text('MANGA SOURCE • APPEARS IN MANGA'), findsOneWidget);
+      expect(find.text('MANGA SOURCE • APPEARS IN MANGA'), findsNothing);
 
       final mangaCard = find.byKey(
         const ValueKey('marketplace.addon.manga.fixture'),
@@ -234,6 +265,12 @@ void main() {
       );
       expect(
         find.descendant(of: mangaCard, matching: find.text('Uninstall')),
+        findsNothing,
+      );
+      await tester.tap(find.byKey(const ValueKey('source-flip-manga.fixture')));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(of: mangaCard, matching: find.text('Uninstall')),
         findsOneWidget,
       );
       expect(tester.takeException(), isNull);
@@ -251,6 +288,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          aniyomiEnabledProvider.overrideWithValue(false),
           settingsPreferencesProvider.overrideWith(
             (_) => _FixedSettingsPreferencesController(
               const SettingsPreferences(loaded: true, mangaReaderEnabled: true),
@@ -270,8 +308,10 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('source-tab-browse')));
+    await tester.pumpAndSettle();
     await tester.scrollUntilVisible(
-      find.text('Available providers'),
+      find.text('Seanime Repositories'),
       280,
       scrollable: find.byType(Scrollable).last,
     );
@@ -279,12 +319,11 @@ void main() {
 
     expect(find.text('Anime stream providers'), findsOneWidget);
     expect(find.text('Manga providers'), findsOneWidget);
-    expect(
-      find.textContaining('2 of 2 compatible providers shown'),
-      findsOneWidget,
-    );
-    expect(find.text('ANIME STREAM • WEB STREAMS'), findsOneWidget);
-    expect(find.text('MANGA SOURCE • INSTALL FOR MANGA'), findsOneWidget);
+    expect(find.textContaining('2 compatible web providers'), findsOneWidget);
+    expect(find.text('ANIME STREAM • WEB STREAMS'), findsNothing);
+    expect(find.text('MANGA SOURCE • INSTALL FOR MANGA'), findsNothing);
+    expect(find.text('stream.fixture'), findsOneWidget);
+    expect(find.text('manga.fixture'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -299,6 +338,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
+            aniyomiEnabledProvider.overrideWithValue(false),
             settingsPreferencesProvider.overrideWith(
               (_) => _FixedSettingsPreferencesController(
                 const SettingsPreferences(
@@ -332,8 +372,10 @@ void main() {
         findsNothing,
       );
 
+      await tester.tap(find.byKey(const ValueKey('source-tab-browse')));
+      await tester.pumpAndSettle();
       await tester.scrollUntilVisible(
-        find.text('Available providers'),
+        find.text('Seanime Repositories'),
         280,
         scrollable: find.byType(Scrollable).last,
       );
@@ -341,10 +383,7 @@ void main() {
       expect(find.text('Anime stream providers'), findsOneWidget);
       expect(find.text('Manga providers'), findsNothing);
       expect(find.text('MANGA SOURCE • INSTALL FOR MANGA'), findsNothing);
-      expect(
-        find.textContaining('compatible anime stream providers shown'),
-        findsOneWidget,
-      );
+      expect(find.textContaining('compatible web providers'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
@@ -360,6 +399,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          aniyomiEnabledProvider.overrideWithValue(false),
           settingsPreferencesProvider.overrideWith(
             (_) => _FixedSettingsPreferencesController(
               const SettingsPreferences(
@@ -382,8 +422,10 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('source-tab-browse')));
+    await tester.pumpAndSettle();
     await tester.scrollUntilVisible(
-      find.text('Available providers'),
+      find.text('Seanime Repositories'),
       280,
       scrollable: find.byType(Scrollable).last,
     );
@@ -410,6 +452,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          aniyomiEnabledProvider.overrideWithValue(false),
           settingsPreferencesProvider.overrideWith((_) => settings),
           appUpdateControllerProvider.overrideWith(
             (_) => _FixedAppUpdateController(),
@@ -423,8 +466,10 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('source-tab-browse')));
+    await tester.pumpAndSettle();
     await tester.scrollUntilVisible(
-      find.text('MANGA SOURCE • INSTALL FOR MANGA'),
+      find.byKey(const ValueKey('marketplace.addon.manga.fixture')),
       280,
       scrollable: find.byType(Scrollable).last,
     );
@@ -440,7 +485,7 @@ void main() {
 
     await settings.setMangaReaderEnabled(false);
     await tester.pump();
-    await tester.tap(find.widgetWithText(FilledButton, 'INSTALL'));
+    await tester.tap(find.widgetWithText(TetoPanelButton, 'INSTALL'));
     await tester.pumpAndSettle();
 
     expect(marketplace.installCalls, 0);

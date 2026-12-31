@@ -296,7 +296,14 @@ class AddonStore {
     Object error, {
     String? stage,
     String? reason,
-  }) => database.recordProviderFailure(id, error, stage: stage, reason: reason);
+    bool reportIncident = true,
+  }) => database.recordProviderFailure(
+    id,
+    error,
+    stage: stage,
+    reason: reason,
+    reportIncident: reportIncident,
+  );
 
   Future<ProviderHealth> recordProviderCompatibilityResult(
     String id, {

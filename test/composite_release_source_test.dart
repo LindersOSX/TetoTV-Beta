@@ -104,6 +104,38 @@ void main() {
     );
     expect(forward.first.sourceId, 'a-source');
   });
+
+  test('duplicate release keeps evidence for the requested episode', () {
+    const named = ReleaseCandidate(
+      infoHash: 'same',
+      magnetUri: '',
+      releaseName: 'Example Episode 1',
+      seeders: 3,
+      sourceId: 'named',
+    );
+    const wrong = ReleaseCandidate(
+      infoHash: 'same',
+      magnetUri: '',
+      releaseName: 'Example Episode 1',
+      seeders: 100,
+      sourceId: 'wrong-series',
+      providerEpisodeIdentity: ProviderEpisodeIdentity(
+        episodeNumber: 1,
+        seriesIds: {'anilist': '9'},
+      ),
+    );
+    const unknown = ReleaseCandidate(
+      infoHash: 'same',
+      magnetUri: '',
+      releaseName: '1080p',
+      seeders: 50,
+      sourceId: 'unknown',
+    );
+    expect(
+      mergeReleaseCandidates([wrong, unknown, named], episode: episode).single,
+      same(named),
+    );
+  });
 }
 
 const _release = ReleaseCandidate(
